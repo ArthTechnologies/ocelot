@@ -286,7 +286,7 @@
       })
         .then((response) => response.json())
         .then((data) => {
-          if (data.msg.includes("Success")) {
+          if ((data.msg || "").includes("Success")) {
             iconPreview = iconUploadData;
             iconUploadState = 0;
             fileInput.value = "";

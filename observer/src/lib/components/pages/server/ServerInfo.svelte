@@ -71,7 +71,7 @@
         })
           .then((response) => response.json())
           .then((data) => {
-            if (data.msg.includes("Success")) {
+            if ((data.msg || "").includes("Success")) {
               icon = e2;
               // Nav's sidebar list keeps its own copy of every server's icon -
               // this is what tells it to refetch rather than reaching into its DOM directly.

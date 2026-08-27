@@ -12,7 +12,7 @@
     })
       .then((response) => response.json())
       .then((data) => {
-        if (!data.msg.includes("Success")) {
+        if (!(data.msg || "").includes("Success")) {
           //alert(data.msg, "error");
         }
         // Report payment conversion back to the marketing site analytics

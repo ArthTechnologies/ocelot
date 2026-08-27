@@ -444,13 +444,14 @@
       location.reload();
     }, 300);
         } else {
-          if (res.includes("Maximum servers"))
+          const resMsg = typeof res === "string" ? res : "";
+          if (resMsg.includes("Maximum servers"))
             alert($t("alert.maximumServersReached"));
-          else if (res.includes("If you want another"))
+          else if (resMsg.includes("If you want another"))
             alert($t("alert.makeANewSubscription"));
-          else if (res.includes("You are not subscribed"))
+          else if (resMsg.includes("You are not subscribed"))
             alert($t("alert.subscribe"));
-          else alert(res);
+          else alert(resMsg);
         }
       });
     } else if (browser) {
