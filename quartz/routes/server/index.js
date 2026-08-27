@@ -153,6 +153,9 @@ router.get(`/claim/:id`, function (req, res) {
   let token = req.headers.token;
   let account = readJSON("accounts/" + email + ".json");
   let id = req.params.id;
+  if (!Array.isArray(account.servers)) {
+    return res.status(401).json({ msg: `Invalid credentials.` });
+  }
   if ((token === account.token && account != undefined) || mode === "solo") {
     if (id < idOffset + parseInt(config.maxServers)) {
       console.log(account.servers + " servers");

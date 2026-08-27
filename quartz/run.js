@@ -1146,16 +1146,19 @@ schedules.registerFunction("checkModpacks", async () => {
 })();
 
 app.use((err, req, res, next) => {
+  console.error(`[${req.method} ${req.originalUrl}] Unhandled error:`, err);
   switch (err.message) {
     case "NoCodeProvided":
       return res.status(400).send({
         status: "ERROR",
         error: err.message,
+        msg: err.message,
       });
     default:
       return res.status(500).send({
         status: "ERROR",
         error: err.message,
+        msg: err.message,
       });
   }
 });
