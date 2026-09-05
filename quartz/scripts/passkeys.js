@@ -1,4 +1,21 @@
 const crypto = require("crypto");
+
+// @simplewebauthn/server v14 checks `globalThis.SubtleCrypto.supports(...)`
+// (the class, not `crypto.subtle` the instance) as soon as it's required -
+// see script/services/settingsService.js's BaseSettingsService constructor,
+// which runs at module-load time. Node only started exposing SubtleCrypto
+// as a global in newer versions; on an older runtime it's undefined, and
+// `globalThis.SubtleCrypto.supports` throws immediately, taking down every
+// route that requires this file (agentAuth.js) with it - not just passkey
+// registration, login too. Polyfilling the class from the WebCrypto
+// instance Node always exposes (crypto.webcrypto.subtle) is enough to stop
+// the crash: the library's own `typeof x.supports !== 'function'` check
+// then just falls back to false, which is what should happen on a runtime
+// that doesn't implement that (very new, still-proposed) static method.
+if (typeof globalThis.SubtleCrypto === "undefined") {
+  globalThis.SubtleCrypto = Object.getPrototypeOf(crypto.webcrypto.subtle).constructor;
+}
+
 const utils = require("./utils.js");
 const readJSON = utils.readJSON;
 const writeJSON = utils.writeJSON;
