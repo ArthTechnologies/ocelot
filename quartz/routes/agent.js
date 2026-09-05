@@ -46,21 +46,46 @@ function agentAuth(req, res, next) {
 
   const usernameHeader = req.headers.username;
   const token = req.headers.token;
-  if (usernameHeader && token) {
-    try {
-      const account = readJSON(`accounts/${usernameHeader}.json`);
-      if (token === account.token && account.adminAccess === true) {
-        req.agentCaller = { local: false, accountFile: usernameHeader, accountId: account.accountId || null };
-        return next();
-      }
-    } catch (err) {
-      // fall through to 401 below
-    }
+
+  // Each failure below is reported with a distinct `reason` - readJSON()
+  // (scripts/utils.js) never throws, it returns {} on a missing/bad file,
+  // so "account not found", "wrong token" and "not an admin" used to be
+  // indistinguishable from outside (and from each other) behind one generic
+  // 401. That made this impossible to debug remotely - splitting them out
+  // costs nothing security-wise (never echoes the token itself) and turns
+  // "credentials rejected, no idea why" into an actual answer.
+  if (!usernameHeader || !token) {
+    return res.status(401).json({
+      error: "This route requires admin credentials (username/token headers) when called over the network",
+      reason: "missing_headers",
+    });
   }
 
-  return res.status(401).json({
-    error: "This route requires admin credentials (username/token headers) when called over the network",
-  });
+  const account = readJSON(`accounts/${usernameHeader}.json`);
+  if (!account || Object.keys(account).length === 0) {
+    return res.status(401).json({
+      error: "This route requires admin credentials (username/token headers) when called over the network",
+      reason: "account_not_found",
+      account: usernameHeader,
+    });
+  }
+  if (token !== account.token) {
+    return res.status(401).json({
+      error: "This route requires admin credentials (username/token headers) when called over the network",
+      reason: "token_mismatch",
+      account: usernameHeader,
+    });
+  }
+  if (account.adminAccess !== true) {
+    return res.status(401).json({
+      error: "This route requires admin credentials (username/token headers) when called over the network",
+      reason: "not_admin",
+      account: usernameHeader,
+    });
+  }
+
+  req.agentCaller = { local: false, accountFile: usernameHeader, accountId: account.accountId || null };
+  return next();
 }
 
 router.use(agentAuth);
