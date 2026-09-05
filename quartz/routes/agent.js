@@ -12,16 +12,15 @@ const accountLinking = require("../scripts/accountLinking.js");
 const pathTraversal = require("../scripts/security/pathtraversal.js");
 const security = require("../scripts/security/rce.js");
 const stripeScripts = require("../scripts/stripe.js");
-const agentSessions = require("../scripts/agentSessions.js");
 
 // Routes under here were originally local-automation-only (e.g. Claude Code
 // running on the same host). They're now also reachable over the network by
-// a caller that has authenticated with a passkey (see routes/agentAuth.js,
-// mounted at /agent-auth) — that's what lets a separate frontend like the
-// Resolve customer support app call them without shell access to this host.
-// Loopback callers are still trusted outright with no session needed, same
-// as before, since that's the same trust boundary the host's own shell
-// already has.
+// a caller presenting the same admin username/token headers routes/admin.js's
+// verifyAdmin checks - that's what lets a separate frontend like the Resolve
+// customer support app, or a standalone tool like the "god" desktop app,
+// call them without shell access to this host. Loopback callers are still
+// trusted outright with no credentials needed, same as before, since that's
+// the same trust boundary the host's own shell already has.
 function agentAuth(req, res, next) {
   const ip = req.socket.remoteAddress || req.ip || "";
   const isLoopback =
@@ -34,26 +33,41 @@ function agentAuth(req, res, next) {
     return next();
   }
 
-  const authHeader = req.headers.authorization || "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
-  const session = agentSessions.getSession(token);
+  const config = utils.getConfig();
 
-  if (!session) {
-    return res.status(401).json({
-      error: "This route requires a passkey session (Authorization: Bearer <token>) when called over the network",
-      loginUrl: "/agent-auth/login/options",
-    });
+  // Solo installs have exactly one operator and no adminAccess flag is ever
+  // set (routes/admin.js's verifyAdmin bypasses the same check for the same
+  // reason) - there's no concrete account to attach to the audit log below,
+  // but that's true of every other /admin/* route in solo mode too.
+  if (config.mode === "solo") {
+    req.agentCaller = { local: false, accountFile: null, accountId: null };
+    return next();
   }
 
-  req.agentCaller = { local: false, accountFile: session.accountFile, accountId: session.accountId };
-  next();
+  const usernameHeader = req.headers.username;
+  const token = req.headers.token;
+  if (usernameHeader && token) {
+    try {
+      const account = readJSON(`accounts/${usernameHeader}.json`);
+      if (token === account.token && account.adminAccess === true) {
+        req.agentCaller = { local: false, accountFile: usernameHeader, accountId: account.accountId || null };
+        return next();
+      }
+    } catch (err) {
+      // fall through to 401 below
+    }
+  }
+
+  return res.status(401).json({
+    error: "This route requires admin credentials (username/token headers) when called over the network",
+  });
 }
 
 router.use(agentAuth);
 
 // Lightweight audit trail: every one of these endpoints can read customer
 // accounts, Stripe data or live server console output, so a non-local call
-// (the passkey-authenticated case) is worth a record of who asked for what.
+// (the admin-token-authenticated case) is worth a record of who asked for what.
 // Deliberately skipped for loopback callers - that traffic is the existing
 // local-agent use case and already as trusted as the host's own shell.
 router.use((req, res, next) => {
