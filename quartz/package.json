@@ -14,10 +14,11 @@
   "license": "GPL-3.0-or-later",
   "dependencies": {
     "@mysql/xdevapi": "^8.0.35",
+    "@simplewebauthn/server": "^14.0.0",
     "base62": "^2.0.2",
     "btoa": "^1.2.1",
-    "cron-parser": "^4.0.1",
     "cors": "^2.8.5",
+    "cron-parser": "^4.0.1",
     "decompress": "^4.2.1",
     "diff": "^5.1.0",
     "dotenv": "^16.0.3",

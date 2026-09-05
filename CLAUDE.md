@@ -277,13 +277,49 @@ The console wrapper at the top of `run.js` prints `[timestamp] [tag] message`, w
 - The **Modpack Checker** button on the admin dashboard opens `ModpackChecksModal.svelte`, which renders the results grouped by loader + game version (with per-row console tail on expand) or, while a run is in flight, its live progress — polling the same endpoint every 5s until `running` goes false.
 - Because a Forge pack can now be checked on several versions, `Modpacks.svelte` de-duplicates results per `platform:projectId` (`verifiedByPack`, built by the `buildChecksMap` helper), preferring the result matching the server's own version and otherwise the most recent.
 
-#### Agent Routes (`/agent`)
-- Endpoints in `routes/agent.js`, mounted at `/agent`, meant to be called locally by AI coding agents (e.g. Claude Code) working on this repo — not by Observer or any other client
-- Locked down by a `localOnly` middleware that rejects any request whose socket isn't `127.0.0.1`/`::1`; since `run.js` never sets `trust proxy`, `req.socket.remoteAddress` can't be spoofed via `X-Forwarded-For`
-- Endpoints are read-only by convention — they exist to give an agent visibility into live data (Stripe, accounts, servers) without it needing DB/API credentials of its own
+#### Agent Routes (`/agent`, `/agent-auth`)
+- Endpoints in `routes/agent.js`, mounted at `/agent`. Originally meant to be called only by a local AI agent (e.g. Claude Code) working on this repo; now also reachable over the network by a caller that has authenticated with a passkey — the intended non-local consumer is the Resolve customer support app, not Observer or any other client
+- Gated by an `agentAuth` middleware (`routes/agent.js`) with two paths in:
+  - **Loopback** — any request whose socket is `127.0.0.1`/`::1` is trusted outright, same as before this existed. Since `run.js` never sets `trust proxy`, `req.socket.remoteAddress` can't be spoofed via `X-Forwarded-For`.
+  - **Passkey (WebAuthn) session** — a non-local request needs `Authorization: Bearer <token>` from a successful `/agent-auth/login/verify` call. Sessions are short-lived (`scripts/agentSessions.js`, 20 minutes, in-memory only — lost on restart by design) and every non-local request is logged (`[agent] <accountFile> <method> <path>`) as an audit trail, since this now grants network access to customer accounts, Stripe data and live server console output.
+- `routes/agentAuth.js`, mounted at `/agent-auth`, is the passkey ceremony itself:
+  - `POST /agent-auth/passkeys/register/options` / `POST /agent-auth/passkeys/register/verify` — enroll a new passkey. Gated by the same `username`/`token` admin headers `routes/admin.js`'s `verifyAdmin` checks (solo mode falls back to the install's one account) — you have to already be logged into the panel as an admin to attach a passkey, which is the bootstrap step, done once per device.
+  - `GET /agent-auth/passkeys` / `DELETE /agent-auth/passkeys/:credentialId` — list/revoke your own passkeys. Same admin-header gate; a caller can never see or revoke another account's passkey.
+  - `POST /agent-auth/login/options` / `POST /agent-auth/login/verify` — the actual login, public by necessity (rate-limited separately from the panel-wide limiter — 20 requests/5min per IP). `login/options` returns a uniform response shape regardless of whether `username` is real, to avoid doubling as an account-enumeration oracle. `login/verify` checks the asserted credential belongs to the claimed `username` before verifying it, and updates the stored signature counter (`scripts/passkeys.js`) — a counter that stops increasing is the standard cloned-authenticator signal.
+  - `POST /agent-auth/logout` — revoke a session token early.
+  - Credentials persist in `assets/agentPasskeys.json` (id, public key, counter, transports, which account they belong to — never anything usable for impersonation on its own); in-flight challenges are in-memory only, one-time-use, 2-minute TTL.
+  - Relying party settings (`agentRpId`, `agentRpName`, `agentOrigins`) live in `config.txt`, falling back to `address` — `agentRpId` must be a domain the calling frontend is actually served from (or a registrable parent of it), and `agentOrigins` must be set explicitly for any origin beyond `https://<agentRpId>`.
+- `/agent`'s own endpoints are read-only by convention — they exist to give an agent (local or passkey-authenticated) visibility into live data (Stripe, accounts, servers) without it needing DB/API credentials of its own. This did not change when network access was added — a passkey session proves *who*, not that write access is suddenly safe to grant remotely.
+- Every endpoint carries a `// UI: "Category > Name"` comment directly above its handler in `routes/agent.js` — this is the display name/grouping a future consumer (e.g. the Resolve customer support app) should use to represent the route, plus a plain-language description and which file(s) the data is actually sourced from (a live file, or in-memory state that was never persisted). Keep this comment in sync with the route.
 - Current endpoints:
-  - `GET /agent/stripe/subscriptions?email=|accountId=|customerId=` — read-only Stripe subscription lookup for a customer
-- When adding a new agent endpoint: add it to `routes/agent.js` (inherits `localOnly` automatically), keep it read-only unless there's a specific reason not to, and document it in this list
+  - Billing
+    - `GET /agent/stripe/subscriptions?email=|accountId=|customerId=` — "Billing > Get Stripe Subscriptions". Stripe API, resolved via the account's `stripeCustomerId`.
+  - Account
+    - `GET /agent/account?email=|accountId=` — "Account > Get Account Object". `accounts/{type}:{identifier}.json`.
+    - `GET /agent/account/linked?email=|accountId=` — "Account > Get Linked Accounts". `scripts/accountLinking.js` across `accounts/*.json`.
+    - `GET /agent/account/resetState?email=|accountId=` — "Account > Get Reset State". `accounts/{type}:{identifier}.json` + Stripe API (`getCustomerCreationDate`).
+    - `GET /agent/account/servers?email=|accountId=` — "Account > Get Owned Servers". `accounts/{type}:{identifier}.json` joined against `servers/{id}/server.json`.
+  - Server
+    - `GET /agent/server/:id/state` — "Server > Get State". In-memory `scripts/mc.js` state.
+    - `GET /agent/server/:id/lastExit` — "Server > Get Last Exit Info". In-memory `scripts/mc.js` `lastExitInfo`.
+    - `GET /agent/server/:id/terminalTail?chars=` — "Server > Get Terminal Tail". In-memory `scripts/mc.js` `terminalOutput`.
+    - `GET /agent/server/:id/console?chars=` — "Server > Get Console Stream". Same terminal output, simplified via `scripts/files.js`; does not consume `mc.readTerminal()`'s shared cursor.
+    - `GET /agent/server/:id/config` — "Server > Get Server Config". `servers/:id/server.json`.
+    - `GET /agent/server/:id/loaderBuild` — "Server > Get Loader Build Info". Filesystem listing under `servers/:id/libraries/net/...`, via `mc.pickLoaderBuild()`/`mc.usesLoaderArgFile()`.
+    - `GET /agent/server/:id/fileExists?path=` — "Server > Get File Existence". Filesystem check under `servers/:id/...`, path-traversal-checked via `scripts/security/pathtraversal.js`.
+  - Modpack
+    - `GET /agent/server/:id/modpack/status` — "Modpack > Get Download Status". In-memory `scripts/mc.js` download state.
+    - `GET /agent/server/:id/modpack/progress` — "Modpack > Get Download Progress". In-memory `scripts/mc.js` progress state.
+    - `GET /agent/server/:id/modpack/modFilterStats` — "Modpack > Get Mod Filter Stats". In-memory `scripts/mc.js` `modFilterStats`, reflecting `servers/:id/mods/`.
+    - `GET /agent/server/:id/modpack/manualMods` — "Modpack > Get Pending Manual Mods". In-memory `scripts/mc.js` manual-mod-hold state.
+    - `GET /agent/modpack/installerJar?loader=&version=` — "Modpack > Get Installer Jar Availability". `assets/jars/` directory listing.
+  - Infrastructure
+    - `GET /agent/node/capacity` — "Node > Get Capacity". `assets/data.json` + live `servers/` count.
+    - "Node > Get Health Status" is **not implemented** — no heartbeat/health data exists anywhere yet to read.
+  - FTP
+    - `GET /agent/server/:id/ftp/mountStatus` — "FTP > Get Mount Status". `servers/:id/server.json` existence vs. the in-memory mount list `scripts/ftp.js` builds on each `startFtpServer()` call.
+    - `GET /agent/server/:id/ftp/keyStatus` — "FTP > Get Access Key Status". In-memory `scripts/security/rce.js` `fileAccessKeys` (existence only, never the key value).
+- When adding a new agent endpoint: add it to `routes/agent.js` (inherits `agentAuth` automatically), give it a `// UI: "Category > Name"` comment describing what it returns and its source file(s), keep it read-only unless there's a specific reason not to, and document it in this list
 
 #### Configuration
 

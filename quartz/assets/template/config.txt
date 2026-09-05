@@ -44,6 +44,21 @@ cloudflareKey=
 cloudflareEmail=
 cloudflareZone=
 
+# Passkey (WebAuthn) settings for the /agent API (routes/agent.js /
+# routes/agentAuth.js). These let a remote frontend (e.g. the Resolve
+# customer support app) authenticate with a passkey instead of needing
+# shell access to this host, which is otherwise the only way to reach
+# /agent's endpoints. Leave blank to fall back to `address` above.
+# The relying party ID - must be a domain the requesting frontend is
+# actually served from (or a registrable parent of it):
+agentRpId=
+# Friendly name shown in the OS passkey prompt:
+agentRpName=Arth Hosting
+# Comma-separated list of full origins (scheme+host[+port]) allowed to
+# complete a passkey ceremony, e.g. https://resolve.arthmc.xyz - defaults
+# to https://<agentRpId> if left blank:
+agentOrigins=
+
 # Security Settings:
 
 # Virus scans run whenever someone uploads a world file. Read clamav.net's documentation for setup 

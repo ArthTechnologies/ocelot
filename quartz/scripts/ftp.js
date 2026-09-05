@@ -84,7 +84,18 @@ function getTempToken(username) {
     return entry ? entry.split(':')[1] : undefined;
 }
 
+// Whether serverId is currently present in the live FTP mount list built by
+// the last startFtpServer() call. Read-only, no side effects. Exposed for
+// routes/agent.js ("FTP > Get Mount Status") so a stale/empty bind mount
+// (folder didn't exist yet at the last container rebuild) can be told apart
+// from "this server was never mounted" - see the "empty server folder" note
+// in startFtpServer() above.
+function isServerMounted(serverId) {
+    return users.some(user => user.split(':')[3] === String(serverId));
+}
+
 module.exports = {
   startFtpServer,
-    getTempToken
+    getTempToken,
+    isServerMounted
 };

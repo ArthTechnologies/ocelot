@@ -2925,6 +2925,12 @@ module.exports = {
   stop,
   kill,
   checkServer,
+  // Exposed read-only for routes/agent.js ("Server > Get Loader Build Info") -
+  // both are pure functions (no fs writes, no state), just moving the same
+  // decision pickLoaderBuild() makes at launch time into something an agent
+  // can query ahead of time.
+  pickLoaderBuild,
+  usesLoaderArgFile,
   readTerminal,
   getTerminalTail,
   writeTerminal,

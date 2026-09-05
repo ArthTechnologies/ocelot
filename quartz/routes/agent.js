@@ -5,25 +5,63 @@ const utils = require("../scripts/utils.js");
 const readJSON = utils.readJSON;
 const config = utils.getConfig();
 const stripe = require("stripe")(config.stripeKey);
+const mc = require("../scripts/mc.js");
+const files = require("../scripts/files.js");
+const ftp = require("../scripts/ftp.js");
+const accountLinking = require("../scripts/accountLinking.js");
+const pathTraversal = require("../scripts/security/pathtraversal.js");
+const security = require("../scripts/security/rce.js");
+const stripeScripts = require("../scripts/stripe.js");
+const agentSessions = require("../scripts/agentSessions.js");
 
-// Routes under here are for local automation/agent use only (e.g. Claude Code
-// running on the same host). They are never exposed to the internet — the
-// panel's own frontend and mobile clients must NOT call these.
-function localOnly(req, res, next) {
+// Routes under here were originally local-automation-only (e.g. Claude Code
+// running on the same host). They're now also reachable over the network by
+// a caller that has authenticated with a passkey (see routes/agentAuth.js,
+// mounted at /agent-auth) — that's what lets a separate frontend like the
+// Resolve customer support app call them without shell access to this host.
+// Loopback callers are still trusted outright with no session needed, same
+// as before, since that's the same trust boundary the host's own shell
+// already has.
+function agentAuth(req, res, next) {
   const ip = req.socket.remoteAddress || req.ip || "";
   const isLoopback =
     ip === "127.0.0.1" ||
     ip === "::1" ||
     ip === "::ffff:127.0.0.1";
 
-  if (!isLoopback) {
-    return res.status(403).json({ error: "This route is only accessible from localhost" });
+  if (isLoopback) {
+    req.agentCaller = { local: true };
+    return next();
   }
 
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
+  const session = agentSessions.getSession(token);
+
+  if (!session) {
+    return res.status(401).json({
+      error: "This route requires a passkey session (Authorization: Bearer <token>) when called over the network",
+      loginUrl: "/agent-auth/login/options",
+    });
+  }
+
+  req.agentCaller = { local: false, accountFile: session.accountFile, accountId: session.accountId };
   next();
 }
 
-router.use(localOnly);
+router.use(agentAuth);
+
+// Lightweight audit trail: every one of these endpoints can read customer
+// accounts, Stripe data or live server console output, so a non-local call
+// (the passkey-authenticated case) is worth a record of who asked for what.
+// Deliberately skipped for loopback callers - that traffic is the existing
+// local-agent use case and already as trusted as the host's own shell.
+router.use((req, res, next) => {
+  if (req.agentCaller && !req.agentCaller.local) {
+    console.log(`[agent] ${req.agentCaller.accountFile} ${req.method} ${req.originalUrl}`);
+  }
+  next();
+});
 
 // Find the account JSON (and its filename/accountId) matching an email or accountId.
 function findAccount({ email, accountId }) {
@@ -52,7 +90,30 @@ function findAccount({ email, accountId }) {
   return null;
 }
 
+// Strips an account file down to fields safe to hand to an agent - never
+// password/salt, and the token's presence rather than its value (a valid
+// token is a live session credential, same reasoning as never logging the
+// account object elsewhere in the codebase).
+function toSafeAccount(file, data) {
+  return {
+    account: file.replace(/\.json$/, ""),
+    accountId: data.accountId || null,
+    email: data.email || null,
+    type: data.type || null,
+    servers: Array.isArray(data.servers) ? data.servers : [],
+    freeServers: data.freeServers || 0,
+    lastSignIn: data.lastSignIn || null,
+    resetAttempts: data.resetAttempts || 0,
+    adminAccess: data.adminAccess === true,
+    hasToken: !!data.token,
+  };
+}
+
 // GET /agent/stripe/subscriptions?email=... or ?accountId=... or ?customerId=...
+// UI: "Billing > Get Stripe Subscriptions" - a customer's Stripe subscription
+// history/status (active, cancelled, past_due, etc). Source: the Stripe API
+// (stripe.subscriptions.list), resolved via the account's stripeCustomerId in
+// accounts/{type}:{identifier}.json when no customerId is given directly.
 // Read-only lookup of a customer's Stripe subscriptions.
 router.get("/stripe/subscriptions", async (req, res) => {
   try {
@@ -124,6 +185,406 @@ router.get("/stripe/subscriptions", async (req, res) => {
     console.error("Error in /agent/stripe/subscriptions:", err);
     res.status(500).json({ error: "Failed to fetch subscriptions" });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Account
+// ---------------------------------------------------------------------------
+
+// GET /agent/account?email=...|accountId=...
+// UI: "Account > Get Account Object" - a single account's core fields (id,
+// email, login type, server list, plan/free-slot counts). Source:
+// accounts/{type}:{identifier}.json.
+router.get("/account", (req, res) => {
+  const { email, accountId } = req.query;
+  if (!email && !accountId) {
+    return res.status(400).json({ error: "Provide one of: email, accountId" });
+  }
+  const found = findAccount({ email, accountId });
+  if (!found) return res.status(404).json({ error: "No matching account found" });
+  res.json(toSafeAccount(found.file, found.data));
+});
+
+// GET /agent/account/linked?email=...|accountId=...
+// UI: "Account > Get Linked Accounts" - every account file sharing the same
+// billing email (the duplicate email/Discord/Google signup case). Source:
+// scripts/accountLinking.js (findAccountsByEmail), reading across
+// accounts/*.json.
+router.get("/account/linked", (req, res) => {
+  const { email, accountId } = req.query;
+  if (!email && !accountId) {
+    return res.status(400).json({ error: "Provide one of: email, accountId" });
+  }
+
+  let targetEmail = email || null;
+  if (!targetEmail) {
+    const found = findAccount({ accountId });
+    if (!found) return res.status(404).json({ error: "No matching account found" });
+    targetEmail = found.data.email || null;
+  }
+  if (!targetEmail) {
+    return res.status(404).json({ error: "Account has no billing email on file" });
+  }
+
+  const linked = accountLinking.findAccountsByEmail(targetEmail);
+  res.json({
+    email: targetEmail,
+    accounts: linked.map((a) => toSafeAccount(a.file, a.data)),
+  });
+});
+
+// GET /agent/account/resetState?email=...|accountId=...
+// UI: "Account > Get Reset State" - password-reset attempt count, whether a
+// session token is currently set, and the Stripe customer's creation date
+// (the value the self-service reset flow checks the client-supplied date
+// against). Source: accounts/{type}:{identifier}.json for resetAttempts/
+// token; the Stripe API (getCustomerCreationDate) for the creation date.
+router.get("/account/resetState", async (req, res) => {
+  const { email, accountId } = req.query;
+  if (!email && !accountId) {
+    return res.status(400).json({ error: "Provide one of: email, accountId" });
+  }
+  const found = findAccount({ email, accountId });
+  if (!found) return res.status(404).json({ error: "No matching account found" });
+
+  let stripeCreatedAt = null;
+  const lookupEmail = found.data.email || null;
+  if (lookupEmail) {
+    try {
+      stripeCreatedAt = await stripeScripts.getCustomerCreationDate(lookupEmail);
+    } catch (err) {
+      console.error("Error fetching Stripe customer creation date in /agent/account/resetState:", err);
+    }
+  }
+
+  res.json({
+    account: found.file.replace(/\.json$/, ""),
+    accountId: found.data.accountId || null,
+    resetAttempts: found.data.resetAttempts || 0,
+    resetAttemptsExhausted: (found.data.resetAttempts || 0) >= 5,
+    hasToken: !!found.data.token,
+    stripeCustomerCreatedAt: stripeCreatedAt,
+  });
+});
+
+// GET /agent/account/servers?email=...|accountId=...
+// UI: "Account > Get Owned Servers" - the servers an account references,
+// cross-checked against each server's own recorded owner for mismatches.
+// Source: accounts/{type}:{identifier}.json ("servers" array) joined against
+// servers/{id}/server.json ("accountId").
+router.get("/account/servers", (req, res) => {
+  const { email, accountId } = req.query;
+  if (!email && !accountId) {
+    return res.status(400).json({ error: "Provide one of: email, accountId" });
+  }
+  const found = findAccount({ email, accountId });
+  if (!found) return res.status(404).json({ error: "No matching account found" });
+
+  const servers = [];
+  const serverIds = Array.isArray(found.data.servers) ? found.data.servers : [];
+  for (const serverId of serverIds) {
+    const idStr = String(serverId).split(":")[0]; // strip ":freed" suffix
+    const jsonPath = `servers/${idStr}/server.json`;
+    if (!fs.existsSync(jsonPath)) {
+      servers.push({ id: serverId, missing: true });
+      continue;
+    }
+    try {
+      const s = readJSON(jsonPath);
+      servers.push({
+        id: serverId,
+        name: s.name || null,
+        software: s.software || null,
+        version: s.version || null,
+        state: mc.getState(idStr),
+        accountId: s.accountId || null,
+        ownerMismatch: s.accountId && s.accountId !== found.data.accountId,
+      });
+    } catch (err) {
+      servers.push({ id: serverId, missing: true, error: String(err) });
+    }
+  }
+
+  res.json({ account: found.file.replace(/\.json$/, ""), servers });
+});
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+// GET /agent/server/:id/state
+// UI: "Server > Get State" - current run state (e.g. running/stopped).
+// Source: in-memory state in scripts/mc.js, set at runtime rather than
+// persisted to a file.
+router.get("/server/:id/state", (req, res) => {
+  res.json({ id: req.params.id, state: mc.getState(req.params.id) });
+});
+
+// GET /agent/server/:id/lastExit
+// UI: "Server > Get Last Exit Info" - how the process last exited (signal /
+// exit code), including whether it looks like an OOM kill. Source: in-memory
+// lastExitInfo in scripts/mc.js, set from the Node child_process "exit"
+// event.
+router.get("/server/:id/lastExit", (req, res) => {
+  res.json({ id: req.params.id, lastExit: mc.getLastExitInfo(req.params.id) });
+});
+
+// GET /agent/server/:id/terminalTail?chars=4000
+// UI: "Server > Get Terminal Tail" - the last N characters of raw console
+// output. Source: in-memory terminalOutput in scripts/mc.js, fed by the
+// server process's stdout.
+router.get("/server/:id/terminalTail", (req, res) => {
+  const chars = parseInt(req.query.chars) || 4000;
+  res.json({ id: req.params.id, tail: mc.getTerminalTail(req.params.id, chars) });
+});
+
+// GET /agent/server/:id/console?chars=4000
+// UI: "Server > Get Console Stream" - the same console output, run through
+// the same simplification the panel's terminal view uses. Source:
+// scripts/mc.js terminal output plus servers/:id/server.json for the
+// software type. Deliberately does NOT call mc.readTerminal() directly -
+// that function advances a shared read cursor other consumers rely on, so
+// this re-simplifies a tail instead of consuming it.
+router.get("/server/:id/console", (req, res) => {
+  const id = req.params.id;
+  const jsonPath = `servers/${id}/server.json`;
+  if (!fs.existsSync(jsonPath)) {
+    return res.status(404).json({ error: "Server not found" });
+  }
+  const chars = parseInt(req.query.chars) || 4000;
+  const server = readJSON(jsonPath);
+  const tail = mc.getTerminalTail(id, chars);
+  res.json({ id, console: files.simplifyTerminal(tail, server.software) });
+});
+
+// GET /agent/server/:id/config
+// UI: "Server > Get Server Config" - software, version, RAM/CPU allocation,
+// loader, special plugins/datapacks. Source: servers/:id/server.json.
+router.get("/server/:id/config", (req, res) => {
+  const id = req.params.id;
+  const jsonPath = `servers/${id}/server.json`;
+  if (!fs.existsSync(jsonPath)) {
+    return res.status(404).json({ error: "Server not found" });
+  }
+  const s = readJSON(jsonPath);
+  res.json({
+    id,
+    name: s.name || null,
+    software: s.software || null,
+    version: s.version || null,
+    state: mc.getState(id),
+    ramOverrideGB: s.ramOverrideGB ?? null,
+    cpuCoresOverride: s.cpuCoresOverride ?? null,
+    specialPlugins: s.specialPlugins || [],
+    specialDatapacks: s.specialDatapacks || [],
+    accountId: s.accountId || null,
+    subdomain: s.subdomain || null,
+    adminServer: s.adminServer === true,
+    modpackCheck: s.modpackCheck === true,
+  });
+});
+
+// GET /agent/server/:id/loaderBuild
+// UI: "Server > Get Loader Build Info" - which Forge/NeoForge build the
+// launch command would pick for this server, and whether it actually has the
+// unix_args.txt file the launch line points at. Source: filesystem listing
+// of servers/:id/libraries/net/{minecraftforge/forge,neoforged/neoforge},
+// via the same pickLoaderBuild()/usesLoaderArgFile() logic scripts/mc.js
+// uses at launch time.
+router.get("/server/:id/loaderBuild", (req, res) => {
+  const id = req.params.id;
+  const jsonPath = `servers/${id}/server.json`;
+  if (!fs.existsSync(jsonPath)) {
+    return res.status(404).json({ error: "Server not found" });
+  }
+  const s = readJSON(jsonPath);
+  const software = (s.software || "").toLowerCase();
+  const loaderDirs = {
+    forge: "minecraftforge/forge",
+    neoforge: "neoforged/neoforge",
+  };
+  const loaderDir = loaderDirs[software];
+  if (!loaderDir) {
+    return res.status(400).json({ error: `Server software "${s.software}" has no loader build directory` });
+  }
+  const libDir = `servers/${id}/libraries/net/${loaderDir}`;
+  let builds = [];
+  try {
+    builds = fs
+      .readdirSync(libDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => ({
+        build: entry.name,
+        hasArgFile: fs.existsSync(`${libDir}/${entry.name}/unix_args.txt`),
+      }));
+  } catch (err) {
+    // libDir missing entirely - report as no builds rather than erroring
+  }
+
+  res.json({
+    id,
+    software: s.software,
+    version: s.version,
+    usesLoaderArgFile: mc.usesLoaderArgFile(String(s.version || "")),
+    pickedBuild: mc.pickLoaderBuild(libDir, String(s.version || "")) || null,
+    builds,
+  });
+});
+
+// GET /agent/server/:id/fileExists?path=logs/2026-06-28-9.log.gz
+// UI: "Server > Get File Existence" - whether a specific path under a
+// server's folder exists on disk (e.g. a log file a customer references),
+// plus its size/modified time. Source: filesystem check under
+// servers/:id/..., path-traversal-checked via
+// scripts/security/pathtraversal.js.
+router.get("/server/:id/fileExists", (req, res) => {
+  const id = req.params.id;
+  const rawPath = req.query.path;
+  if (!rawPath) return res.status(400).json({ error: "Provide path" });
+
+  const resolved = pathTraversal.resolveWithin(`servers/${id}`, rawPath);
+  if (!resolved) return res.status(400).json({ error: "Invalid path" });
+
+  if (!fs.existsSync(resolved)) {
+    return res.json({ id, path: rawPath, exists: false });
+  }
+  const stat = fs.statSync(resolved);
+  res.json({
+    id,
+    path: rawPath,
+    exists: true,
+    isDirectory: stat.isDirectory(),
+    size: stat.size,
+    modifiedAt: stat.mtime,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Modpack / install
+// ---------------------------------------------------------------------------
+
+// GET /agent/server/:id/modpack/status
+// UI: "Modpack > Get Download Status" - whether a modpack download is
+// currently active or has settled. Source: in-memory download-state tracking
+// in scripts/mc.js, keyed by server id.
+router.get("/server/:id/modpack/status", (req, res) => {
+  const id = req.params.id;
+  res.json({
+    id,
+    active: mc.isModpackDownloadActive(id),
+    settled: mc.isModpackDownloadSettled(id),
+  });
+});
+
+// GET /agent/server/:id/modpack/progress
+// UI: "Modpack > Get Download Progress" - per-mod and archive download
+// progress counters. Source: in-memory progress state in scripts/mc.js
+// (getDownloadProgress, getArchiveDownloadProgress).
+router.get("/server/:id/modpack/progress", (req, res) => {
+  const id = req.params.id;
+  res.json({
+    id,
+    mods: mc.getDownloadProgress(id),
+    archive: mc.getArchiveDownloadProgress(id),
+  });
+});
+
+// GET /agent/server/:id/modpack/modFilterStats
+// UI: "Modpack > Get Mod Filter Stats" - expected vs. installed vs.
+// client-side-removed vs. conflict-disabled mod counts from the last
+// install. Source: in-memory modFilterStats in scripts/mc.js, which reflects
+// the actual contents of servers/:id/mods/ after install.
+router.get("/server/:id/modpack/modFilterStats", (req, res) => {
+  res.json({ id: req.params.id, stats: mc.getModFilterStats(req.params.id) });
+});
+
+// GET /agent/server/:id/modpack/manualMods
+// UI: "Modpack > Get Pending Manual Mods" - mods CurseForge blocked from
+// third-party download that are waiting on a customer upload before the
+// server can boot. Source: in-memory manual-mod-hold state in
+// scripts/mc.js, cross-referenced against assets/clientsidemodids.txt.
+router.get("/server/:id/modpack/manualMods", (req, res) => {
+  res.json({ id: req.params.id, pending: mc.getPendingManualMods(req.params.id) });
+});
+
+// GET /agent/modpack/installerJar?loader=neoforge&version=1.21.1
+// UI: "Modpack > Get Installer Jar Availability" - whether the shared loader
+// installer jar for a given loader+version exists in the panel's own asset
+// pool (as opposed to something the customer's pack is missing). Source:
+// assets/jars/ directory listing.
+router.get("/modpack/installerJar", (req, res) => {
+  const { loader, version } = req.query;
+  if (!pathTraversal.isSafePathSegment(loader) || !pathTraversal.isSafePathSegment(version)) {
+    return res.status(400).json({ error: "Provide loader and version" });
+  }
+  let jars = [];
+  try {
+    jars = fs.readdirSync("assets/jars").filter((f) => f.startsWith(`${loader}-${version}-`));
+  } catch (err) {
+    // assets/jars missing entirely - report as unavailable rather than erroring
+  }
+  res.json({ loader, version, available: jars.length > 0, matches: jars });
+});
+
+// ---------------------------------------------------------------------------
+// Infrastructure
+// ---------------------------------------------------------------------------
+
+// GET /agent/node/capacity
+// UI: "Node > Get Capacity" - max vs. current server count on this node.
+// Source: assets/data.json, refreshed against a live count of the servers/
+// directory (same figures GET /node/ already reports to Observer).
+router.get("/node/capacity", (req, res) => {
+  res.json({
+    maxServers: config.maxServers,
+    numServers: fs.readdirSync("servers").length,
+  });
+});
+
+// Node > Get Health Status is not implemented - there is currently no
+// heartbeat/health data recorded anywhere for a node (routes/node.js has no
+// concept of "is this node up"), so there is nothing to read yet. Would need
+// new instrumentation (a heartbeat write from each node, polled centrally)
+// before this could be a real endpoint.
+
+// ---------------------------------------------------------------------------
+// FTP
+// ---------------------------------------------------------------------------
+
+// GET /agent/server/:id/ftp/mountStatus
+// UI: "FTP > Get Mount Status" - whether a server's folder currently exists
+// on disk vs. whether it's present in the FTP container's live mount list,
+// so a stale/empty bind mount (folder didn't exist yet at the last FTP
+// container rebuild) can be told apart from "never mounted." Source:
+// filesystem check of servers/:id/server.json, cross-referenced against the
+// in-memory mount list scripts/ftp.js builds on each startFtpServer() call.
+router.get("/server/:id/ftp/mountStatus", (req, res) => {
+  const id = req.params.id;
+  const folderExists = fs.existsSync(`servers/${id}/server.json`);
+  const mounted = ftp.isServerMounted(id);
+  res.json({
+    id,
+    folderExists,
+    mounted,
+    // Folder exists now but wasn't there at the last FTP rebuild - the live
+    // container likely has a stale empty bind mount and needs a restart.
+    likelyStaleMount: folderExists && !mounted,
+  });
+});
+
+// GET /agent/server/:id/ftp/keyStatus
+// UI: "FTP > Get Access Key Status" - whether a server currently has a live
+// FTP access key (never the key value itself). Source: in-memory
+// fileAccessKeys in scripts/security/rce.js.
+router.get("/server/:id/ftp/keyStatus", (req, res) => {
+  const id = req.params.id;
+  let hasKey = true;
+  try {
+    security.getFileAccessKey(id);
+  } catch (err) {
+    hasKey = false;
+  }
+  res.json({ id, hasKey });
 });
 
 module.exports = router;
