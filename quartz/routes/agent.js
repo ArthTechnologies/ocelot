@@ -382,6 +382,53 @@ router.get("/account/servers", (req, res) => {
   res.json({ account: found.file.replace(/\.json$/, ""), servers });
 });
 
+// GET /agent/account/byServer?serverId=2
+// UI: "Account > Get Account By Server" - the owning account for a server id.
+// Resolved from servers/:id/server.json's own accountId, falling back to a
+// scan of accounts/*.json "servers" arrays when that field is absent or
+// stale. Lets a ticket that only names a server still reach its account,
+// without the caller having to hold (or correctly format) an account id.
+// Source: servers/:id/server.json + accounts/*.json.
+router.get("/account/byServer", (req, res) => {
+  const serverId = req.query.serverId;
+  if (!pathTraversal.isSafePathSegment(serverId)) {
+    return res.status(400).json({ error: "Provide serverId" });
+  }
+  const jsonPath = `servers/${serverId}/server.json`;
+  if (!fs.existsSync(jsonPath)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+  const s = readJSON(jsonPath);
+
+  let found = s.accountId ? findAccount({ accountId: s.accountId }) : null;
+  if (!found && fs.existsSync("accounts")) {
+    const idStr = String(serverId);
+    for (const file of fs.readdirSync("accounts").filter((f) => f.endsWith(".json"))) {
+      let data;
+      try {
+        data = readJSON(`accounts/${file}`);
+      } catch (err) {
+        continue;
+      }
+      const owns =
+        Array.isArray(data.servers) && data.servers.some((sv) => String(sv).split(":")[0] === idStr);
+      if (owns) {
+        found = { file, data };
+        break;
+      }
+    }
+  }
+  if (!found) {
+    return res.status(404).json({ error: "No account owns this server", reason: "account_not_found" });
+  }
+
+  res.json({
+    server: { id: String(serverId), name: s.name || null, accountIdOnServer: s.accountId || null },
+    account: toSafeAccount(found.file, found.data),
+    ownerMismatch: !!(s.accountId && found.data.accountId && s.accountId !== found.data.accountId),
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
@@ -433,7 +480,14 @@ router.get("/server/:id/console", (req, res) => {
 
 // GET /agent/server/:id/config
 // UI: "Server > Get Server Config" - software, version, RAM/CPU allocation,
-// loader, special plugins/datapacks. Source: servers/:id/server.json.
+// loader, special plugins/datapacks, plus "leftoverSignals": on-disk traces
+// of a *previous* server software (Bukkit/Paper/Spigot config files, a
+// non-empty plugins/ dir, extra world/datapacks folders, stray loader jars)
+// and any Paper version_history.json. A server switched between stacks
+// (Paper -> NeoForge, etc) very often keeps booting against the old stack's
+// files, which is a common silent cause of startup failure - surfacing it
+// here saves a round of manual file poking. Source: servers/:id/server.json
+// plus lightweight fs.existsSync/readdirSync checks under servers/:id/.
 router.get("/server/:id/config", (req, res) => {
   const id = req.params.id;
   const jsonPath = `servers/${id}/server.json`;
@@ -441,6 +495,43 @@ router.get("/server/:id/config", (req, res) => {
     return res.status(404).json({ error: "Server not found" });
   }
   const s = readJSON(jsonPath);
+
+  const base = `servers/${id}`;
+  const has = (rel) => fs.existsSync(`${base}/${rel}`);
+  const listSafe = (rel, filter) => {
+    try {
+      const out = fs.readdirSync(`${base}/${rel}`);
+      return filter ? out.filter(filter) : out;
+    } catch (err) {
+      return [];
+    }
+  };
+  const leftoverSignals = {
+    bukkitConfigs: [
+      "bukkit.yml",
+      "spigot.yml",
+      "paper.yml",
+      "paper-global.yml",
+      "paper-world-defaults.yml",
+      "commands.yml",
+      "help.yml",
+      "permissions.yml",
+    ].filter(has),
+    pluginJars: listSafe("plugins", (f) => f.endsWith(".jar")),
+    worldDatapacks: listSafe("world/datapacks"),
+    strayLoaderJars: listSafe(
+      "",
+      (f) => /\.jar$/i.test(f) && /(forge|neoforge|fabric)/i.test(f) && f !== "server.jar"
+    ),
+  };
+  let paperVersionHistory = null;
+  try {
+    const vh = readJSON(`${base}/version_history.json`);
+    if (vh && vh.currentVersion) paperVersionHistory = vh.currentVersion;
+  } catch (err) {
+    /* not a Paper-family server, or no history file */
+  }
+
   res.json({
     id,
     name: s.name || null,
@@ -455,6 +546,8 @@ router.get("/server/:id/config", (req, res) => {
     subdomain: s.subdomain || null,
     adminServer: s.adminServer === true,
     modpackCheck: s.modpackCheck === true,
+    leftoverSignals,
+    paperVersionHistory,
   });
 });
 
@@ -531,6 +624,163 @@ router.get("/server/:id/fileExists", (req, res) => {
     size: stat.size,
     modifiedAt: stat.mtime,
   });
+});
+
+// GET /agent/server/:id/listDir?path=world/datapacks
+// UI: "Server > List Directory" - the immediate entries (name, type, size,
+// mtime) of one directory under a server's folder, non-recursive, capped at
+// 500 entries. Lets an agent see what is actually on disk - leftover config
+// from a previous server software, datapack folders, mods, crash reports -
+// without a dedicated route per location. `path` defaults to the server root.
+// Source: filesystem listing under servers/:id/..., path-traversal-checked
+// via scripts/security/pathtraversal.js.
+router.get("/server/:id/listDir", (req, res) => {
+  const id = req.params.id;
+  const rawPath = typeof req.query.path === "string" ? req.query.path : "";
+
+  const resolved = pathTraversal.resolveWithin(`servers/${id}`, rawPath, { allowRoot: true });
+  if (!resolved) return res.status(400).json({ error: "Invalid path" });
+  if (!fs.existsSync(resolved)) return res.json({ id, path: rawPath || ".", exists: false });
+
+  const stat = fs.statSync(resolved);
+  if (!stat.isDirectory()) {
+    return res.status(400).json({ error: "Path is a file, not a directory - use fileExists or fileText" });
+  }
+
+  let entries;
+  try {
+    entries = fs
+      .readdirSync(resolved, { withFileTypes: true })
+      .slice(0, 500)
+      .map((e) => {
+        const entry = { name: e.name, type: e.isDirectory() ? "dir" : "file", size: null, modifiedAt: null };
+        try {
+          const st = fs.statSync(`${resolved}/${e.name}`);
+          entry.size = st.isDirectory() ? null : st.size;
+          entry.modifiedAt = st.mtime;
+        } catch (err) {
+          /* broken symlink or race - leave size/mtime null */
+        }
+        return entry;
+      });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to read directory" });
+  }
+
+  res.json({ id, path: rawPath || ".", exists: true, entryCount: entries.length, truncated: entries.length === 500, entries });
+});
+
+// GET /agent/server/:id/fileText?path=logs/latest.log&maxBytes=20000
+// UI: "Server > Read Text File" - a bounded slice of one plain-text config or
+// log file under a server's folder. Only text-shaped extensions are allowed
+// (.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh
+// .bat); anything else is refused. When the file is larger than maxBytes the
+// LAST maxBytes are returned (truncatedStart: true) so a log tail is the
+// default. maxBytes defaults to 20000, hard cap 200000. Source: filesystem
+// read under servers/:id/..., path-traversal-checked via
+// scripts/security/pathtraversal.js.
+router.get("/server/:id/fileText", (req, res) => {
+  const id = req.params.id;
+  const rawPath = req.query.path;
+  if (!rawPath) return res.status(400).json({ error: "Provide path" });
+
+  const resolved = pathTraversal.resolveWithin(`servers/${id}`, rawPath);
+  if (!resolved) return res.status(400).json({ error: "Invalid path" });
+
+  const ALLOWED = /\.(log|txt|properties|ya?ml|json|mcmeta|toml|cfg|conf|ini|sh|bat)$/i;
+  if (!ALLOWED.test(resolved)) {
+    return res.status(400).json({ error: "Only plain-text config/log files can be read through this route" });
+  }
+
+  if (!fs.existsSync(resolved)) return res.json({ id, path: rawPath, exists: false });
+  const stat = fs.statSync(resolved);
+  if (stat.isDirectory()) return res.status(400).json({ error: "Path is a directory - use listDir" });
+
+  let maxBytes = parseInt(req.query.maxBytes) || 20000;
+  if (!Number.isFinite(maxBytes) || maxBytes < 1) maxBytes = 20000;
+  if (maxBytes > 200000) maxBytes = 200000;
+
+  const readLen = Math.min(stat.size, maxBytes);
+  const start = stat.size > maxBytes ? stat.size - maxBytes : 0;
+  const buf = Buffer.alloc(readLen);
+  const fd = fs.openSync(resolved, "r");
+  try {
+    fs.readSync(fd, buf, 0, readLen, start);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  res.json({
+    id,
+    path: rawPath,
+    exists: true,
+    totalBytes: stat.size,
+    returnedBytes: readLen,
+    truncatedStart: start > 0,
+    modifiedAt: stat.mtime,
+    content: buf.toString("utf-8"),
+  });
+});
+
+// GET /agent/server/:id/logScan?lines=80
+// UI: "Server > Scan Latest Log" - the tail of logs/latest.log (last `lines`
+// lines, default 80, cap 400), plus every line in the last ~1MB of it that
+// looks like an error / fatal / stacktrace frame / "can't proceed" / "failed
+// to" (capped at 120), plus the name+mtime of the newest crash report.
+// Purpose-built for "why won't this server start". Source:
+// servers/:id/logs/latest.log and servers/:id/crash-reports/.
+router.get("/server/:id/logScan", (req, res) => {
+  const id = req.params.id;
+  const base = `servers/${id}`;
+  if (!fs.existsSync(`${base}/server.json`)) {
+    return res.status(404).json({ error: "Server not found" });
+  }
+
+  let tailLines = parseInt(req.query.lines) || 80;
+  if (!Number.isFinite(tailLines) || tailLines < 1) tailLines = 80;
+  if (tailLines > 400) tailLines = 400;
+
+  const logPath = `${base}/logs/latest.log`;
+  let logExists = false;
+  let logModifiedAt = null;
+  let tail = [];
+  let notable = [];
+
+  if (fs.existsSync(logPath)) {
+    logExists = true;
+    const stat = fs.statSync(logPath);
+    logModifiedAt = stat.mtime;
+    const cap = 1024 * 1024;
+    const start = stat.size > cap ? stat.size - cap : 0;
+    const buf = Buffer.alloc(stat.size - start);
+    const fd = fs.openSync(logPath, "r");
+    try {
+      fs.readSync(fd, buf, 0, buf.length, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = buf.toString("utf-8").split(/\r?\n/);
+    tail = lines.slice(-tailLines);
+    const re = /(ERROR|FATAL|SEVERE|Exception|Caused by:|\bat [\w.$]+\(|can't proceed|Failed to |Missing (data pack|metadata)|Could not |Unable to |crash report)/i;
+    notable = lines.filter((l) => re.test(l)).slice(-120);
+  }
+
+  let newestCrashReport = null;
+  const crashDir = `${base}/crash-reports`;
+  if (fs.existsSync(crashDir)) {
+    try {
+      const reports = fs
+        .readdirSync(crashDir)
+        .filter((f) => f.endsWith(".txt"))
+        .map((f) => ({ name: f, modifiedAt: fs.statSync(`${crashDir}/${f}`).mtime }))
+        .sort((a, b) => b.modifiedAt - a.modifiedAt);
+      newestCrashReport = reports[0] || null;
+    } catch (err) {
+      /* unreadable crash-reports dir - leave null */
+    }
+  }
+
+  res.json({ id, logExists, logModifiedAt, tailLineCount: tail.length, tail, notableCount: notable.length, notable, newestCrashReport });
 });
 
 // ---------------------------------------------------------------------------
