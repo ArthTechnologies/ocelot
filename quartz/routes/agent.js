@@ -12,6 +12,9 @@ const accountLinking = require("../scripts/accountLinking.js");
 const pathTraversal = require("../scripts/security/pathtraversal.js");
 const security = require("../scripts/security/rce.js");
 const stripeScripts = require("../scripts/stripe.js");
+const backups = require("../scripts/backups.js");
+const schedules = require("../scripts/schedules.js");
+const os = require("os");
 
 // Routes under here were originally local-automation-only (e.g. Claude Code
 // running on the same host). They're now also reachable over the network by
@@ -380,6 +383,288 @@ router.get("/account/servers", (req, res) => {
   }
 
   res.json({ account: found.file.replace(/\.json$/, ""), servers });
+});
+
+// Every account file sharing this account's billing email. A server's trashbin
+// folder and its subscription are recorded against whichever login *owned* it,
+// so an account reached through its second login method finds neither unless
+// the whole group is resolved. Mirrors resolveGroup() in routes/server/restore.js.
+function resolveAccountGroup(found) {
+  const members = [];
+  const seen = new Set();
+  let linked = [];
+  try {
+    linked = accountLinking.getLinkedAccountFiles(found.file.replace(/\.json$/, ""), found.data) || [];
+  } catch (err) {
+    /* fall back to the single account below */
+  }
+  for (const file of linked) {
+    const name = String(file).replace(/\.json$/, "");
+    if (seen.has(name)) continue;
+    const data = readJSON(`accounts/${file}`);
+    if (!data || !data.accountId) continue;
+    seen.add(name);
+    members.push({ name, data });
+  }
+  const selfName = found.file.replace(/\.json$/, "");
+  if (!seen.has(selfName)) members.push({ name: selfName, data: found.data });
+  return members;
+}
+
+// GET /agent/account/archivedServers?email=|accountId=|account=
+// UI: "Account > Get Archived Servers" - every expired/removed server of this
+// account still sitting in trashbin/, with enough detail to say whether it is
+// worth restoring: world size, mod/plugin counts, last-played date, player
+// count and what's missing. Archives are named "trashbin/{id}-{ownerAccount}",
+// so this resolves the account's whole linked login group first (an archive
+// created under a Google login is invisible from the matching email login).
+// "-displaced-" copies parked by /server/restore/:id/conflict/resolve are
+// listed separately and never presented as the primary archive. Source:
+// trashbin/ + each archive's own server.json/world/usercache.
+router.get("/account/archivedServers", async (req, res) => {
+  const { email, accountId, account } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
+  }
+  const found = findAccount({ email, accountId, account });
+  if (!found) {
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
+
+  const members = resolveAccountGroup(found);
+  const memberNames = members.map((m) => m.name);
+
+  let entries = [];
+  try {
+    entries = fs.readdirSync("trashbin", { withFileTypes: true }).filter((e) => e.isDirectory());
+  } catch (err) {
+    return res.json({ account: found.file.replace(/\.json$/, ""), groupMembers: memberNames, archives: [], displaced: [], note: "No trashbin directory on this node." });
+  }
+
+  const archives = [];
+  const displaced = [];
+  for (const entry of entries) {
+    // "{id}-{owner}" exactly, or "{id}-{owner}-displaced-{ts}".
+    const dash = entry.name.indexOf("-");
+    if (dash === -1) continue;
+    const id = entry.name.slice(0, dash);
+    const rest = entry.name.slice(dash + 1);
+    const displacedAt = rest.indexOf("-displaced-");
+    const owner = displacedAt === -1 ? rest : rest.slice(0, displacedAt);
+    if (!memberNames.includes(owner)) continue;
+    (displacedAt === -1 ? archives : displaced).push({ id, owner, dir: `trashbin/${entry.name}` });
+  }
+
+  const describe = async (a) => {
+    const dir = a.dir;
+    const s = readJSON(`${dir}/server.json`);
+    const countIn = (sub) => {
+      try {
+        return fs.readdirSync(`${dir}/${sub}`).filter((f) => !f.startsWith(".")).length;
+      } catch (err) {
+        return 0;
+      }
+    };
+    let worldBytes = 0;
+    try {
+      if (fs.existsSync(`${dir}/world`)) worldBytes = await files.folderSizeRecursiveAsync(`${dir}/world`);
+    } catch (err) {
+      /* unreadable world - report 0 rather than failing the whole listing */
+    }
+    // Newest dated log filename is a better "last played" than folder mtime,
+    // which the archiving rename itself bumps.
+    let lastPlayed = null;
+    try {
+      const logs = fs
+        .readdirSync(`${dir}/logs`)
+        .filter((f) => f !== "latest.log" && /^\d{4}-\d{2}-\d{2}/.test(f))
+        .sort();
+      if (logs.length) lastPlayed = logs[logs.length - 1].slice(0, 10);
+    } catch (err) {
+      /* no logs dir */
+    }
+    let players = 0;
+    try {
+      const cache = readJSON(`${dir}/usercache.json`);
+      if (Array.isArray(cache)) players = cache.length;
+      else players = fs.readdirSync(`${dir}/world/playerdata`).filter((f) => f.endsWith(".dat") && !f.endsWith(".dat_old")).length;
+    } catch (err) {
+      /* neither source available */
+    }
+    const warnings = [];
+    if (!fs.existsSync(`${dir}/world`)) warnings.push("missing_world");
+    if (!fs.existsSync(`${dir}/server.json`)) warnings.push("missing_server_json");
+    try {
+      if (!fs.readdirSync(dir).some((f) => f.endsWith(".jar"))) warnings.push("missing_jar");
+    } catch (err) {
+      warnings.push("unreadable");
+    }
+    let archivedAt = null;
+    try {
+      archivedAt = fs.statSync(dir).mtime;
+    } catch (err) {
+      /* leave null */
+    }
+    return {
+      serverId: a.id,
+      owner: a.owner,
+      path: dir,
+      name: s.name || null,
+      software: s.software || null,
+      version: s.version || null,
+      worldBytes,
+      mods: countIn("mods"),
+      plugins: countIn("plugins"),
+      lastPlayed,
+      playerCount: players,
+      archivedAt,
+      // A live server currently occupying the same id - restoring would collide.
+      liveServerOnSameId: fs.existsSync(`servers/${a.id}/server.json`),
+      warnings,
+      restorable: warnings.length === 0,
+    };
+  };
+
+  const described = await Promise.all(archives.map(describe));
+  described.sort((a, b) => (b.archivedAt?.getTime?.() || 0) - (a.archivedAt?.getTime?.() || 0));
+
+  res.json({
+    account: found.file.replace(/\.json$/, ""),
+    groupMembers: memberNames,
+    archiveCount: described.length,
+    archives: described,
+    displaced: displaced.map((d) => ({ serverId: d.id, owner: d.owner, path: d.dir })),
+  });
+});
+
+// GET /agent/account/entitlements?email=|accountId=|account=
+// UI: "Account > Get Entitlements" - the single most common support question
+// on this panel ("Stripe says my subscription is active but the panel says
+// expired") answered in one call. Cross-references, across the account's whole
+// linked login group: live Stripe subscriptions and the plan each maps to
+// (config.txt's basic/plus/premium/max product ids), the server ids each
+// account still holds (plain vs the ":freed" released form), which of those
+// ids actually have a folder on disk, and which only exist in trashbin/.
+// `findings` names each mismatch in plain language so a mismatch doesn't have
+// to be re-derived by hand every time. Source: accounts/*.json + servers/ +
+// trashbin/ + the Stripe API.
+router.get("/account/entitlements", async (req, res) => {
+  const { email, accountId, account } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
+  }
+  const found = findAccount({ email, accountId, account });
+  if (!found) {
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
+
+  const members = resolveAccountGroup(found);
+  const memberNames = members.map((m) => m.name);
+  const planByProduct = {};
+  for (const plan of ["basic", "plus", "premium", "max"]) {
+    if (config[plan]) planByProduct[config[plan]] = plan;
+  }
+
+  // Server ids this group holds, and what state each is actually in on disk.
+  const holdings = [];
+  for (const m of members) {
+    for (const raw of Array.isArray(m.data.servers) ? m.data.servers : []) {
+      const entry = String(raw);
+      const id = entry.split(":")[0];
+      const freed = entry.includes(":freed");
+      const liveJson = `servers/${id}/server.json`;
+      const live = fs.existsSync(liveJson);
+      const liveServer = live ? readJSON(liveJson) : null;
+      const archived = fs.existsSync(`trashbin/${id}-${m.name}`);
+      holdings.push({
+        serverId: id,
+        heldBy: m.name,
+        released: freed,
+        liveFolderExists: live,
+        liveOwnedByThisGroup: live
+          ? [liveServer?.accountId, ...String(liveServer?.allowedAccounts || "").split(",")].some((x) => x && memberNames.some((n) => members.find((mm) => mm.name === n)?.data.accountId === x))
+          : false,
+        archivedCopyExists: archived,
+        software: liveServer?.software || null,
+        version: liveServer?.version || null,
+        productID: liveServer?.productID || null,
+        plan: liveServer?.productID ? planByProduct[liveServer.productID] || null : null,
+        state: live ? mc.getState(id) : null,
+      });
+    }
+  }
+
+  // Live Stripe subscriptions for the group's billing email.
+  const subscriptions = [];
+  let stripeError = null;
+  const billingEmails = Array.from(new Set(members.map((m) => m.data.email).filter(Boolean)));
+  for (const be of billingEmails) {
+    try {
+      const customers = await stripe.customers.list({ email: be, limit: 5 });
+      for (const cust of customers.data) {
+        const subs = await stripe.subscriptions.list({ customer: cust.id, status: "all", limit: 50 });
+        for (const sub of subs.data) {
+          subscriptions.push({
+            id: sub.id,
+            status: sub.status,
+            customerId: cust.id,
+            billingEmail: be,
+            cancelAtPeriodEnd: sub.cancel_at_period_end,
+            currentPeriodEnd: sub.current_period_end,
+            productIds: sub.items.data.map((it) => it.price?.product || null).filter(Boolean),
+            plans: sub.items.data.map((it) => planByProduct[it.price?.product] || null).filter(Boolean),
+          });
+        }
+      }
+    } catch (err) {
+      stripeError = err && err.message ? err.message : "Stripe lookup failed";
+    }
+  }
+
+  const activeSubs = subscriptions.filter((s) => s.status === "active" || s.status === "trialing");
+  const usableServers = holdings.filter((h) => !h.released && h.liveFolderExists);
+  const findings = [];
+  if (activeSubs.length > 0 && usableServers.length === 0) {
+    findings.push(
+      `${activeSubs.length} active/trialing Stripe subscription(s) but no usable server: this is the classic "false expiration" state. ${
+        holdings.some((h) => h.archivedCopyExists)
+          ? "An archived copy exists in trashbin - see Get Archived Servers to restore it."
+          : holdings.some((h) => h.released)
+            ? "Every held id is marked \":freed\" (released), so the panel believes nothing is owned."
+            : "The account holds no server ids at all."
+      }`
+    );
+  }
+  if (activeSubs.length > usableServers.length && usableServers.length > 0) {
+    findings.push(`${activeSubs.length} active subscription(s) but only ${usableServers.length} usable server(s) - the customer may be paying for a slot they cannot use.`);
+  }
+  if (usableServers.length > activeSubs.length) {
+    findings.push(`${usableServers.length} usable server(s) but only ${activeSubs.length} active subscription(s) - a server may be running unpaid, or the subscription is under a different billing email.`);
+  }
+  if (subscriptions.length > 1 && billingEmails.length > 1) {
+    findings.push(`This customer has more than one billing email across their linked logins (${billingEmails.join(", ")}) - duplicate subscriptions are common in this state.`);
+  }
+  for (const h of holdings) {
+    if (h.liveFolderExists && !h.liveOwnedByThisGroup) {
+      findings.push(`Server ${h.serverId} is still listed on account ${h.heldBy}, but the folder on disk belongs to a different account - the id was reassigned.`);
+    }
+    if (!h.liveFolderExists && !h.archivedCopyExists && !h.released) {
+      findings.push(`Server ${h.serverId} is held by ${h.heldBy} but has neither a live folder nor an archive - its data is gone.`);
+    }
+  }
+  if (findings.length === 0) findings.push("Subscriptions and owned servers line up; no entitlement mismatch found on this node.");
+
+  res.json({
+    account: found.file.replace(/\.json$/, ""),
+    groupMembers: memberNames,
+    billingEmails,
+    holdings,
+    subscriptions,
+    activeSubscriptionCount: activeSubs.length,
+    usableServerCount: usableServers.length,
+    stripeError,
+    findings,
+  });
 });
 
 // GET /agent/account/byServer?serverId=2
@@ -783,6 +1068,623 @@ router.get("/server/:id/logScan", (req, res) => {
   res.json({ id, logExists, logModifiedAt, tailLineCount: tail.length, tail, notableCount: notable.length, notable, newestCrashReport });
 });
 
+// Mirrors the port allocation in scripts/mc.js (`const portOffset = 10000`,
+// then `port = portOffset + parseInt(id)`), which is where a server's ports
+// come from - they are derived, never stored in server.json. Keep in sync.
+const PORT_OFFSET = 10000;
+
+function readPropsFile(filePath) {
+  const out = {};
+  try {
+    for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq === -1) continue;
+      out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+    }
+  } catch (err) {
+    return null;
+  }
+  return out;
+}
+
+// GET /agent/server/:id/ports
+// UI: "Server > Get Ports" - every port this server should be reachable on,
+// what its own config files actually declare, and where those disagree.
+// Ports are derived (scripts/mc.js): primary = 10000 + id (published TCP+UDP),
+// +33 = the extra UDP port (Simple Voice Chat), +66 = the web port (Dynmap /
+// BlueMap). Geyser's Bedrock listener is set to the PRIMARY port, not +33.
+// "Can't join / getsockopt / wrong Bedrock port" is one of the most common
+// tickets on this panel and always came down to comparing these by hand.
+// Source: derived allocation + servers/:id/server.properties + the Geyser and
+// voicechat plugin configs.
+router.get("/server/:id/ports", (req, res) => {
+  const id = req.params.id;
+  const base = `servers/${id}`;
+  if (!fs.existsSync(`${base}/server.json`)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+  const s = readJSON(`${base}/server.json`);
+
+  const numericId = parseInt(id, 10);
+  const primary = Number.isFinite(numericId) ? PORT_OFFSET + numericId : null;
+  const allocated = {
+    primary,
+    extraUdp: primary === null ? null : primary + 33,
+    web: primary === null ? null : primary + 66,
+  };
+
+  const props = readPropsFile(`${base}/server.properties`);
+  const declared = props
+    ? {
+        "server-port": props["server-port"] ?? null,
+        "query.port": props["query.port"] ?? null,
+        "rcon.port": props["rcon.port"] ?? null,
+        "enable-query": props["enable-query"] ?? null,
+        "enable-rcon": props["enable-rcon"] ?? null,
+      }
+    : null;
+
+  // Geyser's Bedrock listener: the first "port:" line in its config is the
+  // bedrock block's (the later one belongs to "remote:"), same rule mc.js's
+  // buildGeyserConfig() uses when it writes the value.
+  let geyser = null;
+  const geyserConfig = `${base}/plugins/Geyser-Spigot/config.yml`;
+  if (fs.existsSync(geyserConfig)) {
+    let bedrockPort = null;
+    try {
+      const lines = fs.readFileSync(geyserConfig, "utf8").split(/\r?\n/);
+      const idx = lines.findIndex((l) => l.trim().startsWith("port:"));
+      if (idx !== -1) {
+        const v = parseInt(lines[idx].split(":")[1], 10);
+        if (Number.isFinite(v)) bedrockPort = v;
+      }
+    } catch (err) {
+      /* unreadable config - leave null */
+    }
+    geyser = {
+      installed: true,
+      jarPresent: fs.existsSync(`${base}/plugins/cx_geyser-spigot_Geyser.jar`),
+      floodgatePresent: fs.existsSync(`${base}/plugins/cx_floodgate-spigot_Floodgate.jar`),
+      bedrockPort,
+    };
+  } else {
+    geyser = {
+      installed: false,
+      jarPresent: fs.existsSync(`${base}/plugins/cx_geyser-spigot_Geyser.jar`),
+      floodgatePresent: fs.existsSync(`${base}/plugins/cx_floodgate-spigot_Floodgate.jar`),
+      bedrockPort: null,
+    };
+  }
+
+  let voicechatPort = null;
+  const vcProps = readPropsFile(`${base}/plugins/voicechat/voicechat-server.properties`);
+  if (vcProps && vcProps.port) voicechatPort = parseInt(vcProps.port, 10);
+
+  const mismatches = [];
+  if (primary !== null && declared && declared["server-port"] !== null && parseInt(declared["server-port"], 10) !== primary) {
+    mismatches.push(`server.properties server-port is ${declared["server-port"]} but this server is only published on ${primary} - Java players cannot connect until these match.`);
+  }
+  if (primary !== null && geyser.installed && geyser.bedrockPort !== null && geyser.bedrockPort !== primary) {
+    mismatches.push(`Geyser's Bedrock port is ${geyser.bedrockPort} but the published port is ${primary} - Bedrock players cannot connect. (Geyser is configured to share the primary port, not +33.)`);
+  }
+  if (geyser.jarPresent && !geyser.installed) {
+    mismatches.push("The Geyser jar is present but plugins/Geyser-Spigot/config.yml does not exist yet - Geyser has not completed its first run, so no Bedrock port is listening.");
+  }
+  if (voicechatPort !== null && allocated.extraUdp !== null && voicechatPort !== allocated.extraUdp) {
+    mismatches.push(`Simple Voice Chat is on port ${voicechatPort} but only ${allocated.extraUdp} is published for it.`);
+  }
+  if (!Number.isFinite(numericId)) {
+    mismatches.push(`Server id "${id}" is not numeric, so no port could be derived for it - this is the port-allocation bug shape where a server ends up published on ${PORT_OFFSET}.`);
+  }
+
+  res.json({
+    id,
+    software: s.software || null,
+    version: s.version || null,
+    subdomain: s.subdomain || null,
+    portOffset: PORT_OFFSET,
+    allocated,
+    declared,
+    geyser,
+    voicechatPort,
+    specialPlugins: s.specialPlugins || [],
+    mismatches,
+    ok: mismatches.length === 0,
+  });
+});
+
+// GET /agent/server/:id/runtimeHealth
+// UI: "Server > Get Runtime Health" - whether the panel's idea of this server
+// and its actual process agree. assets/data.json's serverStateDetails is the
+// supervisor's own record (shouldBeRunning, lastState, failureCount,
+// lastFailure, lastSuccess); comparing it against the live in-memory state
+// catches the "console is frozen / stop and restart buttons do nothing /
+// server says running but isn't" class of ticket, which is otherwise
+// invisible from outside. Source: assets/data.json + scripts/mc.js live state
+// and lastExitInfo + the log/terminal mtimes.
+router.get("/server/:id/runtimeHealth", (req, res) => {
+  const id = req.params.id;
+  const base = `servers/${id}`;
+  if (!fs.existsSync(`${base}/server.json`)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+
+  const data = readJSON("assets/data.json");
+  const details = (data.serverStateDetails || {})[String(id)] || null;
+  const liveState = mc.getState(id);
+  const running = String(liveState) === "true";
+  const shouldBeRunning = details ? details.shouldBeRunning === true : null;
+
+  let logModifiedAt = null;
+  let logAgeSeconds = null;
+  try {
+    const st = fs.statSync(`${base}/logs/latest.log`);
+    logModifiedAt = st.mtime;
+    logAgeSeconds = Math.round((Date.now() - st.mtimeMs) / 1000);
+  } catch (err) {
+    /* no log yet */
+  }
+
+  const findings = [];
+  if (shouldBeRunning === true && !running) {
+    findings.push("The supervisor believes this server should be running but it is not - a start attempt is failing or the process died and was not restarted.");
+  }
+  if (shouldBeRunning === false && running) {
+    findings.push("The server is running even though the supervisor has it marked as stopped - this is the 'I stopped it and it came back' / 'stop button does nothing' shape.");
+  }
+  if (running && logAgeSeconds !== null && logAgeSeconds > 3600) {
+    findings.push(`The server is marked running but logs/latest.log has not been written for ${Math.round(logAgeSeconds / 60)} minutes - the process is very likely hung, which is what makes the console look frozen and the stop/restart buttons appear to do nothing.`);
+  }
+  if (details && details.failureCount > 0) {
+    findings.push(`The supervisor has recorded ${details.failureCount} consecutive start/health failure(s) for this server.`);
+  }
+  if (!details) {
+    findings.push("This server has no entry in the supervisor's state table (assets/data.json) at all - it was never registered, or the entry was dropped.");
+  }
+  if (findings.length === 0) findings.push("Supervisor state and live process state agree; nothing anomalous.");
+
+  res.json({
+    id,
+    liveState,
+    running,
+    supervisor: details
+      ? {
+          shouldBeRunning: details.shouldBeRunning === true,
+          lastState: details.lastState ?? null,
+          failureCount: details.failureCount ?? 0,
+          lastFailure: details.lastFailure ?? null,
+          lastSuccess: details.lastSuccess ?? null,
+        }
+      : null,
+    stateDrift: shouldBeRunning !== null && shouldBeRunning !== running,
+    lastExit: mc.getLastExitInfo(id),
+    logModifiedAt,
+    logAgeSeconds,
+    findings,
+  });
+});
+
+// GET /agent/server/:id/diskUsage
+// UI: "Server > Get Disk Usage" - per-folder byte sizes for the directories
+// that actually grow (world and any other world-shaped folder, mods, plugins,
+// logs, backups, crash-reports, config) against this node's per-server storage
+// limit. Answers both "my world is being measured far larger than it is"
+// (usually a second copy of the world sitting in the server folder, which this
+// lists separately) and the storage-full class of ticket. Source: recursive
+// size walk under servers/:id/ plus backups/:id/ and config.txt's
+// serverStorageLimit.
+router.get("/server/:id/diskUsage", async (req, res) => {
+  const id = req.params.id;
+  const base = `servers/${id}`;
+  if (!fs.existsSync(`${base}/server.json`)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+
+  let topLevel = [];
+  try {
+    topLevel = fs.readdirSync(base, { withFileTypes: true });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to read server directory" });
+  }
+
+  const folders = [];
+  let fileBytes = 0;
+  for (const entry of topLevel) {
+    const full = `${base}/${entry.name}`;
+    if (entry.isDirectory()) {
+      let bytes = 0;
+      try {
+        bytes = await files.folderSizeRecursiveAsync(full);
+      } catch (err) {
+        /* unreadable - report 0 */
+      }
+      // A "world-shaped" folder is one holding a level.dat; a server should
+      // normally have exactly one set (world / world_nether / world_the_end).
+      const worldLike = fs.existsSync(`${full}/level.dat`);
+      folders.push({ name: entry.name, bytes, worldLike });
+    } else {
+      try {
+        fileBytes += fs.statSync(full).size;
+      } catch (err) {
+        /* skip */
+      }
+    }
+  }
+  folders.sort((a, b) => b.bytes - a.bytes);
+
+  let backupBytes = 0;
+  let backupCount = 0;
+  try {
+    const bfiles = fs.readdirSync(`backups/${id}`);
+    backupCount = bfiles.length;
+    for (const f of bfiles) {
+      try {
+        backupBytes += fs.statSync(`backups/${id}/${f}`).size;
+      } catch (err) {
+        /* skip */
+      }
+    }
+  } catch (err) {
+    /* no backups for this server */
+  }
+
+  const totalBytes = folders.reduce((sum, f) => sum + f.bytes, 0) + fileBytes;
+  const limitGB = parseFloat(config.serverStorageLimit);
+  const limitBytes = Number.isFinite(limitGB) ? Math.round(limitGB * 1024 * 1024 * 1024) : null;
+
+  const worldLike = folders.filter((f) => f.worldLike);
+  const findings = [];
+  const standardWorlds = new Set(["world", "world_nether", "world_the_end"]);
+  const extraWorlds = worldLike.filter((f) => !standardWorlds.has(f.name));
+  if (extraWorlds.length > 0) {
+    findings.push(
+      `${extraWorlds.length} extra world-shaped folder(s) besides the standard ones (${extraWorlds
+        .map((f) => f.name)
+        .join(", ")}) - these are almost certainly copies/clones of the world. They count against storage and get picked up by backups, which is what makes the reported world size look far larger than the world really is.`
+    );
+  }
+  if (limitBytes !== null && totalBytes > limitBytes) {
+    findings.push(`This server is over its ${limitGB}GB storage limit (${(totalBytes / 1024 / 1024 / 1024).toFixed(2)}GB used).`);
+  } else if (limitBytes !== null && totalBytes > limitBytes * 0.9) {
+    findings.push(`This server is at ${((totalBytes / limitBytes) * 100).toFixed(0)}% of its ${limitGB}GB storage limit.`);
+  }
+  if (findings.length === 0) findings.push("Disk usage looks normal for this server.");
+
+  res.json({
+    id,
+    totalBytes,
+    looseFileBytes: fileBytes,
+    storageLimitGB: Number.isFinite(limitGB) ? limitGB : null,
+    storageLimitBytes: limitBytes,
+    percentOfLimit: limitBytes ? Math.round((totalBytes / limitBytes) * 100) : null,
+    folders,
+    worldLikeFolders: worldLike.map((f) => f.name),
+    backups: { count: backupCount, bytes: backupBytes, note: "Backups live outside the server folder and are not included in totalBytes." },
+    findings,
+  });
+});
+
+// GET /agent/server/:id/subusers
+// UI: "Server > Get Subusers" - the accounts granted access to this server
+// besides its owner (server.json's comma-separated "allowedAccounts"), each
+// resolved against the accounts on THIS node. A subuser id that resolves to
+// nothing here is the usual cause of "adding a subuser does nothing" and of
+// subusers getting a permission error on the server page: the account exists,
+// but on a different node, so this node has nothing to grant. Source:
+// servers/:id/server.json + accounts/*.json.
+router.get("/server/:id/subusers", (req, res) => {
+  const id = req.params.id;
+  const jsonPath = `servers/${id}/server.json`;
+  if (!fs.existsSync(jsonPath)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+  const s = readJSON(jsonPath);
+
+  const findByAccountId = (wanted) => {
+    try {
+      for (const file of fs.readdirSync("accounts").filter((f) => f.endsWith(".json"))) {
+        const data = readJSON(`accounts/${file}`);
+        if (data && data.accountId === wanted) return { file, data };
+      }
+    } catch (err) {
+      /* no accounts dir */
+    }
+    return null;
+  };
+
+  const ownerFound = s.accountId ? findByAccountId(s.accountId) : null;
+  const allowed = accountLinking.parseAllowedAccounts(s);
+  const subusers = allowed.map((accId) => {
+    const hit = findByAccountId(accId);
+    // Account ids encode "{node}*{provider}:{identifier}" - decoding tells us
+    // which node the id was minted on even when it doesn't exist here.
+    let claimsNode = null;
+    if (typeof accId === "string" && accId.startsWith("acc_")) {
+      try {
+        const b64 = accId.slice(4).replace(/-/g, "+").replace(/_/g, "/");
+        const decoded = Buffer.from(b64.padEnd(Math.ceil(b64.length / 4) * 4, "="), "base64").toString("utf8");
+        const star = decoded.indexOf("*");
+        if (star !== -1) claimsNode = decoded.slice(0, star).replace(/\.arthmc\.xyz$/, "");
+      } catch (err) {
+        /* not decodable */
+      }
+    }
+    return {
+      accountId: accId,
+      existsOnThisNode: !!hit,
+      account: hit ? hit.file.replace(/\.json$/, "") : null,
+      email: hit ? hit.data.email || null : null,
+      claimsNode,
+      onWrongNode: !hit && claimsNode !== null && claimsNode !== config.nodeName,
+    };
+  });
+
+  const findings = [];
+  for (const su of subusers) {
+    if (su.onWrongNode) {
+      findings.push(`Subuser ${su.accountId} belongs to node "${su.claimsNode}" but this server is on "${config.nodeName}" - the grant can never take effect and that subuser will get a permission error on the server page.`);
+    } else if (!su.existsOnThisNode) {
+      findings.push(`Subuser ${su.accountId} does not resolve to any account on this node - the grant is stale or the id was mistyped.`);
+    }
+  }
+  if (s.accountId && !ownerFound) {
+    findings.push(`This server's owner accountId (${s.accountId}) does not match any account on this node - the owner cannot administer it, which shows up as a permission error for everyone including the owner.`);
+  }
+  if (findings.length === 0) {
+    findings.push(subusers.length === 0 ? "No subusers are configured on this server." : "All subusers resolve to real accounts on this node.");
+  }
+
+  res.json({
+    id,
+    nodeName: config.nodeName || null,
+    owner: ownerFound
+      ? { accountId: s.accountId, account: ownerFound.file.replace(/\.json$/, ""), email: ownerFound.data.email || null, existsOnThisNode: true }
+      : { accountId: s.accountId || null, account: null, email: null, existsOnThisNode: false },
+    subuserCount: subusers.length,
+    subusers,
+    findings,
+  });
+});
+
+// GET /agent/server/:id/backups
+// UI: "Server > Get Backups" - the backup archives held for this server, with
+// size and timestamp, plus how many slots the server's plan allows and any
+// live backup progress. Covers "my backups are gone", "backup failed" and
+// "can you restore my world from a backup", all of which previously meant
+// looking in backups/{id}/ by hand. Source: backups/{id}/*.zip +
+// scripts/backups.js (getBackupSlots, getBackupProgress).
+router.get("/server/:id/backups", async (req, res) => {
+  const id = req.params.id;
+  if (!fs.existsSync(`servers/${id}/server.json`)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+
+  const archives = [];
+  try {
+    for (const f of fs.readdirSync(`backups/${id}`)) {
+      const full = `backups/${id}/${f}`;
+      let size = null;
+      let modifiedAt = null;
+      try {
+        const st = fs.statSync(full);
+        size = st.size;
+        modifiedAt = st.mtime;
+      } catch (err) {
+        /* skip stat */
+      }
+      // Backup archives are named "{epochMillis}.zip" by scripts/backups.js.
+      const stamp = parseInt(f.replace(/\.zip$/, ""), 10);
+      archives.push({
+        file: f,
+        bytes: size,
+        modifiedAt,
+        takenAt: Number.isFinite(stamp) && stamp > 1000000000000 ? new Date(stamp) : null,
+      });
+    }
+  } catch (err) {
+    /* no backups dir for this server */
+  }
+  archives.sort((a, b) => (b.takenAt?.getTime?.() || 0) - (a.takenAt?.getTime?.() || 0));
+
+  let slots = null;
+  try {
+    slots = await backups.getBackupSlots(id);
+  } catch (err) {
+    /* slot lookup unavailable */
+  }
+  let progress = null;
+  try {
+    progress = backups.getBackupProgress(id);
+  } catch (err) {
+    /* no progress tracking */
+  }
+
+  const newest = archives[0] || null;
+  const findings = [];
+  if (archives.length === 0) {
+    findings.push("No backups exist for this server on this node.");
+  } else if (newest?.takenAt) {
+    const ageDays = Math.floor((Date.now() - newest.takenAt.getTime()) / 86400000);
+    findings.push(`${archives.length} backup(s); the newest is ${ageDays} day(s) old (${newest.takenAt.toISOString().slice(0, 10)}).`);
+    if (ageDays > 7) findings.push("The newest backup is over a week old - the backup cycle may not be running for this server.");
+  }
+
+  // Servers on a 6-hourly cycle accumulate a lot of these; the newest handful
+  // is what a restore decision actually needs.
+  const listed = archives.slice(0, 20);
+  res.json({
+    id,
+    backupCount: archives.length,
+    totalBytes: archives.reduce((sum, a) => sum + (a.bytes || 0), 0),
+    archives: listed,
+    archivesTruncated: archives.length > listed.length,
+    slots,
+    progress,
+    findings,
+  });
+});
+
+// GET /agent/server/:id/schedules
+// UI: "Server > Get Schedules" - this server's scheduled tasks (user and
+// system), each with its cron expression and next/last run, alongside the
+// node's own current time and UTC offset. Schedules are stored and fired in
+// the node's clock, so "my server restarts at a time I never set" is normally
+// a clock/timezone offset rather than a bad schedule - which needs both halves
+// side by side to see. Source: assets/schedules.json via scripts/schedules.js
+// plus the node process's own clock.
+router.get("/server/:id/schedules", (req, res) => {
+  const id = req.params.id;
+  if (!fs.existsSync(`servers/${id}/server.json`)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+
+  let userTasks = [];
+  let systemTasks = [];
+  try {
+    userTasks = schedules.getServerTasks(id) || [];
+  } catch (err) {
+    /* schedules unavailable */
+  }
+  try {
+    systemTasks = schedules.getServerSystemTasks(id) || [];
+  } catch (err) {
+    /* schedules unavailable */
+  }
+
+  const now = new Date();
+  const offsetMinutes = -now.getTimezoneOffset();
+  const findings = [];
+  if (offsetMinutes !== 0) {
+    findings.push(
+      `This node's clock is not UTC - it runs at UTC${offsetMinutes >= 0 ? "+" : ""}${(offsetMinutes / 60).toFixed(1)}h (${
+        Intl.DateTimeFormat().resolvedOptions().timeZone || "unknown zone"
+      }). A cron expression the customer read as their own local time will fire at a different wall-clock time than they expect, which is the usual cause of "my server restarts at the wrong time".`
+    );
+  }
+  const restartish = [...userTasks, ...systemTasks].filter((t) => /restart|stop|backup/i.test(`${t.type || ""} ${t.name || ""}`));
+  if (restartish.length > 0) {
+    findings.push(`${restartish.length} task(s) on this server restart, stop or back it up on a schedule: ${restartish.map((t) => `"${t.name}" (${t.schedule})`).join(", ")}.`);
+  }
+  if (userTasks.length === 0 && systemTasks.length === 0) {
+    findings.push("This server has no scheduled tasks, so a schedule cannot explain unexpected restarts or stops.");
+  }
+
+  res.json({
+    id,
+    nodeTime: now,
+    nodeUtcOffsetMinutes: offsetMinutes,
+    nodeTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || null,
+    userTasks,
+    systemTasks,
+    findings,
+  });
+});
+
+// GET /agent/server/:id/plugins
+// UI: "Server > Get Plugins And Mods" - the jars actually installed in this
+// server's plugins/ and mods/ folders, with size and install time, and the
+// Geyser/Floodgate crossplay pair called out with the Geyser build number this
+// node currently ships. Crossplay is the single biggest ticket category on
+// this panel and the answer is almost always "which Geyser build is on the
+// server vs which one is current". Source: servers/:id/plugins + /mods
+// listings and assets/jars' stamped geyser-spigot-<base64>.jar name.
+router.get("/server/:id/plugins", (req, res) => {
+  const id = req.params.id;
+  const base = `servers/${id}`;
+  if (!fs.existsSync(`${base}/server.json`)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+  const s = readJSON(`${base}/server.json`);
+
+  const listJars = (sub) => {
+    try {
+      return fs
+        .readdirSync(`${base}/${sub}`, { withFileTypes: true })
+        .filter((e) => e.isFile() && /\.jar(\.disabled)?$/i.test(e.name))
+        .slice(0, 500)
+        .map((e) => {
+          const entry = { name: e.name, bytes: null, modifiedAt: null, disabled: e.name.endsWith(".disabled") };
+          try {
+            const st = fs.statSync(`${base}/${sub}/${e.name}`);
+            entry.bytes = st.size;
+            entry.modifiedAt = st.mtime;
+          } catch (err) {
+            /* skip */
+          }
+          return entry;
+        });
+    } catch (err) {
+      return [];
+    }
+  };
+
+  // assets/jars holds the loader/plugin pool this node installs from. The
+  // Geyser jar's name carries base64("<build>:<isoTimestamp>"), the same
+  // encoding scripts/mc.js decodes when it stamps a server's copy.
+  let nodeGeyser = null;
+  try {
+    const stamped = fs.readdirSync("assets/jars").find((f) => f.startsWith("geyser-spigot-") && f.endsWith(".jar"));
+    if (stamped) {
+      nodeGeyser = { jar: stamped, build: null, releasedAt: null };
+      try {
+        const tag = stamped.replace("geyser-spigot-", "").replace(".jar", "");
+        const decoded = Buffer.from(tag, "base64").toString("utf8");
+        const colon = decoded.indexOf(":");
+        if (colon !== -1) {
+          nodeGeyser.build = decoded.slice(0, colon);
+          nodeGeyser.releasedAt = decoded.slice(colon + 1);
+        }
+      } catch (err) {
+        /* unstamped name */
+      }
+    }
+  } catch (err) {
+    /* no assets/jars */
+  }
+
+  const plugins = listJars("plugins");
+  const mods = listJars("mods");
+  const geyserJar = plugins.find((p) => p.name === "cx_geyser-spigot_Geyser.jar") || null;
+  const floodgateJar = plugins.find((p) => p.name === "cx_floodgate-spigot_Floodgate.jar") || null;
+
+  const findings = [];
+  if (geyserJar && nodeGeyser?.build) {
+    findings.push(
+      `Geyser is installed (jar written ${geyserJar.modifiedAt ? new Date(geyserJar.modifiedAt).toISOString().slice(0, 10) : "unknown"}). This node currently ships Geyser build ${nodeGeyser.build}, and the server's copy is refreshed from it on restart - so if Bedrock players still cannot join on the current build, that is a Geyser-side gap for this Minecraft version, not a panel problem.`
+    );
+  }
+  if (geyserJar && !floodgateJar) {
+    findings.push("Geyser is installed without Floodgate - Bedrock players will be prompted for a Java account instead of joining directly.");
+  }
+  if (!geyserJar && (s.specialPlugins || []).includes("geyser")) {
+    findings.push("server.json lists geyser in specialPlugins but the Geyser jar is not in plugins/ - crossplay is recorded as enabled but is not actually installed.");
+  }
+  if (mods.length > 0 && plugins.length > 0) {
+    findings.push(`This server has both mods (${mods.length}) and plugins (${plugins.length}) installed - only a hybrid loader can run both; on a pure Forge/NeoForge/Fabric or pure Paper server one of those folders is being ignored.`);
+  }
+  if (findings.length === 0) findings.push(`${plugins.length} plugin jar(s) and ${mods.length} mod jar(s) installed.`);
+
+  res.json({
+    id,
+    software: s.software || null,
+    version: s.version || null,
+    specialPlugins: s.specialPlugins || [],
+    pluginCount: plugins.length,
+    modCount: mods.length,
+    plugins,
+    mods,
+    crossplay: {
+      geyserInstalled: !!geyserJar,
+      floodgateInstalled: !!floodgateJar,
+      serverGeyserJarModifiedAt: geyserJar?.modifiedAt || null,
+      nodeGeyser,
+    },
+    findings,
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Modpack / install
 // ---------------------------------------------------------------------------
@@ -852,6 +1754,125 @@ router.get("/modpack/installerJar", (req, res) => {
   res.json({ loader, version, available: jars.length > 0, matches: jars });
 });
 
+// GET /agent/software/versions?software=paper&version=26.1.2
+// UI: "Modpack > Get Software Versions" - which versions of a given server
+// software this node can actually offer, from both the scraped download index
+// (assets/scraper.json, "{software}-{version}-{channel}.jar" -> upstream URL)
+// and the local jar pool (assets/jars). "Why is there no <version> for
+// <software>" and "this loader shows no versions at all while the others do"
+// are recurring tickets, and both are answered by which of those two sources
+// has the entry. Pass `version` to check one specific version. Omitting
+// `software` lists every software the index knows about.
+router.get("/software/versions", (req, res) => {
+  const { software, version } = req.query;
+  if (software !== undefined && !pathTraversal.isSafePathSegment(software)) {
+    return res.status(400).json({ error: "Invalid software" });
+  }
+  if (version !== undefined && !pathTraversal.isSafePathSegment(version)) {
+    return res.status(400).json({ error: "Invalid version" });
+  }
+
+  const index = readJSON("assets/scraper.json");
+  const indexKeys = Object.keys(index || {});
+  let localJars = [];
+  try {
+    localJars = fs.readdirSync("assets/jars").filter((f) => f.endsWith(".jar"));
+  } catch (err) {
+    /* no jar pool */
+  }
+
+  // "{software}-{version}[-{channel}].jar" - the channel suffix is optional
+  // and the version itself contains dots but never a dash.
+  const parse = (name) => {
+    const m = /^([a-z0-9_]+)-([0-9][^-]*)(?:-([a-z]+))?\.jar$/i.exec(name);
+    return m ? { software: m[1].toLowerCase(), version: m[2], channel: m[3] || null } : null;
+  };
+
+  if (!software) {
+    const bySoftware = {};
+    for (const key of indexKeys) {
+      const p = parse(key);
+      if (!p) continue;
+      bySoftware[p.software] = (bySoftware[p.software] || 0) + 1;
+    }
+    return res.json({ softwareCounts: bySoftware, indexedJarCount: indexKeys.length, localJarCount: localJars.length });
+  }
+
+  const want = String(software).toLowerCase();
+  const indexed = indexKeys.map(parse).filter((p) => p && p.software === want);
+  const local = localJars.map(parse).filter((p) => p && p.software === want);
+
+  // The local jar pool uses "*" for a build qualifier ("1.21.10*recommended"),
+  // so fold those into the plain version rather than listing each as its own
+  // version - they are the same Minecraft version, not different ones.
+  const baseOf = (v) => String(v).split("*")[0];
+  const localByBase = new Map();
+  for (const p of local) {
+    const base = baseOf(p.version);
+    if (!localByBase.has(base)) localByBase.set(base, new Set());
+    const qualifier = p.version.includes("*") ? p.version.split("*")[1] : p.channel;
+    if (qualifier) localByBase.get(base).add(qualifier);
+  }
+
+  const allBases = new Set([...indexed.map((p) => baseOf(p.version)), ...localByBase.keys()]);
+  const versions = Array.from(allBases).map((v) => {
+    const indexedHere = indexed.filter((p) => baseOf(p.version) === v);
+    return {
+      version: v,
+      channels: Array.from(new Set(indexedHere.map((p) => p.channel).filter(Boolean))),
+      localBuilds: Array.from(localByBase.get(v) || []),
+      inDownloadIndex: indexedHere.length > 0,
+      jarPresentLocally: localByBase.has(v),
+    };
+  });
+
+  const findings = [];
+  if (versions.length === 0) {
+    findings.push(`This node knows no versions at all for "${want}" - either the name is wrong, or the scraper has never successfully indexed this software (which is what makes one loader show an empty version list while every other loader is fine).`);
+  } else if (indexed.length === 0) {
+    findings.push(
+      `"${want}" has ${localJars.length ? local.length : 0} jar(s) in the local pool but NO entries in the scraped download index - nothing new for this software can be offered or fetched until the scraper indexes it again. This is the shape behind "every other loader lists versions but this one shows nothing".`
+    );
+  }
+  if (version) {
+    const hit = versions.find((v) => v.version === version);
+    if (!hit) {
+      findings.push(`${want} ${version} is NOT available on this node. It is neither in the download index nor in the local jar pool, so the panel cannot offer it - usually the upstream release is newer than this node's last successful scrape.`);
+    } else if (!hit.jarPresentLocally) {
+      findings.push(`${want} ${version} is in the download index but has not been downloaded to this node yet - the first server to select it will fetch it.`);
+    } else {
+      findings.push(`${want} ${version} is available on this node and its jar is already downloaded.`);
+    }
+  }
+  if (findings.length === 0) findings.push(`${versions.length} version(s) of ${want} are available on this node.`);
+
+  // Newest first, comparing version numbers segment-by-segment rather than as
+  // strings (a plain string sort puts "1.9.4" above "1.21.9"). A "*qualifier"
+  // suffix - the jar pool's separator for pre/beta/recommended builds - sorts
+  // below the plain release of the same version.
+  const versionKey = (v) => {
+    const [num, qualifier] = String(v).split("*");
+    return { parts: num.split(".").map((n) => parseInt(n, 10) || 0), qualifier: qualifier || "" };
+  };
+  versions.sort((a, b) => {
+    const ka = versionKey(a.version);
+    const kb = versionKey(b.version);
+    const len = Math.max(ka.parts.length, kb.parts.length);
+    for (let i = 0; i < len; i++) {
+      const diff = (kb.parts[i] || 0) - (ka.parts[i] || 0);
+      if (diff !== 0) return diff;
+    }
+    return ka.qualifier.localeCompare(kb.qualifier);
+  });
+  res.json({
+    software: want,
+    requestedVersion: version || null,
+    versionCount: versions.length,
+    versions,
+    findings,
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Infrastructure
 // ---------------------------------------------------------------------------
@@ -867,11 +1888,142 @@ router.get("/node/capacity", (req, res) => {
   });
 });
 
-// Node > Get Health Status is not implemented - there is currently no
-// heartbeat/health data recorded anywhere for a node (routes/node.js has no
-// concept of "is this node up"), so there is nothing to read yet. Would need
-// new instrumentation (a heartbeat write from each node, polled centrally)
-// before this could be a real endpoint.
+// GET /agent/node/health
+// UI: "Node > Get Health Status" - a live snapshot of the node answering the
+// request: uptime, load, memory, free disk on the volume holding servers/, and
+// how many servers the supervisor expects to be running vs. how many actually
+// are. There is still no cross-node heartbeat (a node that is fully down
+// cannot answer this at all - that itself is the signal), but "is this node
+// healthy right now" was previously unanswerable even when it *was* up, which
+// is what turned every partial outage into guesswork.
+router.get("/node/health", (req, res) => {
+  const totalMem = os.totalmem();
+  const freeMem = os.freemem();
+
+  let disk = null;
+  try {
+    // statfsSync is available from Node 18.15; skip rather than fail if not.
+    if (typeof fs.statfsSync === "function") {
+      const st = fs.statfsSync("servers");
+      const blockSize = st.bsize;
+      disk = {
+        totalBytes: st.blocks * blockSize,
+        freeBytes: st.bfree * blockSize,
+        availableBytes: st.bavail * blockSize,
+        percentUsed: st.blocks ? Math.round(((st.blocks - st.bfree) / st.blocks) * 100) : null,
+      };
+    }
+  } catch (err) {
+    /* volume stats unavailable */
+  }
+
+  let serverIds = [];
+  try {
+    serverIds = fs.readdirSync("servers").filter((d) => fs.existsSync(`servers/${d}/server.json`));
+  } catch (err) {
+    /* servers dir unreadable */
+  }
+  const data = readJSON("assets/data.json");
+  const stateDetails = data.serverStateDetails || {};
+  let running = 0;
+  let expectedRunning = 0;
+  const drifted = [];
+  for (const id of serverIds) {
+    const isRunning = String(mc.getState(id)) === "true";
+    const should = stateDetails[id] === undefined ? null : stateDetails[id].shouldBeRunning === true;
+    if (isRunning) running++;
+    if (should) expectedRunning++;
+    if (should !== null && should !== isRunning) drifted.push({ id, shouldBeRunning: should, running: isRunning });
+  }
+
+  const findings = [];
+  if (disk && disk.percentUsed !== null && disk.percentUsed >= 95) {
+    findings.push(`The volume holding servers/ is ${disk.percentUsed}% full - server starts, world saves, uploads, extractions and backups will all start failing at this level.`);
+  } else if (disk && disk.percentUsed !== null && disk.percentUsed >= 85) {
+    findings.push(`The volume holding servers/ is ${disk.percentUsed}% full.`);
+  }
+  if (freeMem / totalMem < 0.1) {
+    findings.push(`Only ${((freeMem / totalMem) * 100).toFixed(1)}% of this node's RAM is free - new server containers may fail to start or be OOM-killed.`);
+  }
+  if (drifted.length > 0) {
+    findings.push(`${drifted.length} server(s) are not in the state the supervisor expects: ${drifted.slice(0, 10).map((d) => `${d.id} (should be ${d.shouldBeRunning ? "running" : "stopped"})`).join(", ")}${drifted.length > 10 ? ", …" : ""}. Widespread drift is what a node-level stall looks like from the outside.`);
+  }
+  if (os.loadavg()[0] > os.cpus().length * 2) {
+    findings.push(`1-minute load average (${os.loadavg()[0].toFixed(2)}) is more than twice the CPU count (${os.cpus().length}) - the node is heavily oversubscribed and everything on it will feel slow or unresponsive.`);
+  }
+  if (findings.length === 0) findings.push("This node looks healthy: disk, memory and load are within normal range and supervisor state matches reality.");
+
+  res.json({
+    nodeName: config.nodeName || null,
+    uptimeSeconds: Math.round(os.uptime()),
+    processUptimeSeconds: Math.round(process.uptime()),
+    loadAverage: os.loadavg(),
+    cpuCount: os.cpus().length,
+    memory: { totalBytes: totalMem, freeBytes: freeMem, percentUsed: Math.round(((totalMem - freeMem) / totalMem) * 100) },
+    disk,
+    servers: { total: serverIds.length, running, expectedRunning, drifted },
+    maxServers: config.maxServers ? parseInt(config.maxServers, 10) : null,
+    nodeTime: new Date(),
+    findings,
+  });
+});
+
+// GET /agent/node/config
+// UI: "Node > Get Configuration Health" - which optional integrations this
+// node has configured, as booleans only. Never returns a secret's value: every
+// entry is the presence of a config.txt key, not its contents. Nodes are
+// configured individually, so "this works everywhere except us-dallas-3" is
+// usually one missing key on one node - which was previously only findable by
+// reading config.txt over SSH. Source: config.txt via utils.getConfig().
+router.get("/node/config", (req, res) => {
+  const present = (key) => typeof config[key] === "string" && config[key].trim() !== "";
+  res.json({
+    nodeName: config.nodeName || null,
+    mode: config.mode || null,
+    dockerMode: config.dockerMode === "true",
+    testingMode: config.testingMode === "true",
+    enableFreeTrial: config.enableFreeTrial === "true",
+    enableVirusScan: config.enableVirusScan === "true",
+    enableCloudflareVerify: config.enableCloudflareVerify === "true",
+    maxServers: config.maxServers ? parseInt(config.maxServers, 10) : null,
+    serverStorageLimit: config.serverStorageLimit ? parseFloat(config.serverStorageLimit) : null,
+    idOffset: config.idOffset ? parseInt(config.idOffset, 10) : null,
+    portOffset: PORT_OFFSET,
+    // Presence only - never the values.
+    configured: {
+      googleOAuth: present("googleOAuthId") && present("googleOAuthSecret"),
+      googleOAuthId: present("googleOAuthId"),
+      googleOAuthSecret: present("googleOAuthSecret"),
+      stripe: present("stripeKey"),
+      stripeReturnUrl: present("stripeReturnUrl"),
+      curseforge: present("curseforgeKey"),
+      deepl: present("deeplKey"),
+      cloudflare: present("cloudflareKey") && present("cloudflareZone"),
+      cloudflareVerify: present("cloudflareVerifySiteKey") && present("cloudflareVerifySecretKey"),
+      pepper: present("pepper"),
+      forwardingPin: present("forwardingPin"),
+      planProductIds: {
+        basic: present("basic"),
+        plus: present("plus"),
+        premium: present("premium"),
+        max: present("max"),
+      },
+    },
+    findings: (() => {
+      const out = [];
+      if (!(present("googleOAuthId") && present("googleOAuthSecret"))) {
+        out.push('Google OAuth is NOT configured on this node - anyone signing in with Google here gets "Google OAuth not configured in config.txt", even though the same login works on nodes that have it.');
+      }
+      if (!present("stripeKey")) out.push("No Stripe key on this node - billing, plan and subscription lookups will all fail here.");
+      if (!present("curseforgeKey")) out.push("No CurseForge key - modpack search/installs sourced from CurseForge will fail on this node.");
+      for (const plan of ["basic", "plus", "premium", "max"]) {
+        if (!present(plan)) out.push(`No product id configured for the "${plan}" plan - servers on that plan cannot be matched to their subscription on this node.`);
+      }
+      if (out.length === 0) out.push("Every optional integration this node needs is configured.");
+      return out;
+    })(),
+  });
+});
 
 // ---------------------------------------------------------------------------
 // FTP
