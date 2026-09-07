@@ -287,12 +287,13 @@ The console wrapper at the top of `run.js` prints `[timestamp] [tag] message`, w
 - Every endpoint carries a `// UI: "Category > Name"` comment directly above its handler in `routes/agent.js` — this is the display name/grouping a future consumer (e.g. the Resolve customer support app) should use to represent the route, plus a plain-language description and which file(s) the data is actually sourced from (a live file, or in-memory state that was never persisted). Keep this comment in sync with the route.
 - Current endpoints:
   - Billing
-    - `GET /agent/stripe/subscriptions?email=|accountId=|customerId=` — "Billing > Get Stripe Subscriptions". Stripe API, resolved via the account's `stripeCustomerId`.
+    - `GET /agent/stripe/subscriptions?email=|accountId=|customerId=|account=` — "Billing > Get Stripe Subscriptions". Stripe API, resolved via the account's `stripeCustomerId`.
   - Account
-    - `GET /agent/account?email=|accountId=` — "Account > Get Account Object". `accounts/{type}:{identifier}.json`.
-    - `GET /agent/account/linked?email=|accountId=` — "Account > Get Linked Accounts". `scripts/accountLinking.js` across `accounts/*.json`.
-    - `GET /agent/account/resetState?email=|accountId=` — "Account > Get Reset State". `accounts/{type}:{identifier}.json` + Stripe API (`getCustomerCreationDate`).
-    - `GET /agent/account/servers?email=|accountId=` — "Account > Get Owned Servers". `accounts/{type}:{identifier}.json` joined against `servers/{id}/server.json`.
+    - `GET /agent/account?email=|accountId=|account=` — "Account > Get Account Object". `accounts/{type}:{identifier}.json`.
+    - `GET /agent/account/linked?email=|accountId=|account=` — "Account > Get Linked Accounts". `scripts/accountLinking.js` across `accounts/*.json`.
+    - `GET /agent/account/resetState?email=|accountId=|account=` — "Account > Get Reset State". `accounts/{type}:{identifier}.json` + Stripe API (`getCustomerCreationDate`).
+    - `GET /agent/account/servers?email=|accountId=|account=` — "Account > Get Owned Servers". `accounts/{type}:{identifier}.json` joined against `servers/{id}/server.json`.
+    - Account lookups (all four above + Stripe subscriptions) resolve a caller-supplied identifier in this order: the account **file stem** `{provider}:{identifier}` (e.g. `discord:6iq_`) passed as `account=` — or as `accountId=` when it has the `x:y` shape — then a raw `data.accountId` UUID, then an exact `data.email`. The stem path exists because external callers (the Resolve support app, the "god" tool) hold an id that decodes to `{node}*{provider}:{username}`, never the internal UUID. A missed lookup returns `404 { error, reason: "account_not_found" }` — distinct from an unrouted path so a caller can tell "wrong identifier" from "endpoint missing".
   - Server
     - `GET /agent/server/:id/state` — "Server > Get State". In-memory `scripts/mc.js` state.
     - `GET /agent/server/:id/lastExit` — "Server > Get Last Exit Info". In-memory `scripts/mc.js` `lastExitInfo`.
