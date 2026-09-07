@@ -15,6 +15,7 @@ const stripeScripts = require("../scripts/stripe.js");
 const backups = require("../scripts/backups.js");
 const schedules = require("../scripts/schedules.js");
 const os = require("os");
+const { execFile } = require("child_process");
 
 // Routes under here were originally local-automation-only (e.g. Claude Code
 // running on the same host). They're now also reachable over the network by
@@ -534,6 +535,175 @@ router.get("/account/archivedServers", async (req, res) => {
     archiveCount: described.length,
     archives: described,
     displaced: displaced.map((d) => ({ serverId: d.id, owner: d.owner, path: d.dir })),
+  });
+});
+
+// GET /agent/account/locate?email=|accountId=|account=|port=
+// UI: "Account > Locate Customer" - answers "which login on which node is
+// this customer's server actually under". A customer with both a Google and
+// an email login, or servers on two nodes, signs into the wrong one and
+// reports the server as missing; the panel is telling them the truth about an
+// account that simply isn't the one holding the server. Takes a billing
+// email, any account identifier, or - uniquely useful - the PORT the customer
+// says they connect on, since ports are `portOffset + serverId` and therefore
+// name a specific server. Also decodes any `acc_` id's own node so an id
+// pasted from a different node is spotted immediately rather than after a
+// fruitless search here. Source: accounts/*.json on this node + servers/ +
+// trashbin/, plus arithmetic on the port.
+router.get("/account/locate", (req, res) => {
+  const { email, accountId, account, port } = req.query;
+  if (!email && !accountId && !account && !port) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account, port" });
+  }
+
+  const thisNode = config.nodeName || null;
+
+  // A port names a server id outright.
+  let portLookup = null;
+  if (port !== undefined) {
+    const p = parseInt(port, 10);
+    if (!Number.isFinite(p)) {
+      return res.status(400).json({ error: "port must be a number" });
+    }
+    const derivedId = p - PORT_OFFSET;
+    // Ids only ever run 0..maxServers on a node, so a port implying an id
+    // above that cannot belong here however close to the offset it looks.
+    // This is what tells "10013 is server 13 here" apart from "11003 is a
+    // different node's port entirely" - the two look alike but differ by two
+    // orders of magnitude in id.
+    const maxServers = parseInt(config.maxServers, 10);
+    const idCeiling = Number.isFinite(maxServers) ? maxServers : 1000;
+    const plausible = derivedId >= 0 && derivedId <= idCeiling;
+    const exists = plausible && fs.existsSync(`servers/${derivedId}/server.json`);
+    const s = exists ? readJSON(`servers/${derivedId}/server.json`) : null;
+    portLookup = {
+      port: p,
+      derivedServerId: plausible ? String(derivedId) : null,
+      plausibleOnThisNode: plausible,
+      existsOnThisNode: exists,
+      idCeiling,
+      name: s?.name || null,
+      software: s?.software || null,
+      version: s?.version || null,
+      accountIdOnServer: s?.accountId || null,
+      note: plausible
+        ? `Port ${p} on this node would be server id ${derivedId} (port = ${PORT_OFFSET} + id).`
+        : `Port ${p} implies server id ${derivedId}, but this node only goes up to id ${idCeiling} - so this port belongs to a DIFFERENT node. Identify that node from the port before searching here any further.`,
+    };
+  }
+
+  // Any acc_ id carries the node it was minted on.
+  let decodedId = null;
+  const rawId = typeof accountId === "string" ? accountId : typeof account === "string" ? account : null;
+  if (rawId && rawId.startsWith("acc_")) {
+    try {
+      const b64 = rawId.slice(4).replace(/-/g, "+").replace(/_/g, "/");
+      const decoded = Buffer.from(b64.padEnd(Math.ceil(b64.length / 4) * 4, "="), "base64").toString("utf8");
+      const star = decoded.indexOf("*");
+      const rest = star === -1 ? "" : decoded.slice(star + 1);
+      const colon = rest.indexOf(":");
+      if (star !== -1 && colon !== -1) {
+        decodedId = {
+          accountId: rawId,
+          node: decoded.slice(0, star).replace(/\.arthmc\.xyz$/, ""),
+          provider: rest.slice(0, colon),
+          username: rest.slice(colon + 1),
+        };
+      }
+    } catch (err) {
+      /* not decodable */
+    }
+  }
+
+  // Every login on this node sharing the customer's billing email, and what
+  // each one actually holds.
+  let targetEmail = typeof email === "string" ? email.toLowerCase() : null;
+  if (!targetEmail) {
+    const found = findAccount({ email, accountId, account });
+    if (found && found.data.email) targetEmail = String(found.data.email).toLowerCase();
+  }
+
+  const logins = [];
+  if (targetEmail) {
+    try {
+      for (const file of fs.readdirSync("accounts").filter((f) => f.endsWith(".json"))) {
+        const data = readJSON(`accounts/${file}`);
+        if (!data || !data.email || String(data.email).toLowerCase() !== targetEmail) continue;
+        const name = file.replace(/\.json$/, "");
+        const held = Array.isArray(data.servers) ? data.servers.map(String) : [];
+        const live = held.filter((e) => !e.includes(":freed") && fs.existsSync(`servers/${e.split(":")[0]}/server.json`));
+        let archived = 0;
+        try {
+          archived = fs.readdirSync("trashbin").filter((d) => d.endsWith(`-${name}`)).length;
+        } catch (err) {
+          /* no trashbin */
+        }
+        logins.push({
+          account: name,
+          loginMethod: data.type || name.split(":")[0] || null,
+          accountId: data.accountId || null,
+          heldServerIds: held,
+          liveServerIds: live,
+          archivedServerCount: archived,
+          lastSignin: data.lastSignin || data.lastSignIn || null,
+        });
+      }
+    } catch (err) {
+      /* no accounts dir */
+    }
+  }
+  logins.sort((a, b) => b.liveServerIds.length - a.liveServerIds.length);
+
+  const withServers = logins.filter((l) => l.liveServerIds.length > 0);
+  const findings = [];
+  if (decodedId && thisNode && decodedId.node !== thisNode) {
+    findings.push(
+      `The account id given was minted on node "${decodedId.node}", but this is "${thisNode}". Nothing about that account lives here - re-run these lookups against ${decodedId.node}, and tell the customer to sign in there.`
+    );
+  }
+  if (portLookup && !portLookup.plausibleOnThisNode) {
+    findings.push(portLookup.note);
+  }
+  if (logins.length > 1) {
+    findings.push(
+      `This billing email has ${logins.length} separate logins on this node (${logins.map((l) => l.loginMethod || l.account).join(", ")}). ${
+        withServers.length === 0
+          ? "None of them currently holds a live server."
+          : withServers.length === 1
+            ? `Only the "${withServers[0].loginMethod}" login holds a live server (id ${withServers[0].liveServerIds.join(", ")}) - if the customer signed in with a different method they would correctly see no servers. Tell them which method to use.`
+            : `${withServers.length} of them hold live servers: ${withServers.map((l) => `${l.loginMethod} -> ${l.liveServerIds.join(",")}`).join("; ")}.`
+      }`
+    );
+  } else if (logins.length === 1 && withServers.length === 0) {
+    const only = logins[0];
+    findings.push(
+      only.archivedServerCount > 0
+        ? `The one login on this node for that email holds no live server, but has ${only.archivedServerCount} archived server(s) - see Get Archived Servers.`
+        : "The one login on this node for that email holds no live server and has nothing archived. If the customer is sure they had one, it is on another node."
+    );
+  } else if (logins.length === 0 && targetEmail) {
+    findings.push(`No account on this node ("${thisNode}") uses the billing email ${targetEmail}. The customer's account is on a different node.`);
+  } else if (logins.length === 0) {
+    findings.push(`No billing email could be resolved from what was given, so the logins on this node could not be listed. Supply the customer's billing email to see which login method holds their server.`);
+  }
+  if (portLookup && portLookup.existsOnThisNode && portLookup.accountIdOnServer) {
+    const owner = logins.find((l) => l.accountId === portLookup.accountIdOnServer);
+    findings.push(
+      owner
+        ? `The server behind port ${portLookup.port} (id ${portLookup.derivedServerId}) belongs to this customer's "${owner.loginMethod}" login.`
+        : `The server behind port ${portLookup.port} (id ${portLookup.derivedServerId}) exists here but is owned by a different account than the one looked up.`
+    );
+  }
+  if (findings.length === 0) findings.push("Nothing ambiguous about where this customer's account lives.");
+
+  res.json({
+    thisNode,
+    billingEmail: targetEmail,
+    decodedAccountId: decodedId,
+    portLookup,
+    loginCount: logins.length,
+    logins,
+    findings,
   });
 });
 
@@ -1178,6 +1348,14 @@ router.get("/server/:id/ports", (req, res) => {
   if (!Number.isFinite(numericId)) {
     mismatches.push(`Server id "${id}" is not numeric, so no port could be derived for it - this is the port-allocation bug shape where a server ends up published on ${PORT_OFFSET}.`);
   }
+  // Geyser is a Bukkit/Spigot/Paper plugin. On a modded loader there is no
+  // plugin host for it to run in, so crossplay is simply not offered - worth
+  // saying outright, because the customer's symptom ("Bedrock friend can't
+  // join") looks identical to a port problem.
+  const modded = ["forge", "neoforge", "fabric", "quilt"].includes(String(s.software || "").toLowerCase());
+  if (modded) {
+    mismatches.push(`This is a ${s.software} (modded) server, and Geyser crossplay is not supported on modded servers - a Bedrock or console player cannot join it at all, whatever port they use. That is a platform limitation, not a misconfiguration.`);
+  }
 
   res.json({
     id,
@@ -1192,6 +1370,204 @@ router.get("/server/:id/ports", (req, res) => {
     specialPlugins: s.specialPlugins || [],
     mismatches,
     ok: mismatches.length === 0,
+  });
+});
+
+// Ports currently in LISTEN state on this host, read straight out of
+// /proc/net/tcp{,6} rather than shelling out - a pure file read with no
+// process spawn, and it sees every listener regardless of who opened it
+// (container, stray JVM, anything else).
+function listeningPorts() {
+  const ports = new Set();
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (err) {
+      continue;
+    }
+    for (const line of text.split("\n").slice(1)) {
+      const parts = line.trim().split(/\s+/);
+      // st === "0A" is TCP_LISTEN; local_address is "<hexIp>:<hexPort>".
+      if (parts.length < 4 || parts[3] !== "0A") continue;
+      const port = parseInt(String(parts[1]).split(":")[1], 16);
+      if (Number.isFinite(port)) ports.add(port);
+    }
+  }
+  return ports;
+}
+
+// Containers publishing a given port. Same primitive commands.js's
+// stopContainerOnPort() uses, but read-only and never acting on the result.
+function containersOnPort(port) {
+  return new Promise((resolve) => {
+    execFile(
+      "docker",
+      ["ps", "-a", "--filter", `publish=${port}`, "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Image}}"],
+      { timeout: 8000 },
+      (err, stdout) => {
+        if (err) return resolve({ available: false, containers: [] });
+        const containers = String(stdout || "")
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => {
+            const [containerId, names, status, image] = l.split("\t");
+            return { containerId, names, status, image, running: /^Up\b/.test(status || "") };
+          });
+        resolve({ available: true, containers });
+      }
+    );
+  });
+}
+
+// GET /agent/server/:id/portBinding
+// UI: "Server > Get Port Binding" - whether this server's port is actually
+// held right now, and by what. "Address already in use" / "Bind for :::PORT
+// failed: port is already allocated" / "the panel says off but the server is
+// still up" are all one situation: a previous run of this server (or a
+// container from a deleted one) never released the port, so the new run
+// cannot bind. Distinguishing "held by this server's own live process" from
+// "held by an orphan" is the whole diagnosis, and it previously needed a shell
+// on the node. Source: /proc/net/tcp{,6} LISTEN entries + `docker ps -a
+// --filter publish=<port>` (read-only) + scripts/mc.js's live state.
+router.get("/server/:id/portBinding", async (req, res) => {
+  const id = req.params.id;
+  if (!fs.existsSync(`servers/${id}/server.json`)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+
+  const numericId = parseInt(id, 10);
+  const primary = Number.isFinite(numericId) ? PORT_OFFSET + numericId : null;
+  if (primary === null) {
+    return res.status(400).json({ error: `Server id "${id}" is not numeric, so it has no derived port.` });
+  }
+
+  const listening = listeningPorts();
+  const docker = await containersOnPort(primary);
+  const panelThinksRunning = String(mc.getState(id)) === "true";
+  const bound = listening.has(primary);
+  const runningContainers = docker.containers.filter((c) => c.running);
+
+  const findings = [];
+  let verdict;
+  if (bound && !panelThinksRunning) {
+    verdict = "orphaned_listener";
+    findings.push(
+      `Port ${primary} is bound right now, but the panel has this server marked stopped. Something from a previous run never released it - this is the "zombie" state, and it is exactly why a start attempt returns "Address already in use" / "port is already allocated". ${
+        runningContainers.length
+          ? `A container is still up on this port: ${runningContainers.map((c) => `${c.names} (${c.containerId}, ${c.status})`).join(", ")} - stopping/killing that container frees it.`
+          : "No Docker container is publishing this port, so the holder is a stray process rather than a managed container."
+      }`
+    );
+  } else if (!bound && panelThinksRunning) {
+    verdict = "running_but_not_listening";
+    findings.push(`The panel has this server marked running but nothing is listening on ${primary} - players will get a connection error (commonly reported as "getsockopt"). The process is either still starting, has hung before binding, or died without the panel noticing.`);
+  } else if (bound && panelThinksRunning) {
+    verdict = "healthy";
+    findings.push(`Port ${primary} is bound and the panel agrees this server is running - the port side of a "can't join" report is fine, so look at the address/port the player is using instead (see Get Ports).`);
+  } else {
+    verdict = "free";
+    findings.push(`Port ${primary} is free and the server is stopped - nothing is blocking a start. If a start still fails with "address already in use", the conflict is on a different port (check Get Ports for the +33/+66 allocations).`);
+  }
+
+  const stale = docker.containers.filter((c) => !c.running);
+  if (stale.length > 0) {
+    findings.push(`${stale.length} exited container(s) still bound to this port's mapping: ${stale.map((c) => `${c.names} (${c.status})`).join(", ")}. Exited containers do not hold the port, but they do indicate repeated failed starts.`);
+  }
+  if (!docker.available) {
+    findings.push("Docker could not be queried from this route, so container ownership of the port is unknown - the /proc listener check above is still authoritative for whether the port is held.");
+  }
+
+  res.json({
+    id,
+    port: primary,
+    portBound: bound,
+    panelThinksRunning,
+    verdict,
+    docker: { queried: docker.available, containers: docker.containers },
+    alsoBound: {
+      extraUdp: listening.has(primary + 33),
+      web: listening.has(primary + 66),
+    },
+    findings,
+  });
+});
+
+// GET /agent/server/:id/access
+// UI: "Server > Get Player Access" - whitelist mode and entries, bans, ops and
+// the players Minecraft has actually seen, read from the files Minecraft
+// itself owns. "Someone I don't know joined and griefed", "how do I stop
+// anyone from joining", and "who is this player" are recurring tickets that
+// previously meant opening five JSON files by hand. Source:
+// servers/:id/server.properties (white-list, enforce-whitelist, online-mode)
+// plus whitelist.json, banned-players.json, banned-ips.json, ops.json and
+// usercache.json.
+router.get("/server/:id/access", (req, res) => {
+  const id = req.params.id;
+  const base = `servers/${id}`;
+  if (!fs.existsSync(`${base}/server.json`)) {
+    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  }
+
+  const props = readPropsFile(`${base}/server.properties`) || {};
+  const listOf = (file) => {
+    const parsed = readJSON(`${base}/${file}`);
+    return Array.isArray(parsed) ? parsed : [];
+  };
+
+  const whitelist = listOf("whitelist.json");
+  const bannedPlayers = listOf("banned-players.json");
+  const bannedIps = listOf("banned-ips.json");
+  const ops = listOf("ops.json");
+  const seen = listOf("usercache.json");
+
+  const whitelistOn = props["white-list"] === "true";
+  const onlineMode = props["online-mode"] !== "false";
+
+  // Anyone Minecraft has cached a name for who is neither whitelisted nor an
+  // operator - the practical answer to "who joined that I didn't invite".
+  const knownNames = new Set([...whitelist, ...ops].map((e) => String(e && e.name).toLowerCase()).filter(Boolean));
+  const unrecognised = seen
+    .map((e) => (e && e.name ? { name: e.name, uuid: e.uuid || null, lastSeenCacheExpiry: e.expiresOn || null } : null))
+    .filter((e) => e && !knownNames.has(e.name.toLowerCase()))
+    .slice(0, 100);
+
+  const findings = [];
+  findings.push(
+    whitelistOn
+      ? `Whitelist is ON with ${whitelist.length} player(s) allowed - nobody else can join.`
+      : `Whitelist is OFF - anyone who knows the address can join, except the ${bannedPlayers.length} banned player(s). To restrict joining, turn the whitelist on and add the players who should be allowed.`
+  );
+  if (!whitelistOn && unrecognised.length > 0) {
+    findings.push(`${unrecognised.length} player(s) have connected who are neither whitelisted nor operators: ${unrecognised.slice(0, 10).map((p) => p.name).join(", ")}${unrecognised.length > 10 ? ", …" : ""}. With the whitelist off, that is expected rather than a breach.`);
+  }
+  if (whitelistOn && props["enforce-whitelist"] !== "true") {
+    findings.push("enforce-whitelist is not set, so players already online when the whitelist changed are not kicked automatically - only new joins are checked.");
+  }
+  if (!onlineMode) {
+    findings.push("online-mode is off on this server: Minecraft account ownership is not verified, so usernames can be impersonated and bans by name are unreliable.");
+  }
+  if (ops.length > 0) {
+    findings.push(`${ops.length} operator(s): ${ops.map((o) => o.name).filter(Boolean).join(", ")}. Operators bypass most restrictions, so an unexpected name here matters more than an unexpected one in the player cache.`);
+  }
+
+  res.json({
+    id,
+    whitelistOn,
+    enforceWhitelist: props["enforce-whitelist"] === "true",
+    onlineMode,
+    whitelistCount: whitelist.length,
+    whitelist,
+    bannedPlayerCount: bannedPlayers.length,
+    bannedPlayers,
+    bannedIpCount: bannedIps.length,
+    bannedIps,
+    opCount: ops.length,
+    ops,
+    seenPlayerCount: seen.length,
+    unrecognisedPlayers: unrecognised,
+    findings,
   });
 });
 
@@ -1509,6 +1885,23 @@ router.get("/server/:id/backups", async (req, res) => {
     const ageDays = Math.floor((Date.now() - newest.takenAt.getTime()) / 86400000);
     findings.push(`${archives.length} backup(s); the newest is ${ageDays} day(s) old (${newest.takenAt.toISOString().slice(0, 10)}).`);
     if (ageDays > 7) findings.push("The newest backup is over a week old - the backup cycle may not be running for this server.");
+  }
+
+  // A backup is a zip written to the same volume, so a failed backup is very
+  // often just no room for it. zip's own exit code 14 means exactly that, and
+  // it reaches the customer as an opaque "Zip failed with code 14".
+  try {
+    if (typeof fs.statfsSync === "function" && newest?.bytes) {
+      const st = fs.statfsSync("backups");
+      const available = st.bavail * st.bsize;
+      if (available < newest.bytes * 1.5) {
+        findings.push(
+          `Only ${(available / 1024 / 1024 / 1024).toFixed(2)}GB is free on the backup volume while the last backup was ${(newest.bytes / 1024 / 1024 / 1024).toFixed(2)}GB - there is not comfortably room for another. A backup that fails for this reason surfaces to the customer as "Zip failed with code 14", which is zip's own out-of-space code, not a corrupt world.`
+        );
+      }
+    }
+  } catch (err) {
+    /* volume stats unavailable */
   }
 
   // Servers on a 6-hourly cycle accumulate a lot of these; the newest handful
@@ -1964,6 +2357,118 @@ router.get("/node/health", (req, res) => {
     servers: { total: serverIds.length, running, expectedRunning, drifted },
     maxServers: config.maxServers ? parseInt(config.maxServers, 10) : null,
     nodeTime: new Date(),
+    findings,
+  });
+});
+
+// GET /agent/node/storageReport
+// UI: "Node > Get Storage Report" - every server on this node ranked by disk
+// use, plus backups, against the volume's free space and the per-server
+// limit. A node filling up does not fail politely: it corrupts world saves,
+// breaks backups ("Zip failed with code 14" is zip running out of space) and
+// takes out unrelated customers, and the cause is normally one server that
+// has grown far past its allowance. Finding that server previously meant du
+// over the whole servers/ tree by hand. Source: recursive size walk of
+// servers/*/ and backups/*/ plus the volume's own free space.
+router.get("/node/storageReport", async (req, res) => {
+  let ids = [];
+  try {
+    ids = fs.readdirSync("servers").filter((d) => fs.existsSync(`servers/${d}/server.json`));
+  } catch (err) {
+    return res.status(500).json({ error: "Could not read servers directory" });
+  }
+
+  const limitGB = parseFloat(config.serverStorageLimit);
+  const limitBytes = Number.isFinite(limitGB) ? Math.round(limitGB * 1024 * 1024 * 1024) : null;
+
+  const rows = await Promise.all(
+    ids.map(async (id) => {
+      let serverBytes = 0;
+      try {
+        serverBytes = await files.folderSizeRecursiveAsync(`servers/${id}`);
+      } catch (err) {
+        /* unreadable - count as 0 */
+      }
+      let backupBytes = 0;
+      let backupCount = 0;
+      try {
+        for (const f of fs.readdirSync(`backups/${id}`)) {
+          backupCount++;
+          try {
+            backupBytes += fs.statSync(`backups/${id}/${f}`).size;
+          } catch (err) {
+            /* skip */
+          }
+        }
+      } catch (err) {
+        /* no backups */
+      }
+      const s = readJSON(`servers/${id}/server.json`);
+      return {
+        id,
+        name: s.name || null,
+        software: s.software || null,
+        accountId: s.accountId || null,
+        serverBytes,
+        backupBytes,
+        backupCount,
+        totalBytes: serverBytes + backupBytes,
+        overLimit: limitBytes !== null && serverBytes > limitBytes,
+        percentOfLimit: limitBytes ? Math.round((serverBytes / limitBytes) * 100) : null,
+      };
+    })
+  );
+  rows.sort((a, b) => b.totalBytes - a.totalBytes);
+
+  let disk = null;
+  try {
+    if (typeof fs.statfsSync === "function") {
+      const st = fs.statfsSync("servers");
+      disk = {
+        totalBytes: st.blocks * st.bsize,
+        freeBytes: st.bfree * st.bsize,
+        availableBytes: st.bavail * st.bsize,
+        percentUsed: st.blocks ? Math.round(((st.blocks - st.bfree) / st.blocks) * 100) : null,
+      };
+    }
+  } catch (err) {
+    /* volume stats unavailable */
+  }
+
+  const serversTotal = rows.reduce((sum, r) => sum + r.serverBytes, 0);
+  const backupsTotal = rows.reduce((sum, r) => sum + r.backupBytes, 0);
+  const over = rows.filter((r) => r.overLimit);
+  const gb = (b) => (b / 1024 / 1024 / 1024).toFixed(2);
+
+  const findings = [];
+  if (disk && disk.percentUsed !== null && disk.percentUsed >= 90) {
+    findings.push(`The volume is ${disk.percentUsed}% full with only ${gb(disk.availableBytes)}GB available. At this level world saves, uploads, extractions and backups start failing across every customer on the node, not just the one using the space.`);
+  }
+  if (over.length > 0) {
+    findings.push(
+      `${over.length} server(s) are over the ${limitGB}GB per-server limit: ${over
+        .slice(0, 5)
+        .map((r) => `${r.id}${r.name ? ` "${r.name}"` : ""} at ${gb(r.serverBytes)}GB (${r.percentOfLimit}%)`)
+        .join(", ")}${over.length > 5 ? ", …" : ""}. This is the usual cause of a node running out of space.`
+    );
+  }
+  if (rows.length > 0) {
+    findings.push(`Largest consumer: server ${rows[0].id}${rows[0].name ? ` "${rows[0].name}"` : ""} at ${gb(rows[0].totalBytes)}GB total (${gb(rows[0].serverBytes)}GB server + ${gb(rows[0].backupBytes)}GB backups).`);
+  }
+  if (backupsTotal > serversTotal) {
+    findings.push(`Backups (${gb(backupsTotal)}GB) take more space on this node than the servers themselves (${gb(serversTotal)}GB) - the retention/backup cycle is worth reviewing before adding disk.`);
+  }
+  if (findings.length === 0) findings.push("Storage on this node looks healthy.");
+
+  res.json({
+    nodeName: config.nodeName || null,
+    serverCount: rows.length,
+    serversTotalBytes: serversTotal,
+    backupsTotalBytes: backupsTotal,
+    storageLimitGB: Number.isFinite(limitGB) ? limitGB : null,
+    disk,
+    serversOverLimit: over.length,
+    servers: rows,
     findings,
   });
 });
