@@ -102,11 +102,33 @@ router.use((req, res, next) => {
   next();
 });
 
-// Find the account JSON (and its filename/accountId) matching an email or accountId.
-function findAccount({ email, accountId }) {
+// Find the account JSON (and its filename/accountId) matching an email,
+// accountId, or account file stem.
+//
+// `account` (and, as a fallback, `accountId`) may be the account file's stem -
+// `{provider}:{identifier}`, e.g. "discord:6iq_" or "email:foo@bar.com". This
+// is what an external caller like the Resolve support app actually holds: its
+// own account id decodes to `{node}*{provider}:{username}`, NOT to the raw
+// `data.accountId` UUID stored here, so matching only on UUID/email left every
+// such lookup 404ing. A stem match is exact against the filename, so it can't
+// collide with a UUID or an email lookup.
+function findAccount({ email, accountId, account }) {
   if (!fs.existsSync("accounts")) return null;
 
   const bareEmail = email ? email.toLowerCase() : null;
+
+  // Direct stem lookup first - no directory scan needed when we have it.
+  for (const stem of [account, accountId]) {
+    if (stem && /^[^/\\]+:[^/\\]+$/.test(stem) && fs.existsSync(`accounts/${stem}.json`)) {
+      try {
+        const data = readJSON(`accounts/${stem}.json`);
+        if (data && Object.keys(data).length > 0) return { file: `${stem}.json`, data };
+      } catch (err) {
+        /* fall through to the scan */
+      }
+    }
+  }
+
   const files = fs.readdirSync("accounts").filter((f) => f.endsWith(".json"));
 
   for (const file of files) {
@@ -115,6 +137,11 @@ function findAccount({ email, accountId }) {
       data = readJSON(`accounts/${file}`);
     } catch (err) {
       continue;
+    }
+
+    const stem = file.replace(/\.json$/, "");
+    if ((account && stem === account) || (accountId && stem === accountId)) {
+      return { file, data };
     }
 
     if (accountId && data.accountId === accountId) {
@@ -156,19 +183,19 @@ function toSafeAccount(file, data) {
 // Read-only lookup of a customer's Stripe subscriptions.
 router.get("/stripe/subscriptions", async (req, res) => {
   try {
-    const { email, accountId, customerId } = req.query;
+    const { email, accountId, customerId, account: accountStem } = req.query;
 
-    if (!email && !accountId && !customerId) {
-      return res.status(400).json({ error: "Provide one of: email, accountId, customerId" });
+    if (!email && !accountId && !customerId && !accountStem) {
+      return res.status(400).json({ error: "Provide one of: email, accountId, customerId, account" });
     }
 
     let stripeCustomerId = customerId || null;
     let account = null;
 
     if (!stripeCustomerId) {
-      const found = findAccount({ email, accountId });
+      const found = findAccount({ email, accountId, account: accountStem });
       if (!found) {
-        return res.status(404).json({ error: "No matching account found" });
+        return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
       }
       account = found;
       stripeCustomerId = found.data.stripeCustomerId || null;
@@ -235,12 +262,14 @@ router.get("/stripe/subscriptions", async (req, res) => {
 // email, login type, server list, plan/free-slot counts). Source:
 // accounts/{type}:{identifier}.json.
 router.get("/account", (req, res) => {
-  const { email, accountId } = req.query;
-  if (!email && !accountId) {
-    return res.status(400).json({ error: "Provide one of: email, accountId" });
+  const { email, accountId, account } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
   }
-  const found = findAccount({ email, accountId });
-  if (!found) return res.status(404).json({ error: "No matching account found" });
+  const found = findAccount({ email, accountId, account });
+  if (!found) {
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
   res.json(toSafeAccount(found.file, found.data));
 });
 
@@ -250,15 +279,17 @@ router.get("/account", (req, res) => {
 // scripts/accountLinking.js (findAccountsByEmail), reading across
 // accounts/*.json.
 router.get("/account/linked", (req, res) => {
-  const { email, accountId } = req.query;
-  if (!email && !accountId) {
-    return res.status(400).json({ error: "Provide one of: email, accountId" });
+  const { email, accountId, account } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
   }
 
   let targetEmail = email || null;
   if (!targetEmail) {
-    const found = findAccount({ accountId });
-    if (!found) return res.status(404).json({ error: "No matching account found" });
+    const found = findAccount({ accountId, account });
+    if (!found) {
+      return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+    }
     targetEmail = found.data.email || null;
   }
   if (!targetEmail) {
@@ -279,12 +310,14 @@ router.get("/account/linked", (req, res) => {
 // against). Source: accounts/{type}:{identifier}.json for resetAttempts/
 // token; the Stripe API (getCustomerCreationDate) for the creation date.
 router.get("/account/resetState", async (req, res) => {
-  const { email, accountId } = req.query;
-  if (!email && !accountId) {
-    return res.status(400).json({ error: "Provide one of: email, accountId" });
+  const { email, accountId, account } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
   }
-  const found = findAccount({ email, accountId });
-  if (!found) return res.status(404).json({ error: "No matching account found" });
+  const found = findAccount({ email, accountId, account });
+  if (!found) {
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
 
   let stripeCreatedAt = null;
   const lookupEmail = found.data.email || null;
@@ -312,12 +345,14 @@ router.get("/account/resetState", async (req, res) => {
 // Source: accounts/{type}:{identifier}.json ("servers" array) joined against
 // servers/{id}/server.json ("accountId").
 router.get("/account/servers", (req, res) => {
-  const { email, accountId } = req.query;
-  if (!email && !accountId) {
-    return res.status(400).json({ error: "Provide one of: email, accountId" });
+  const { email, accountId, account } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
   }
-  const found = findAccount({ email, accountId });
-  if (!found) return res.status(404).json({ error: "No matching account found" });
+  const found = findAccount({ email, accountId, account });
+  if (!found) {
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
 
   const servers = [];
   const serverIds = Array.isArray(found.data.servers) ? found.data.servers : [];
@@ -558,7 +593,9 @@ router.get("/modpack/installerJar", (req, res) => {
   }
   let jars = [];
   try {
-    jars = fs.readdirSync("assets/jars").filter((f) => f.startsWith(`${loader}-${version}-`));
+    jars = fs.readdirSync("assets/jars").filter(
+      (f) => f === `${loader}-${version}.jar` || f.startsWith(`${loader}-${version}-`)
+    );
   } catch (err) {
     // assets/jars missing entirely - report as unavailable rather than erroring
   }
