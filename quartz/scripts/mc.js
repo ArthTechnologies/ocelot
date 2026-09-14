@@ -509,6 +509,10 @@ function run(
       const jarDir = "assets/jars/";
       const jars = fs.readdirSync(jarDir);
       for (let jar of jars) {
+        if (jar === software + "-" + version + ".jar") {
+          jarPath = jarDir + jar;
+          break;
+        }
         if (jar.startsWith(software + "-" + version + "-") && jar.endsWith(".jar")) {
           jarPath = jarDir + jar;
           break;
