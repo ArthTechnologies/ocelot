@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const fs = require("fs");
+const path = require("path");
 const utils = require("../scripts/utils.js");
 const readJSON = utils.readJSON;
 const config = utils.getConfig();
@@ -913,4 +914,148 @@ router.get("/server/:id/ftp/keyStatus", (req, res) => {
   res.json({ id, hasKey });
 });
 
+// ---------------------------------------------------------------------------
+// Code
+// ---------------------------------------------------------------------------
+//
+// The panel's own source, not customer data - deliberately scoped away from
+// servers/ and accounts/, which have their own routes and their own reasons
+// to stay narrow (path-traversal-checked, extension-filtered, size-capped).
+// This exists so an agent working on the panel itself can find where
+// something lives and read it without shell access to the host, the same
+// motivation that created every other /agent route.
+
+// The exact set of .js files these two routes will show or read: run.js and
+// setup.js at the project root, plus everything under routes/ and scripts/
+// (both walked recursively, since routes/server/ and scripts/security/ are
+// subdirectories). Shared between /code/layout (which lists this set) and
+// /code/file (which refuses to read anything outside it).
+const CODE_TOP_LEVEL_FILES = ["run.js", "setup.js"];
+const CODE_DIRS = ["routes", "scripts"];
+
+function walkCodeDir(dir, out) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    return; // dir missing - report as empty rather than erroring
+  }
+  for (const entry of entries) {
+    const rel = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      walkCodeDir(rel, out);
+    } else if (entry.isFile() && entry.name.endsWith(".js")) {
+      let stat;
+      try {
+        stat = fs.statSync(rel);
+      } catch (err) {
+        continue; // broken symlink or race
+      }
+      out.push({ path: rel, size: stat.size, modifiedAt: stat.mtime });
+    }
+  }
+}
+
+function listCodeFiles() {
+  const topLevel = [];
+  for (const name of CODE_TOP_LEVEL_FILES) {
+    if (!fs.existsSync(name)) continue;
+    const stat = fs.statSync(name);
+    topLevel.push({ path: name, size: stat.size, modifiedAt: stat.mtime });
+  }
+  const routesFiles = [];
+  const scriptsFiles = [];
+  walkCodeDir("routes", routesFiles);
+  walkCodeDir("scripts", scriptsFiles);
+  routesFiles.sort((a, b) => a.path.localeCompare(b.path));
+  scriptsFiles.sort((a, b) => a.path.localeCompare(b.path));
+  return { topLevel, routes: routesFiles, scripts: scriptsFiles };
+}
+
+// Resolves a caller-supplied path to one of the files listCodeFiles() would
+// report, or null. Path-traversal-checked via pathTraversal.resolveWithin
+// against the project root (".", i.e. process.cwd() - every other route in
+// this file already reads relative to it), then additionally required to
+// fall under routes/ or scripts/, or be exactly run.js/setup.js - a plain
+// containment check alone would still let this route read config.txt or
+// accounts/*.json, which is exactly the customer data and secrets this route
+// exists to stay clear of.
+function resolveCodeFile(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.endsWith(".js")) return null;
+  const resolved = pathTraversal.resolveWithin(".", rawPath);
+  if (!resolved) return null;
+  const rel = path.relative(path.resolve("."), resolved).split(path.sep).join("/");
+  const allowed =
+    CODE_TOP_LEVEL_FILES.includes(rel) || CODE_DIRS.some((dir) => rel.startsWith(`${dir}/`));
+  return allowed ? resolved : null;
+}
+
+// GET /agent/code/layout
+// UI: "Code > Get File Layout" - every .js file under routes/ and scripts/
+// (recursively, so routes/server/*.js and scripts/security/*.js are
+// included), plus the top-level entry scripts (run.js, setup.js), each with
+// its size and modified time. A map of the panel's own source for an agent
+// to orient itself in before asking for a specific file. Source: filesystem
+// listing of the quartz project directory.
+router.get("/code/layout", (req, res) => {
+  res.json(listCodeFiles());
+});
+
+// GET /agent/code/file?path=routes/agent.js&offset=0&maxBytes=100000
+// UI: "Code > Get Source File" - the raw source of one .js file from the
+// same set /code/layout enumerates (run.js, setup.js, or anything under
+// routes/ or scripts/) - never servers/ or accounts/, which stay behind
+// their own routes. maxBytes defaults to 100000 and caps at 300000, which
+// comfortably fits even the largest file in the project (scripts/mc.js, the
+// biggest at ~114KB); offset pages through anything larger. Source:
+// filesystem read, path-traversal- and allowlist-checked via
+// resolveCodeFile() above.
+router.get("/code/file", (req, res) => {
+  const rawPath = req.query.path;
+  if (!rawPath) return res.status(400).json({ error: "Provide path" });
+
+  const resolved = resolveCodeFile(rawPath);
+  if (!resolved) {
+    return res.status(400).json({
+      error: "path must be a .js file under routes/ or scripts/, or run.js/setup.js at the project root",
+    });
+  }
+  if (!fs.existsSync(resolved)) return res.json({ path: rawPath, exists: false });
+
+  const stat = fs.statSync(resolved);
+  if (stat.isDirectory()) return res.status(400).json({ error: "Path is a directory, not a file" });
+
+  let maxBytes = parseInt(req.query.maxBytes) || 100000;
+  if (!Number.isFinite(maxBytes) || maxBytes < 1) maxBytes = 100000;
+  if (maxBytes > 300000) maxBytes = 300000;
+
+  let offset = parseInt(req.query.offset) || 0;
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  if (offset > stat.size) offset = stat.size;
+
+  const readLen = Math.min(stat.size - offset, maxBytes);
+  const buf = Buffer.alloc(readLen);
+  const fd = fs.openSync(resolved, "r");
+  try {
+    fs.readSync(fd, buf, 0, readLen, offset);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  res.json({
+    path: rawPath,
+    exists: true,
+    totalBytes: stat.size,
+    offset,
+    returnedBytes: readLen,
+    truncated: offset + readLen < stat.size,
+    modifiedAt: stat.mtime,
+    content: buf.toString("utf-8"),
+  });
+});
+
 module.exports = router;
+// routes/mcp.js applies the same gate to the MCP endpoint that fronts these
+// routes, so the two paths can't drift into different answers about who is
+// allowed to ask.
+module.exports.agentAuth = agentAuth;

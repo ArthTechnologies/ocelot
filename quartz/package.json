@@ -13,6 +13,7 @@
   "author": "",
   "license": "GPL-3.0-or-later",
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
     "@mysql/xdevapi": "^8.0.35",
     "base62": "^2.0.2",
     "btoa": "^1.2.1",

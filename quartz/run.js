@@ -965,6 +965,10 @@ app.use("/referrals", require("./routes/referrals"));
 app.use("/admin", require("./routes/admin.js"));
 app.use("/modpack-checks", require("./routes/modpackChecks.js"));
 app.use("/agent", require("./routes/agent.js"));
+// MCP (Model Context Protocol) server over Streamable HTTP, exposing the
+// read-only /agent routes above as discoverable tools. Same agentAuth gate,
+// same handlers - see routes/mcp.js.
+app.use("/mcp", require("./routes/mcp.js"));
 
 //support for extensions
 
