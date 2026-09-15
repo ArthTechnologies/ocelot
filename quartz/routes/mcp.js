@@ -280,10 +280,16 @@ router.all("/", (req, res) => {
 // The tools above and the routes in agent.js have to stay in step, and nothing
 // in either file forces that. So say so on boot rather than letting a route go
 // quietly unreachable, or a tool 404 the first time someone calls it.
-// Routes that are deliberately not tools. /catalog answers "what tools exist",
-// which an MCP client already gets from tools/list - exposing it as a tool
-// would just be a tool that returns the tool list.
-const NOT_TOOLS = new Set(["/catalog"]);
+// Routes that are deliberately not tools.
+//
+// /catalog answers "what tools exist", which an MCP client already gets from
+// tools/list - a tool that returns the tool list is a loop nobody needs.
+//
+// /actions lists what this node can be asked to CHANGE, and none of that is
+// reachable from MCP on purpose: an MCP client is a model deciding for itself
+// what to call, and a write belongs behind a person. vega's MCP server can
+// only record a proposal; a human approving it is what calls /actions/:verb/run.
+const NOT_TOOLS = new Set(["/catalog", "/actions"]);
 
 (function checkToolsMatchRoutes() {
   const routePaths = new Set(

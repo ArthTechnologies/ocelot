@@ -14,6 +14,7 @@ const pathTraversal = require("../scripts/security/pathtraversal.js");
 const security = require("../scripts/security/rce.js");
 const stripeScripts = require("../scripts/stripe.js");
 const agentCatalog = require("../scripts/agentCatalog.js");
+const agentActions = require("../scripts/agentActions.js");
 const pkg = require("../package.json");
 
 // Routes under here were originally local-automation-only (e.g. Claude Code
@@ -1083,6 +1084,110 @@ router.get("/catalog", (req, res) => {
     count: functions.length,
     functions,
   });
+});
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+//
+// The only routes under /agent that change anything. Everything above is a
+// read, and that stays the default: these three exist behind a closed verb
+// list (scripts/agentActions.js) rather than as a general write proxy.
+//
+// The flow is deliberately two-step. A caller asks /preflight what a verb
+// would do to a specific target right now, shows that to a human, and only
+// then calls /run. Nothing forces a caller to preflight first - /run does its
+// own check - but the answer is what makes an approval meaningful, since
+// "restart server 50001" and "restart server 50001, which is live with eight
+// players on it" are different decisions.
+//
+// Deliberately NOT an MCP tool. An MCP client is a model deciding on its own
+// what to call; a write belongs behind a person. vega's MCP server can only
+// record a proposal for a human to approve, and the approval - a human
+// pressing a button in vega - is what reaches /run.
+
+// GET /agent/actions
+// Every verb this node will accept, with what each one does and needs.
+router.get("/actions", (req, res) => {
+  res.json({
+    node: config.nodeName || null,
+    quartzVersion: pkg.version || null,
+    count: agentActions.descriptors().length,
+    actions: agentActions.descriptors(),
+  });
+});
+
+// POST /agent/actions/:verb/preflight  { ...params }
+// What this verb would do to this target, right now - or why it refuses.
+// Changes nothing.
+router.post("/actions/:verb/preflight", async (req, res) => {
+  const action = agentActions.get(req.params.verb);
+  if (!action) {
+    return res.status(404).json({ error: `No such action "${req.params.verb}".`, reason: "unknown_action" });
+  }
+
+  const args = req.body || {};
+  const missing = agentActions.missingParams(action, args);
+  if (missing.length) {
+    return res.status(400).json({ error: `Missing required parameter(s): ${missing.join(", ")}`, reason: "missing_params" });
+  }
+
+  try {
+    const result = await action.preflight(args);
+    // A refusal is a successful answer to "would this work" - 200 with
+    // ok:false, not an error status. The caller asked a question and got one.
+    return res.json({ verb: req.params.verb, title: action.title, ...result });
+  } catch (err) {
+    console.error(`[agent] preflight for ${req.params.verb} threw:`, err);
+    return res.status(500).json({ error: "The preflight check itself failed.", reason: "preflight_error" });
+  }
+});
+
+// POST /agent/actions/:verb/run  { ...params }
+// Actually do it. Preflights again first and refuses on the same terms, so a
+// target that changed between the approval and the click (server started,
+// account already reset) stops here rather than acting on a stale picture.
+router.post("/actions/:verb/run", async (req, res) => {
+  const action = agentActions.get(req.params.verb);
+  if (!action) {
+    return res.status(404).json({ error: `No such action "${req.params.verb}".`, reason: "unknown_action" });
+  }
+
+  const args = req.body || {};
+  const missing = agentActions.missingParams(action, args);
+  if (missing.length) {
+    return res.status(400).json({ error: `Missing required parameter(s): ${missing.join(", ")}`, reason: "missing_params" });
+  }
+
+  let preflight;
+  try {
+    preflight = await action.preflight(args);
+  } catch (err) {
+    console.error(`[agent] preflight for ${req.params.verb} threw:`, err);
+    return res.status(500).json({ error: "The preflight check itself failed, so nothing was run.", reason: "preflight_error" });
+  }
+
+  if (!preflight.ok) {
+    return res.status(409).json({
+      error: preflight.reason,
+      reason: "preflight_refused",
+      verb: req.params.verb,
+      ran: false,
+    });
+  }
+
+  // Writes are worth a record whoever made them, including loopback callers -
+  // unlike the read audit above, which skips local traffic.
+  const who = req.agentCaller && req.agentCaller.accountFile ? req.agentCaller.accountFile : "local";
+  console.log(`[agent] ACTION ${req.params.verb} by ${who} args=${JSON.stringify(args)}`);
+
+  try {
+    const result = await action.execute(args);
+    return res.json({ verb: req.params.verb, title: action.title, ran: true, preflight, ...result });
+  } catch (err) {
+    console.error(`[agent] action ${req.params.verb} threw:`, err);
+    return res.status(500).json({ error: "The action failed while running.", reason: "execute_error", ran: true, done: false });
+  }
 });
 
 module.exports = router;
