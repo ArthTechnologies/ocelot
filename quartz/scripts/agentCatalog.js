@@ -1,0 +1,454 @@
+// The single, authoritative description of every read-only capability this
+// node exposes under /agent.
+//
+// It used to live inside routes/mcp.js, which meant three hand-maintained
+// copies of the same list existed across two repos: the routes themselves in
+// routes/agent.js, the MCP tool entries here, and a mirrored catalog in
+// vega's app/data/agent-functions.ts. They drifted - vega ended up
+// advertising sixteen functions this node has never implemented. So the list
+// lives here, one module required by everything that needs it:
+//
+//   - routes/mcp.js       turns each entry into an MCP tool
+//   - routes/agent.js     serves the whole thing at GET /agent/catalog, so a
+//                         remote consumer (vega) can discover what THIS node
+//                         can do instead of hardcoding what some node could
+//                         do at the time its own copy was written
+//
+// That last point is the one that matters at fleet scale: us-dallas-1, -2 and
+// -3 do not upgrade in lockstep, so "what functions exist" is a per-node
+// question with a per-node answer, and only the node can answer it.
+//
+// Every entry is a GET and every entry is a pure read. A route's path params
+// are written {like_this}; they are substituted out of the tool's arguments,
+// and every argument that isn't a path param becomes a query param, which is
+// exactly the shape the /agent routes already take.
+//
+// Fields:
+//   id          stable kebab-case identifier, shared with vega's catalog.
+//               Never renamed - vega stores these in AI-generated resolution
+//               steps, so a rename orphans historical records.
+//   name        the MCP tool name.
+//   title       "Category > Human Name"; the category prefix is what the
+//               catalog endpoint splits on, so keep the " > " separator.
+//   route       path under /agent, with {placeholders} for path params.
+//   inputSchema JSON Schema for the tool's arguments.
+
+const SERVER_ID = {
+  type: "string",
+  description: "The numeric server id, as it appears in servers/{id} and in the panel URL.",
+};
+const ACCOUNT_SELECTOR = {
+  email: {
+    type: "string",
+    description: "The account's billing email.",
+  },
+  accountId: {
+    type: "string",
+    description:
+      "The account's internal UUID, or its file stem in {provider}:{identifier} form (e.g. \"discord:6iq_\").",
+  },
+  account: {
+    type: "string",
+    description:
+      "The account file stem, {provider}:{identifier} (e.g. \"discord:6iq_\"). For email/google accounts an externally-held id is often a lossy prefix of the real one - pass the full stem or use email instead.",
+  },
+};
+const ACCOUNT_LOOKUP_NOTE =
+  "Identify the account by any one of email, accountId or account.";
+
+const TOOLS = [
+  // -------------------------------------------------------------------------
+  // Billing
+  // -------------------------------------------------------------------------
+  {
+    id: "stripe-subscriptions",
+    name: "get_stripe_subscriptions",
+    title: "Billing > Get Stripe Subscriptions",
+    description:
+      "A customer's Stripe subscription history and status (active, cancelled, past_due, trialing), with billing period, cancellation reason and per-item price/interval. Use this to answer whether a customer is actually paying, when they cancelled, or why a server expired. " +
+      ACCOUNT_LOOKUP_NOTE +
+      " A Stripe customerId can be passed directly to skip the account lookup.",
+    route: "/stripe/subscriptions",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...ACCOUNT_SELECTOR,
+        customerId: { type: "string", description: "A Stripe customer id (cus_...), used directly." },
+      },
+    },
+  },
+
+  // -------------------------------------------------------------------------
+  // Account
+  // -------------------------------------------------------------------------
+  {
+    id: "account-object",
+    name: "get_account",
+    title: "Account > Get Account Object",
+    description:
+      "One account's core fields: internal id, billing email, login type, the server ids it owns, free-slot count, last sign-in and admin flag. Never returns the password, salt or session token. " +
+      ACCOUNT_LOOKUP_NOTE,
+    route: "/account",
+    inputSchema: { type: "object", properties: { ...ACCOUNT_SELECTOR } },
+  },
+  {
+    id: "account-linked",
+    name: "get_linked_accounts",
+    title: "Account > Get Linked Accounts",
+    description:
+      "Every account file sharing this account's billing email - the duplicate email/Discord/Google signup case. Subscriptions and server ownership resolve across the whole email group, so check this before concluding a customer doesn't own or pay for something. " +
+      ACCOUNT_LOOKUP_NOTE,
+    route: "/account/linked",
+    inputSchema: { type: "object", properties: { ...ACCOUNT_SELECTOR } },
+  },
+  {
+    id: "account-resetstate",
+    name: "get_account_reset_state",
+    title: "Account > Get Reset State",
+    description:
+      "Password-reset state for an account: how many reset attempts have been used, whether they're exhausted, whether a session token is currently set, and the Stripe customer's creation date (the value the self-service reset flow checks a customer's answer against). " +
+      ACCOUNT_LOOKUP_NOTE,
+    route: "/account/resetState",
+    inputSchema: { type: "object", properties: { ...ACCOUNT_SELECTOR } },
+  },
+  {
+    id: "account-servers",
+    name: "get_owned_servers",
+    title: "Account > Get Owned Servers",
+    description:
+      "The servers an account's file references, each joined against that server's own server.json - name, software, version, live run state - and flagged with ownerMismatch where the server records a different owner. Entries marked missing have no live folder (a freed or never-created slot). " +
+      ACCOUNT_LOOKUP_NOTE,
+    route: "/account/servers",
+    inputSchema: { type: "object", properties: { ...ACCOUNT_SELECTOR } },
+  },
+  {
+    id: "account-byserver",
+    name: "get_account_by_server",
+    title: "Account > Get Account By Server",
+    description:
+      "The account owning a given server id, resolved from the server's own recorded owner and falling back to a scan of every account's server list. Use this when a ticket names only a server.",
+    route: "/account/byServer",
+    inputSchema: {
+      type: "object",
+      properties: { serverId: SERVER_ID },
+      required: ["serverId"],
+    },
+  },
+
+  // -------------------------------------------------------------------------
+  // Server
+  // -------------------------------------------------------------------------
+  {
+    id: "server-state",
+    name: "get_server_state",
+    title: "Server > Get State",
+    description:
+      "A server's current run state (e.g. running, starting, false for stopped), read from the panel's live in-memory state rather than from disk.",
+    route: "/server/{id}/state",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "server-lastexit",
+    name: "get_server_last_exit",
+    title: "Server > Get Last Exit Info",
+    description:
+      "How a server's process last exited - exit code and signal, including whether it looks like an out-of-memory kill. The first thing to check for \"it keeps stopping on its own\".",
+    route: "/server/{id}/lastExit",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "server-terminaltail",
+    name: "get_server_terminal_tail",
+    title: "Server > Get Terminal Tail",
+    description:
+      "The last N characters of a server's raw console output, exactly as the process wrote it. Use get_server_console instead when you want it cleaned up the way the panel's terminal shows it.",
+    route: "/server/{id}/terminalTail",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: SERVER_ID,
+        chars: { type: "integer", description: "How many trailing characters to return (default 4000)." },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    id: "server-console",
+    name: "get_server_console",
+    title: "Server > Get Console Stream",
+    description:
+      "The same console output as get_server_terminal_tail, run through the same simplification the panel's own terminal view uses. Reading this does not consume the panel's terminal cursor.",
+    route: "/server/{id}/console",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: SERVER_ID,
+        chars: { type: "integer", description: "How many trailing characters to read (default 4000)." },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    id: "server-config",
+    name: "get_server_config",
+    title: "Server > Get Server Config",
+    description:
+      "A server's configuration: software, version, RAM/CPU overrides, subdomain, special plugins and datapacks - plus leftoverSignals, on-disk traces of a PREVIOUS server software (Bukkit/Paper config files, a non-empty plugins folder, extra world datapacks, stray loader jars) and any Paper version history. A server switched between stacks very often keeps booting against the old stack's files, which is a common silent cause of startup failure.",
+    route: "/server/{id}/config",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "server-loaderbuild",
+    name: "get_server_loader_build",
+    title: "Server > Get Loader Build Info",
+    description:
+      "For a Forge or NeoForge server: which loader build the launch command would pick, every build present on disk, and whether each has the unix_args.txt file the launch line points at. A missing arg file is why a modded server \"starts and immediately stops\".",
+    route: "/server/{id}/loaderBuild",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "server-fileexists",
+    name: "get_server_file_existence",
+    title: "Server > Get File Existence",
+    description:
+      "Whether one path under a server's folder exists, and its size and modified time. Path is relative to the server root and cannot escape it.",
+    route: "/server/{id}/fileExists",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: SERVER_ID,
+        path: { type: "string", description: "Path relative to the server folder, e.g. \"logs/latest.log\"." },
+      },
+      required: ["id", "path"],
+    },
+  },
+  {
+    id: "server-listdir",
+    name: "list_server_directory",
+    title: "Server > List Directory",
+    description:
+      "The immediate contents of one directory under a server's folder - name, file/dir, size, modified time - non-recursive, capped at 500 entries. Use it to see what is actually on disk: mods, datapacks, crash reports, leftover config. Defaults to the server root.",
+    route: "/server/{id}/listDir",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: SERVER_ID,
+        path: {
+          type: "string",
+          description: "Directory relative to the server folder, e.g. \"mods\". Omit for the server root.",
+        },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    id: "server-filetext",
+    name: "read_server_text_file",
+    title: "Server > Read Text File",
+    description:
+      "A bounded read of one plain-text config or log file under a server's folder. Only text-shaped extensions are allowed (.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh .bat). When the file is larger than maxBytes the LAST maxBytes are returned, so a log tail is what you get by default.",
+    route: "/server/{id}/fileText",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: SERVER_ID,
+        path: {
+          type: "string",
+          description: "File relative to the server folder, e.g. \"server.properties\".",
+        },
+        maxBytes: {
+          type: "integer",
+          description: "Bytes to return, from the end of the file (default 20000, capped at 200000).",
+        },
+      },
+      required: ["id", "path"],
+    },
+  },
+  {
+    id: "server-logscan",
+    name: "scan_server_log",
+    title: "Server > Scan Latest Log",
+    description:
+      "Purpose-built for \"why won't this server start\": the tail of logs/latest.log, plus every error / fatal / stacktrace frame / \"can't proceed\" / \"failed to\" line found in its last megabyte, plus the name and time of the newest crash report.",
+    route: "/server/{id}/logScan",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: SERVER_ID,
+        lines: { type: "integer", description: "How many trailing log lines to return (default 80, capped at 400)." },
+      },
+      required: ["id"],
+    },
+  },
+
+  // -------------------------------------------------------------------------
+  // Modpack
+  // -------------------------------------------------------------------------
+  {
+    id: "modpack-status",
+    name: "get_modpack_download_status",
+    title: "Modpack > Get Download Status",
+    description:
+      "Whether a modpack download for this server is currently active, and whether it has settled. A server stuck on \"starting\" is often still downloading.",
+    route: "/server/{id}/modpack/status",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "modpack-progress",
+    name: "get_modpack_download_progress",
+    title: "Modpack > Get Download Progress",
+    description: "Per-mod and archive download progress counters for a server's in-flight modpack install.",
+    route: "/server/{id}/modpack/progress",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "modpack-modfilterstats",
+    name: "get_modpack_mod_filter_stats",
+    title: "Modpack > Get Mod Filter Stats",
+    description:
+      "From the last install: how many mods the pack declared, how many were installed, which were removed as client-only, and which were disabled as conflicting. A pack that boots with far fewer mods than expected is not a healthy pack.",
+    route: "/server/{id}/modpack/modFilterStats",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "modpack-manualmods",
+    name: "get_pending_manual_mods",
+    title: "Modpack > Get Pending Manual Mods",
+    description:
+      "Mods whose authors blocked third-party downloading, which the panel therefore cannot fetch and which are holding this server's boot until the customer uploads them. Empty when nothing is held.",
+    route: "/server/{id}/modpack/manualMods",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "modpack-installerjar",
+    name: "get_installer_jar_availability",
+    title: "Modpack > Get Installer Jar Availability",
+    description:
+      "Whether this panel has the loader installer jar for a given loader and Minecraft version in its own asset pool. Distinguishes \"the panel is missing a jar\" from \"the customer's pack is broken\".",
+    route: "/modpack/installerJar",
+    inputSchema: {
+      type: "object",
+      properties: {
+        loader: { type: "string", description: "Loader name, e.g. \"forge\", \"neoforge\", \"fabric\"." },
+        version: { type: "string", description: "Minecraft version, e.g. \"1.21.1\"." },
+      },
+      required: ["loader", "version"],
+    },
+  },
+
+  // -------------------------------------------------------------------------
+  // Infrastructure
+  // -------------------------------------------------------------------------
+  {
+    id: "node-capacity",
+    name: "get_node_capacity",
+    title: "Node > Get Capacity",
+    description: "This node's maximum server count versus how many server folders currently exist on it.",
+    route: "/node/capacity",
+    inputSchema: { type: "object", properties: {} },
+  },
+
+  // -------------------------------------------------------------------------
+  // FTP
+  // -------------------------------------------------------------------------
+  {
+    id: "ftp-mountstatus",
+    name: "get_ftp_mount_status",
+    title: "FTP > Get Mount Status",
+    description:
+      "Whether a server's folder exists on disk versus whether it is in the FTP container's live mount list. likelyStaleMount means the folder exists but wasn't there at the last FTP rebuild, so the container is holding an empty bind mount and needs a restart - the usual cause of \"my FTP is empty\".",
+    route: "/server/{id}/ftp/mountStatus",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "ftp-keystatus",
+    name: "get_ftp_key_status",
+    title: "FTP > Get Access Key Status",
+    description:
+      "Whether a server currently has a live FTP access key. Reports existence only - the key value is never returned.",
+    route: "/server/{id}/ftp/keyStatus",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+
+  // -------------------------------------------------------------------------
+  // Code
+  // -------------------------------------------------------------------------
+  {
+    id: "code-layout",
+    name: "get_code_layout",
+    title: "Code > Get File Layout",
+    description:
+      "A map of the panel's own source: every .js file under routes/ and scripts/ (recursively, so routes/server/*.js and scripts/security/*.js are included), plus the top-level entry scripts (run.js, setup.js) - each with its size and modified time. Use this to find where something lives before asking get_code_file_source for it. This is the panel's own code, never customer data.",
+    route: "/code/layout",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    id: "code-file",
+    name: "get_code_file_source",
+    title: "Code > Get Source File",
+    description:
+      "The raw source of one .js file from the same set get_code_layout enumerates - run.js, setup.js, or anything under routes/ or scripts/. Never servers/ or accounts/. maxBytes defaults to 100000 and caps at 300000 (comfortably fits even the largest file in the project); use offset to page through anything larger.",
+    route: "/code/file",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Path from the project root, e.g. \"routes/agent.js\" or \"scripts/mc.js\".",
+        },
+        offset: { type: "integer", description: "Byte offset to start reading from (default 0)." },
+        maxBytes: { type: "integer", description: "Bytes to return from offset (default 100000, capped at 300000)." },
+      },
+      required: ["path"],
+    },
+  },
+];
+const TOOLS_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
+const TOOLS_BY_ID = new Map(TOOLS.map((tool) => [tool.id, tool]));
+
+/** Path params, in the order they appear in the route. */
+function pathParams(route) {
+  return [...route.matchAll(/\{([^}]+)\}/g)].map((m) => m[1]);
+}
+
+/**
+ * One entry rendered for an outside consumer: the same information the MCP
+ * tool carries, but flattened into the shape a caller needs to actually build
+ * the HTTP request (which params go in the path, which in the query) without
+ * having to interpret JSON Schema itself.
+ */
+function describe(tool) {
+  const inPath = new Set(pathParams(tool.route));
+  const props = (tool.inputSchema && tool.inputSchema.properties) || {};
+  const required = new Set((tool.inputSchema && tool.inputSchema.required) || []);
+  const sep = tool.title.indexOf(" > ");
+
+  return {
+    id: tool.id,
+    name: tool.name,
+    category: sep === -1 ? "Other" : tool.title.slice(0, sep),
+    label: sep === -1 ? tool.title : tool.title.slice(sep + 3),
+    title: tool.title,
+    description: tool.description,
+    method: "GET",
+    path: `/agent${tool.route}`,
+    params: Object.keys(props).map((key) => ({
+      key,
+      in: inPath.has(key) ? "path" : "query",
+      required: required.has(key),
+      description: props[key] && props[key].description ? props[key].description : null,
+    })),
+  };
+}
+
+module.exports = {
+  TOOLS,
+  TOOLS_BY_NAME,
+  TOOLS_BY_ID,
+  pathParams,
+  describe,
+  /** The whole catalog, as GET /agent/catalog serves it. */
+  descriptors() {
+    return TOOLS.map(describe);
+  },
+};

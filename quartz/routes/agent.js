@@ -13,6 +13,8 @@ const accountLinking = require("../scripts/accountLinking.js");
 const pathTraversal = require("../scripts/security/pathtraversal.js");
 const security = require("../scripts/security/rce.js");
 const stripeScripts = require("../scripts/stripe.js");
+const agentCatalog = require("../scripts/agentCatalog.js");
+const pkg = require("../package.json");
 
 // Routes under here were originally local-automation-only (e.g. Claude Code
 // running on the same host). They're now also reachable over the network by
@@ -1051,6 +1053,35 @@ router.get("/code/file", (req, res) => {
     truncated: offset + readLen < stat.size,
     modifiedAt: stat.mtime,
     content: buf.toString("utf-8"),
+  });
+});
+
+// GET /agent/catalog
+// UI: "Node > Get Agent Catalog" - every read-only capability THIS node
+// exposes, as machine-readable descriptors (id, category, path, which params
+// go in the path and which in the query).
+//
+// This exists because "what can an ocelot node do" is a per-node question.
+// us-dallas-1, -2 and -3 do not upgrade together, so a consumer that hardcodes
+// the list is describing whichever node the author happened to be looking at.
+// vega did exactly that and ended up advertising sixteen functions no node has
+// ever implemented. Discovery replaces the copy: ask the node.
+//
+// Deliberately outside the /mcp tool list - an MCP client already gets this
+// from tools/list, and a tool that returns the tool list is a loop nobody
+// needs. It is here for plain HTTP consumers.
+//
+// Source: scripts/agentCatalog.js, the same module routes/mcp.js builds its
+// tools from, so the catalog can never describe a tool set the node doesn't
+// actually serve.
+router.get("/catalog", (req, res) => {
+  const functions = agentCatalog.descriptors();
+  res.json({
+    node: config.nodeName || null,
+    quartzVersion: pkg.version || null,
+    generatedAt: new Date().toISOString(),
+    count: functions.length,
+    functions,
   });
 });
 
