@@ -820,25 +820,32 @@ async function buildRestorePlan(email, account, rawId) {
       sufficient: summary.active + freeServers >= required,
     };
 
-    if (summary.active === 0) {
-      blockers.push({
-        code: summary.pastDue > 0 ? "payment_pending" : "no_subscription",
-        message:
-          summary.pastDue > 0
-            ? "Your latest payment hasn't gone through yet. Once it clears, your server can be restored."
-            : "You need an active subscription before this server can be restored.",
-      });
-    } else if (!subscription.sufficient) {
-      blockers.push({
-        code: "insufficient_subscriptions",
-        message: `Your ${summary.active} subscription${
-          summary.active === 1 ? "" : "s"
-        } already cover${summary.active === 1 ? "s" : ""} ${
-          live.size
-        } active server${
-          live.size === 1 ? "" : "s"
-        }. Add another subscription to bring this one back too.`,
-      });
+    if (!subscription.sufficient) {
+      // freeServers can cover the shortfall on its own (a free-tier account
+      // with no Stripe subscription at all), so "no active subscription"
+      // is only the right message when there's also no free-slot allowance
+      // to fall back on - otherwise this is really the same "not enough
+      // coverage" case as insufficient_subscriptions below.
+      if (summary.active === 0 && freeServers === 0) {
+        blockers.push({
+          code: summary.pastDue > 0 ? "payment_pending" : "no_subscription",
+          message:
+            summary.pastDue > 0
+              ? "Your latest payment hasn't gone through yet. Once it clears, your server can be restored."
+              : "You need an active subscription before this server can be restored.",
+        });
+      } else {
+        blockers.push({
+          code: "insufficient_subscriptions",
+          message: `Your ${summary.active} subscription${
+            summary.active === 1 ? "" : "s"
+          } and ${freeServers} free slot${freeServers === 1 ? "" : "s"} already cover${
+            summary.active + freeServers === 1 ? "s" : ""
+          } ${live.size} active server${
+            live.size === 1 ? "" : "s"
+          }. Add another subscription to bring this one back too.`,
+        });
+      }
     }
   }
 

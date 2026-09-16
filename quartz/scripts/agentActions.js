@@ -394,6 +394,33 @@ const ACTIONS = {
       return { done: true, detail: `resetAttempts went from ${before} to 0.` };
     },
   },
+
+  "account.grantFreeServer": {
+    title: "Grant a free server slot",
+    description:
+      "Add one to an account's freeServers count - the same field server creation gates on (`activeSubs + freeServers > servers.length`) and the one the duplicate-email migration credits. Only that JSON value changes: no server is created, restored, or started, and no subscription is touched.",
+    params: { account: "Account file stem ({provider}:{identifier}), billing email, or internal account id." },
+    preflight({ account }) {
+      const file = findAccountFile(account);
+      if (!file) return refuse(`No account on this node matches "${account}".`);
+      const data = readJSON(file);
+      const current = data.freeServers || 0;
+      return {
+        ok: true,
+        currentState: `${current} free server slot${current === 1 ? "" : "s"}`,
+        effect: `Sets freeServers to ${current + 1} for ${file.replace(/^accounts\//, "").replace(/\.json$/, "")}. Grants a slot allowance only - does not create or restore a server.`,
+        reversible: true,
+      };
+    },
+    execute({ account }) {
+      const file = findAccountFile(account);
+      const data = readJSON(file);
+      const before = data.freeServers || 0;
+      data.freeServers = before + 1;
+      writeJSON(file, data);
+      return { done: true, detail: `freeServers went from ${before} to ${data.freeServers}.` };
+    },
+  },
 };
 
 /** Descriptors for GET /agent/actions — the same shape /agent/catalog uses. */
