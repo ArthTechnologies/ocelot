@@ -116,7 +116,7 @@ const TOOLS = [
     name: "get_owned_servers",
     title: "Account > Get Owned Servers",
     description:
-      "The servers an account's file references, each joined against that server's own server.json - name, software, version, live run state - and flagged with ownerMismatch where the server records a different owner. Entries marked missing have no live folder (a freed or never-created slot). " +
+      "The servers an account's file references, each joined against that server's own server.json - name, software, version, live run state - and flagged with ownerMismatch where the server records a different owner. Entries marked missing have no live folder (a freed or never-created slot); check trashed - a freed server's files usually still exist in the trashbin for a long time after expiry (nothing purges them automatically), so missing+trashed:true still has name/software/version/archivedAt filled in, and use get_trashed_server_info for the rest. missing+trashed:false means there is genuinely nothing on disk. " +
       ACCOUNT_LOOKUP_NOTE,
     route: "/account/servers",
     inputSchema: { type: "object", properties: { ...ACCOUNT_SELECTOR } },
@@ -126,7 +126,7 @@ const TOOLS = [
     name: "get_account_by_server",
     title: "Account > Get Account By Server",
     description:
-      "The account owning a given server id, resolved from the server's own recorded owner and falling back to a scan of every account's server list. Use this when a ticket names only a server.",
+      "The account owning a given server id, resolved from the server's own recorded owner and falling back to a scan of every account's server list. Still works after the server has been freed - it checks the trashbin archive when the live folder is gone, and the response's trashed/archivedAt fields say so. Use this when a ticket names only a server.",
     route: "/account/byServer",
     inputSchema: {
       type: "object",
@@ -193,7 +193,7 @@ const TOOLS = [
     name: "get_server_config",
     title: "Server > Get Server Config",
     description:
-      "A server's configuration: software, version, RAM/CPU overrides, subdomain, special plugins and datapacks - plus leftoverSignals, on-disk traces of a PREVIOUS server software (Bukkit/Paper config files, a non-empty plugins folder, extra world datapacks, stray loader jars) and any Paper version history. A server switched between stacks very often keeps booting against the old stack's files, which is a common silent cause of startup failure.",
+      "A server's configuration: software, version, RAM/CPU overrides, subdomain, special plugins and datapacks - plus leftoverSignals, on-disk traces of a PREVIOUS server software (Bukkit/Paper config files, a non-empty plugins folder, extra world datapacks, stray loader jars) and any Paper version history. A server switched between stacks very often keeps booting against the old stack's files, which is a common silent cause of startup failure. Works on a freed server too - falls back to its trashbin archive when the live folder is gone (see trashed in the response).",
     route: "/server/{id}/config",
     inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
   },
@@ -202,7 +202,7 @@ const TOOLS = [
     name: "get_server_loader_build",
     title: "Server > Get Loader Build Info",
     description:
-      "For a Forge or NeoForge server: which loader build the launch command would pick, every build present on disk, and whether each has the unix_args.txt file the launch line points at. A missing arg file is why a modded server \"starts and immediately stops\".",
+      "For a Forge or NeoForge server: which loader build the launch command would pick, every build present on disk, and whether each has the unix_args.txt file the launch line points at. A missing arg file is why a modded server \"starts and immediately stops\". Works on a freed server too - falls back to its trashbin archive when the live folder is gone (see trashed in the response).",
     route: "/server/{id}/loaderBuild",
     inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
   },
@@ -211,7 +211,7 @@ const TOOLS = [
     name: "get_server_file_existence",
     title: "Server > Get File Existence",
     description:
-      "Whether one path under a server's folder exists, and its size and modified time. Path is relative to the server root and cannot escape it.",
+      "Whether one path under a server's folder exists, and its size and modified time. Path is relative to the server root and cannot escape it. Works on a freed server too - falls back to its trashbin archive when the live folder is gone (see trashed in the response).",
     route: "/server/{id}/fileExists",
     inputSchema: {
       type: "object",
@@ -227,7 +227,7 @@ const TOOLS = [
     name: "list_server_directory",
     title: "Server > List Directory",
     description:
-      "The immediate contents of one directory under a server's folder - name, file/dir, size, modified time - non-recursive, capped at 500 entries. Use it to see what is actually on disk: mods, datapacks, crash reports, leftover config. Defaults to the server root.",
+      "The immediate contents of one directory under a server's folder - name, file/dir, size, modified time - non-recursive, capped at 500 entries. Use it to see what is actually on disk: mods, datapacks, crash reports, leftover config. Defaults to the server root. Works on a freed server too - falls back to its trashbin archive when the live folder is gone (see trashed in the response).",
     route: "/server/{id}/listDir",
     inputSchema: {
       type: "object",
@@ -246,7 +246,7 @@ const TOOLS = [
     name: "read_server_text_file",
     title: "Server > Read Text File",
     description:
-      "A bounded read of one plain-text config or log file under a server's folder. Only text-shaped extensions are allowed (.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh .bat). When the file is larger than maxBytes the LAST maxBytes are returned, so a log tail is what you get by default.",
+      "A bounded read of one plain-text config or log file under a server's folder. Only text-shaped extensions are allowed (.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh .bat). When the file is larger than maxBytes the LAST maxBytes are returned, so a log tail is what you get by default. Works on a freed server too - falls back to its trashbin archive when the live folder is gone (see trashed in the response).",
     route: "/server/{id}/fileText",
     inputSchema: {
       type: "object",
@@ -269,7 +269,7 @@ const TOOLS = [
     name: "scan_server_log",
     title: "Server > Scan Latest Log",
     description:
-      "Purpose-built for \"why won't this server start\": the tail of logs/latest.log, plus every error / fatal / stacktrace frame / \"can't proceed\" / \"failed to\" line found in its last megabyte, plus the name and time of the newest crash report.",
+      "Purpose-built for \"why won't this server start\": the tail of logs/latest.log, plus every error / fatal / stacktrace frame / \"can't proceed\" / \"failed to\" line found in its last megabyte, plus the name and time of the newest crash report. Works on a freed server too - falls back to its trashbin archive when the live folder is gone (see trashed in the response).",
     route: "/server/{id}/logScan",
     inputSchema: {
       type: "object",
@@ -279,6 +279,15 @@ const TOOLS = [
       },
       required: ["id"],
     },
+  },
+  {
+    id: "server-trashinfo",
+    name: "get_trashed_server_info",
+    title: "Server > Get Trashed Server Diagnostics",
+    description:
+      "World size, player count, last-modified date and integrity warnings (missing_world, missing_jar, missing_server_json) for a server, checking its trashbin archive when the live folder is gone. Freeing a server moves its whole folder to a trashbin archive rather than deleting it, and nothing purges that archive automatically - so this works right up until someone actually deletes it by hand. Use get_owned_servers or get_account_by_server first to confirm a server is trashed (not gone outright), then call this for the detail. trashed:false means the server is actually live; trashed:true means everything here came from its archive.",
+    route: "/server/{id}/trashInfo",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
   },
 
   // -------------------------------------------------------------------------

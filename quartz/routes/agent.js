@@ -179,6 +179,161 @@ function toSafeAccount(file, data) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Trashbin (freed/expired servers)
+// ---------------------------------------------------------------------------
+//
+// A server whose subscription lapses is stopped, then - seven days later, per
+// enforceSubscription() in scripts/utils.js - moved wholesale from
+// servers/{id} to trashbin/{id}-{owner} rather than deleted. Nothing in this
+// codebase purges trashbin/ automatically; the only thing that reads it back
+// out today is the customer-facing restore flow (routes/server/restore.js).
+// Every server-scoped /agent route below falls back to it, so a freed server
+// exposes the same file/log/config data a live one does, right up until
+// someone actually deletes the trashbin folder by hand. Runtime-only data
+// (state, terminal output, FTP mount) still can't be recovered - that dies
+// with the process regardless of what happens to its files.
+
+// Every account file that still lists idStr, plain or ":freed".
+function findClaimants(idStr) {
+  if (!fs.existsSync("accounts")) return [];
+  const claimants = [];
+  for (const file of fs.readdirSync("accounts").filter((f) => f.endsWith(".json"))) {
+    let data;
+    try {
+      data = readJSON(`accounts/${file}`);
+    } catch (err) {
+      continue;
+    }
+    const owns =
+      Array.isArray(data.servers) &&
+      data.servers.some((sv) => String(sv) === idStr || String(sv) === `${idStr}:freed`);
+    if (owns) claimants.push({ file, name: file.replace(/\.json$/, ""), data });
+  }
+  return claimants;
+}
+
+// The trashbin archive for a freed/missing server id, if one still exists on
+// disk. Same "{id}-{owner}" convention and linked-account widening as
+// routes/server/restore.js's resolveGroup()+findArchives(), but starting from
+// a bare id instead of an authenticated customer session - every /agent
+// caller holds an id or an admin token, never a customer's own email/token
+// headers. Deliberately an exact "{id}-{owner}" match only, same as
+// restore.js, so a "-displaced-" or "-world-" archive (left behind by a
+// conflict resolve or a "don't keep my old world" restore) is never picked up
+// here.
+function findTrashbinArchive(idStr) {
+  const claimants = findClaimants(idStr);
+  if (claimants.length === 0) return null;
+
+  const ownerNames = new Set();
+  for (const claimant of claimants) {
+    ownerNames.add(claimant.name);
+    for (const file of accountLinking.getLinkedAccountFiles(claimant.name, claimant.data)) {
+      ownerNames.add(file.replace(/\.json$/, ""));
+    }
+  }
+
+  const archives = [];
+  for (const ownerName of ownerNames) {
+    const archivePath = `trashbin/${idStr}-${ownerName}`;
+    if (!fs.existsSync(archivePath)) continue;
+    let mtime = 0;
+    try {
+      mtime = fs.statSync(archivePath).mtimeMs;
+    } catch (err) {
+      /* stat race - keep mtime 0, still usable as a single match */
+    }
+    archives.push({ path: archivePath, owner: ownerName, mtime });
+  }
+  // Newest first - an id reused across two logins can leave more than one.
+  archives.sort((a, b) => b.mtime - a.mtime);
+  return archives[0] || null;
+}
+
+// The on-disk root for a server id: its live folder if one exists, otherwise
+// its trashbin archive if one does, otherwise null. Server-scoped routes
+// below read through this instead of hardcoding servers/{id}.
+function resolveServerRoot(id) {
+  const idStr = String(id);
+  const liveDir = `servers/${idStr}`;
+  if (fs.existsSync(`${liveDir}/server.json`)) {
+    return { dir: liveDir, trashed: false, owner: null, archivedAt: null };
+  }
+  const archive = findTrashbinArchive(idStr);
+  if (!archive || !fs.existsSync(`${archive.path}/server.json`)) return null;
+  return {
+    dir: archive.path,
+    trashed: true,
+    owner: archive.owner,
+    archivedAt: archive.mtime ? new Date(archive.mtime) : null,
+  };
+}
+
+// Same helper, but always returns a usable base dir - servers/{id} when
+// neither a live folder nor a trashbin archive was found, matching what
+// fileExists/listDir/fileText already did before trashbin fallback existed
+// (resolve the path, report exists:false; never 404 outright).
+function serverBaseDir(id) {
+  return resolveServerRoot(id) || { dir: `servers/${id}`, trashed: false, owner: null, archivedAt: null };
+}
+
+// Same logic as routes/server/restore.js's helpers of the same name - kept as
+// a separate copy rather than imported, since restore.js is a router module
+// built around an authenticated customer session, not a library.
+function getLastModified(dir) {
+  const logsDir = `${dir}/logs`;
+  if (fs.existsSync(logsDir)) {
+    const logs = fs
+      .readdirSync(logsDir)
+      .filter((f) => f !== "latest.log" && /^\d{4}-\d{2}-\d{2}/.test(f))
+      .sort();
+    if (logs.length) {
+      const match = logs[logs.length - 1].match(/^(\d{4}-\d{2}-\d{2})/);
+      if (match) return match[1];
+    }
+  }
+  const worldPath = `${dir}/world`;
+  if (fs.existsSync(worldPath)) {
+    try {
+      return fs.statSync(worldPath).mtime.toISOString().split("T")[0];
+    } catch (err) {
+      /* stat race - fall through to null */
+    }
+  }
+  return null;
+}
+
+function getWarnings(dir) {
+  const warnings = [];
+  if (!fs.existsSync(`${dir}/world`)) warnings.push("missing_world");
+  try {
+    const hasJar = fs.existsSync(dir) && fs.readdirSync(dir).some((f) => f.endsWith(".jar"));
+    if (!hasJar) warnings.push("missing_jar");
+  } catch (err) {
+    /* unreadable dir - jar presence unknown, not asserted missing */
+  }
+  if (!fs.existsSync(`${dir}/server.json`)) warnings.push("missing_server_json");
+  return warnings;
+}
+
+function getPlayerCount(dir) {
+  const usercachePath = `${dir}/usercache.json`;
+  if (fs.existsSync(usercachePath)) {
+    try {
+      const cache = readJSON(usercachePath);
+      return Array.isArray(cache) ? cache.length : 0;
+    } catch (err) {
+      /* fall through to playerdata count */
+    }
+  }
+  const playerdataPath = `${dir}/world/playerdata`;
+  if (fs.existsSync(playerdataPath)) {
+    return fs.readdirSync(playerdataPath).filter((f) => f.endsWith(".dat") && !f.endsWith(".dat_old")).length;
+  }
+  return 0;
+}
+
 // GET /agent/stripe/subscriptions?email=... or ?accountId=... or ?customerId=...
 // UI: "Billing > Get Stripe Subscriptions" - a customer's Stripe subscription
 // history/status (active, cancelled, past_due, etc). Source: the Stripe API
@@ -345,9 +500,13 @@ router.get("/account/resetState", async (req, res) => {
 
 // GET /agent/account/servers?email=...|accountId=...
 // UI: "Account > Get Owned Servers" - the servers an account references,
-// cross-checked against each server's own recorded owner for mismatches.
+// cross-checked against each server's own recorded owner for mismatches. A
+// freed id with no live folder falls back to its trashbin archive (see the
+// Trashbin section above) - `missing: true` alone means gone from
+// servers/{id}, check `trashed` before concluding the data itself is gone.
 // Source: accounts/{type}:{identifier}.json ("servers" array) joined against
-// servers/{id}/server.json ("accountId").
+// servers/{id}/server.json ("accountId"), or trashbin/{id}-{owner}/server.json
+// when the live folder is absent.
 router.get("/account/servers", (req, res) => {
   const { email, accountId, account } = req.query;
   if (!email && !accountId && !account) {
@@ -364,7 +523,27 @@ router.get("/account/servers", (req, res) => {
     const idStr = String(serverId).split(":")[0]; // strip ":freed" suffix
     const jsonPath = `servers/${idStr}/server.json`;
     if (!fs.existsSync(jsonPath)) {
-      servers.push({ id: serverId, missing: true });
+      const archive = findTrashbinArchive(idStr);
+      if (archive && fs.existsSync(`${archive.path}/server.json`)) {
+        try {
+          const s = readJSON(`${archive.path}/server.json`);
+          servers.push({
+            id: serverId,
+            missing: true,
+            trashed: true,
+            archivedAt: archive.mtime ? new Date(archive.mtime) : null,
+            name: s.name || null,
+            software: s.software || null,
+            version: s.version || null,
+            accountId: s.accountId || null,
+            ownerMismatch: s.accountId && s.accountId !== found.data.accountId,
+          });
+          continue;
+        } catch (err) {
+          /* archive folder exists but server.json is unreadable - fall through */
+        }
+      }
+      servers.push({ id: serverId, missing: true, trashed: false });
       continue;
     }
     try {
@@ -388,25 +567,40 @@ router.get("/account/servers", (req, res) => {
 
 // GET /agent/account/byServer?serverId=2
 // UI: "Account > Get Account By Server" - the owning account for a server id.
-// Resolved from servers/:id/server.json's own accountId, falling back to a
-// scan of accounts/*.json "servers" arrays when that field is absent or
-// stale. Lets a ticket that only names a server still reach its account,
-// without the caller having to hold (or correctly format) an account id.
-// Source: servers/:id/server.json + accounts/*.json.
+// Resolved from servers/:id/server.json's own accountId, falling back first
+// to trashbin/{id}-{owner}/server.json when the live folder is gone (see the
+// Trashbin section above), then to a scan of accounts/*.json "servers"
+// arrays. Lets a ticket that only names a server still reach its account,
+// without the caller having to hold (or correctly format) an account id, and
+// keeps working after the server has been freed. Source:
+// servers/:id/server.json (or trashbin/{id}-{owner}/server.json) +
+// accounts/*.json.
 router.get("/account/byServer", (req, res) => {
   const serverId = req.query.serverId;
   if (!pathTraversal.isSafePathSegment(serverId)) {
     return res.status(400).json({ error: "Provide serverId" });
   }
-  const jsonPath = `servers/${serverId}/server.json`;
-  if (!fs.existsSync(jsonPath)) {
-    return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+  const idStr = String(serverId);
+  const jsonPath = `servers/${idStr}/server.json`;
+
+  let s;
+  let trashed = false;
+  let archivedAt = null;
+  if (fs.existsSync(jsonPath)) {
+    s = readJSON(jsonPath);
+  } else {
+    const archive = findTrashbinArchive(idStr);
+    if (archive && fs.existsSync(`${archive.path}/server.json`)) {
+      s = readJSON(`${archive.path}/server.json`);
+      trashed = true;
+      archivedAt = archive.mtime ? new Date(archive.mtime) : null;
+    } else {
+      return res.status(404).json({ error: "Server not found", reason: "server_not_found" });
+    }
   }
-  const s = readJSON(jsonPath);
 
   let found = s.accountId ? findAccount({ accountId: s.accountId }) : null;
   if (!found && fs.existsSync("accounts")) {
-    const idStr = String(serverId);
     for (const file of fs.readdirSync("accounts").filter((f) => f.endsWith(".json"))) {
       let data;
       try {
@@ -427,7 +621,7 @@ router.get("/account/byServer", (req, res) => {
   }
 
   res.json({
-    server: { id: String(serverId), name: s.name || null, accountIdOnServer: s.accountId || null },
+    server: { id: idStr, name: s.name || null, accountIdOnServer: s.accountId || null, trashed, archivedAt },
     account: toSafeAccount(found.file, found.data),
     ownerMismatch: !!(s.accountId && found.data.accountId && s.accountId !== found.data.accountId),
   });
@@ -490,17 +684,19 @@ router.get("/server/:id/console", (req, res) => {
 // and any Paper version_history.json. A server switched between stacks
 // (Paper -> NeoForge, etc) very often keeps booting against the old stack's
 // files, which is a common silent cause of startup failure - surfacing it
-// here saves a round of manual file poking. Source: servers/:id/server.json
-// plus lightweight fs.existsSync/readdirSync checks under servers/:id/.
+// here saves a round of manual file poking. Falls back to its trashbin
+// archive when the live folder is gone (see the Trashbin section above).
+// Source: servers/:id/server.json (or trashbin/{id}-{owner}/server.json)
+// plus lightweight fs.existsSync/readdirSync checks under that same directory.
 router.get("/server/:id/config", (req, res) => {
   const id = req.params.id;
-  const jsonPath = `servers/${id}/server.json`;
-  if (!fs.existsSync(jsonPath)) {
+  const resolved = resolveServerRoot(id);
+  if (!resolved) {
     return res.status(404).json({ error: "Server not found" });
   }
-  const s = readJSON(jsonPath);
+  const base = resolved.dir;
+  const s = readJSON(`${base}/server.json`);
 
-  const base = `servers/${id}`;
   const has = (rel) => fs.existsSync(`${base}/${rel}`);
   const listSafe = (rel, filter) => {
     try {
@@ -538,6 +734,7 @@ router.get("/server/:id/config", (req, res) => {
 
   res.json({
     id,
+    trashed: resolved.trashed,
     name: s.name || null,
     software: s.software || null,
     version: s.version || null,
@@ -558,17 +755,20 @@ router.get("/server/:id/config", (req, res) => {
 // GET /agent/server/:id/loaderBuild
 // UI: "Server > Get Loader Build Info" - which Forge/NeoForge build the
 // launch command would pick for this server, and whether it actually has the
-// unix_args.txt file the launch line points at. Source: filesystem listing
-// of servers/:id/libraries/net/{minecraftforge/forge,neoforged/neoforge},
-// via the same pickLoaderBuild()/usesLoaderArgFile() logic scripts/mc.js
-// uses at launch time.
+// unix_args.txt file the launch line points at. Falls back to its trashbin
+// archive when the live folder is gone (see the Trashbin section above).
+// Source: filesystem listing of {server root}/libraries/net/
+// {minecraftforge/forge,neoforged/neoforge}, via the same
+// pickLoaderBuild()/usesLoaderArgFile() logic scripts/mc.js uses at launch
+// time.
 router.get("/server/:id/loaderBuild", (req, res) => {
   const id = req.params.id;
-  const jsonPath = `servers/${id}/server.json`;
-  if (!fs.existsSync(jsonPath)) {
+  const resolved = resolveServerRoot(id);
+  if (!resolved) {
     return res.status(404).json({ error: "Server not found" });
   }
-  const s = readJSON(jsonPath);
+  const base = resolved.dir;
+  const s = readJSON(`${base}/server.json`);
   const software = (s.software || "").toLowerCase();
   const loaderDirs = {
     forge: "minecraftforge/forge",
@@ -578,7 +778,7 @@ router.get("/server/:id/loaderBuild", (req, res) => {
   if (!loaderDir) {
     return res.status(400).json({ error: `Server software "${s.software}" has no loader build directory` });
   }
-  const libDir = `servers/${id}/libraries/net/${loaderDir}`;
+  const libDir = `${base}/libraries/net/${loaderDir}`;
   let builds = [];
   try {
     builds = fs
@@ -594,6 +794,7 @@ router.get("/server/:id/loaderBuild", (req, res) => {
 
   res.json({
     id,
+    trashed: resolved.trashed,
     software: s.software,
     version: s.version,
     usesLoaderArgFile: mc.usesLoaderArgFile(String(s.version || "")),
@@ -605,25 +806,28 @@ router.get("/server/:id/loaderBuild", (req, res) => {
 // GET /agent/server/:id/fileExists?path=logs/2026-06-28-9.log.gz
 // UI: "Server > Get File Existence" - whether a specific path under a
 // server's folder exists on disk (e.g. a log file a customer references),
-// plus its size/modified time. Source: filesystem check under
-// servers/:id/..., path-traversal-checked via
+// plus its size/modified time. Falls back to its trashbin archive when the
+// live folder is gone (see the Trashbin section above). Source: filesystem
+// check under the resolved server root, path-traversal-checked via
 // scripts/security/pathtraversal.js.
 router.get("/server/:id/fileExists", (req, res) => {
   const id = req.params.id;
   const rawPath = req.query.path;
   if (!rawPath) return res.status(400).json({ error: "Provide path" });
 
-  const resolved = pathTraversal.resolveWithin(`servers/${id}`, rawPath);
+  const base = serverBaseDir(id);
+  const resolved = pathTraversal.resolveWithin(base.dir, rawPath);
   if (!resolved) return res.status(400).json({ error: "Invalid path" });
 
   if (!fs.existsSync(resolved)) {
-    return res.json({ id, path: rawPath, exists: false });
+    return res.json({ id, path: rawPath, exists: false, trashed: base.trashed });
   }
   const stat = fs.statSync(resolved);
   res.json({
     id,
     path: rawPath,
     exists: true,
+    trashed: base.trashed,
     isDirectory: stat.isDirectory(),
     size: stat.size,
     modifiedAt: stat.mtime,
@@ -636,15 +840,17 @@ router.get("/server/:id/fileExists", (req, res) => {
 // 500 entries. Lets an agent see what is actually on disk - leftover config
 // from a previous server software, datapack folders, mods, crash reports -
 // without a dedicated route per location. `path` defaults to the server root.
-// Source: filesystem listing under servers/:id/..., path-traversal-checked
-// via scripts/security/pathtraversal.js.
+// Falls back to its trashbin archive when the live folder is gone (see the
+// Trashbin section above). Source: filesystem listing under the resolved
+// server root, path-traversal-checked via scripts/security/pathtraversal.js.
 router.get("/server/:id/listDir", (req, res) => {
   const id = req.params.id;
   const rawPath = typeof req.query.path === "string" ? req.query.path : "";
+  const base = serverBaseDir(id);
 
-  const resolved = pathTraversal.resolveWithin(`servers/${id}`, rawPath, { allowRoot: true });
+  const resolved = pathTraversal.resolveWithin(base.dir, rawPath, { allowRoot: true });
   if (!resolved) return res.status(400).json({ error: "Invalid path" });
-  if (!fs.existsSync(resolved)) return res.json({ id, path: rawPath || ".", exists: false });
+  if (!fs.existsSync(resolved)) return res.json({ id, path: rawPath || ".", exists: false, trashed: base.trashed });
 
   const stat = fs.statSync(resolved);
   if (!stat.isDirectory()) {
@@ -671,7 +877,7 @@ router.get("/server/:id/listDir", (req, res) => {
     return res.status(500).json({ error: "Failed to read directory" });
   }
 
-  res.json({ id, path: rawPath || ".", exists: true, entryCount: entries.length, truncated: entries.length === 500, entries });
+  res.json({ id, path: rawPath || ".", exists: true, trashed: base.trashed, entryCount: entries.length, truncated: entries.length === 500, entries });
 });
 
 // GET /agent/server/:id/fileText?path=logs/latest.log&maxBytes=20000
@@ -680,15 +886,17 @@ router.get("/server/:id/listDir", (req, res) => {
 // (.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh
 // .bat); anything else is refused. When the file is larger than maxBytes the
 // LAST maxBytes are returned (truncatedStart: true) so a log tail is the
-// default. maxBytes defaults to 20000, hard cap 200000. Source: filesystem
-// read under servers/:id/..., path-traversal-checked via
-// scripts/security/pathtraversal.js.
+// default. maxBytes defaults to 20000, hard cap 200000. Falls back to its
+// trashbin archive when the live folder is gone (see the Trashbin section
+// above). Source: filesystem read under the resolved server root,
+// path-traversal-checked via scripts/security/pathtraversal.js.
 router.get("/server/:id/fileText", (req, res) => {
   const id = req.params.id;
   const rawPath = req.query.path;
   if (!rawPath) return res.status(400).json({ error: "Provide path" });
 
-  const resolved = pathTraversal.resolveWithin(`servers/${id}`, rawPath);
+  const base = serverBaseDir(id);
+  const resolved = pathTraversal.resolveWithin(base.dir, rawPath);
   if (!resolved) return res.status(400).json({ error: "Invalid path" });
 
   const ALLOWED = /\.(log|txt|properties|ya?ml|json|mcmeta|toml|cfg|conf|ini|sh|bat)$/i;
@@ -696,7 +904,7 @@ router.get("/server/:id/fileText", (req, res) => {
     return res.status(400).json({ error: "Only plain-text config/log files can be read through this route" });
   }
 
-  if (!fs.existsSync(resolved)) return res.json({ id, path: rawPath, exists: false });
+  if (!fs.existsSync(resolved)) return res.json({ id, path: rawPath, exists: false, trashed: base.trashed });
   const stat = fs.statSync(resolved);
   if (stat.isDirectory()) return res.status(400).json({ error: "Path is a directory - use listDir" });
 
@@ -718,6 +926,7 @@ router.get("/server/:id/fileText", (req, res) => {
     id,
     path: rawPath,
     exists: true,
+    trashed: base.trashed,
     totalBytes: stat.size,
     returnedBytes: readLen,
     truncatedStart: start > 0,
@@ -731,14 +940,17 @@ router.get("/server/:id/fileText", (req, res) => {
 // lines, default 80, cap 400), plus every line in the last ~1MB of it that
 // looks like an error / fatal / stacktrace frame / "can't proceed" / "failed
 // to" (capped at 120), plus the name+mtime of the newest crash report.
-// Purpose-built for "why won't this server start". Source:
-// servers/:id/logs/latest.log and servers/:id/crash-reports/.
+// Purpose-built for "why won't this server start". Falls back to its
+// trashbin archive when the live folder is gone (see the Trashbin section
+// above). Source: {server root}/logs/latest.log and
+// {server root}/crash-reports/.
 router.get("/server/:id/logScan", (req, res) => {
   const id = req.params.id;
-  const base = `servers/${id}`;
-  if (!fs.existsSync(`${base}/server.json`)) {
+  const resolvedRoot = resolveServerRoot(id);
+  if (!resolvedRoot) {
     return res.status(404).json({ error: "Server not found" });
   }
+  const base = resolvedRoot.dir;
 
   let tailLines = parseInt(req.query.lines) || 80;
   if (!Number.isFinite(tailLines) || tailLines < 1) tailLines = 80;
@@ -784,7 +996,65 @@ router.get("/server/:id/logScan", (req, res) => {
     }
   }
 
-  res.json({ id, logExists, logModifiedAt, tailLineCount: tail.length, tail, notableCount: notable.length, notable, newestCrashReport });
+  res.json({ id, trashed: resolvedRoot.trashed, logExists, logModifiedAt, tailLineCount: tail.length, tail, notableCount: notable.length, notable, newestCrashReport });
+});
+
+// GET /agent/server/:id/trashInfo
+// UI: "Server > Get Trashed Server Diagnostics" - world size, player count,
+// last-modified date and integrity warnings for a server, resolved the same
+// live-then-trashbin way as the routes above (see the Trashbin section at the
+// top of this file). Purpose-built for a freed server: everything here is
+// read straight off whatever trashbin/{id}-{owner} still holds, using the
+// same warning/last-modified/player-count logic
+// routes/server/restore.js's restore-plan UI already computes for the
+// customer-facing restore flow. Source: servers/:id/... or
+// trashbin/{id}-{owner}/..., resolved via resolveServerRoot() above.
+router.get("/server/:id/trashInfo", async (req, res) => {
+  const id = req.params.id;
+  const resolved = resolveServerRoot(id);
+  if (!resolved) {
+    return res.status(404).json({ error: "Server not found, live or trashed", reason: "server_not_found" });
+  }
+
+  const base = resolved.dir;
+  const s = readJSON(`${base}/server.json`);
+
+  const worldPath = `${base}/world`;
+  let worldSizeBytes = 0;
+  if (fs.existsSync(worldPath)) {
+    try {
+      worldSizeBytes = await files.folderSizeRecursiveAsync(worldPath);
+    } catch (err) {
+      /* leave 0 on a read error mid-scan */
+    }
+  }
+
+  const countFolder = (folder) => {
+    const p = `${base}/${folder}`;
+    if (!fs.existsSync(p)) return 0;
+    try {
+      return fs.readdirSync(p).filter((f) => !f.startsWith(".")).length;
+    } catch (err) {
+      return 0;
+    }
+  };
+
+  res.json({
+    id,
+    trashed: resolved.trashed,
+    owner: resolved.owner,
+    archivedAt: resolved.archivedAt,
+    name: s.name || null,
+    software: s.software || null,
+    version: s.version || null,
+    accountId: s.accountId || null,
+    lastModified: getLastModified(base),
+    warnings: getWarnings(base),
+    playerCount: getPlayerCount(base),
+    worldSizeBytes,
+    modCount: countFolder("mods"),
+    pluginCount: countFolder("plugins"),
+  });
 });
 
 // ---------------------------------------------------------------------------
