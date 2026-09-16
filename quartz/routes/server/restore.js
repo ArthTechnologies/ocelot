@@ -1512,3 +1512,24 @@ router.get("/:id/progress", function (req, res) {
 });
 
 module.exports = router;
+
+// Exported so other entry points into this same flow - currently
+// routes/agent.js (read-only plan/progress lookups) and
+// scripts/agentActions.js (the "server.restore" agent action) - call the
+// exact functions a customer's own "Restore" click runs, rather than
+// re-deriving this logic a second time. This file stays a router built
+// around an authenticated customer session (see authenticate() above), so
+// those callers do their own account resolution and pass the result in as
+// (accountStem, accountData) - the same shape authenticate() produces from
+// the request headers. restoreJobs is exported by reference (a Map is
+// exported once, at require time; every caller shares the SAME instance) so
+// a restore started from either path is visible - and pollable - from both.
+module.exports.buildRestorePlan = buildRestorePlan;
+module.exports.publicPlan = publicPlan;
+module.exports.runRestore = runRestore;
+module.exports.createJob = createJob;
+module.exports.publicJob = publicJob;
+module.exports.pruneJobs = pruneJobs;
+module.exports.restoreJobs = restoreJobs;
+module.exports.resolveGroup = resolveGroup;
+module.exports.groupClaimsId = groupClaimsId;

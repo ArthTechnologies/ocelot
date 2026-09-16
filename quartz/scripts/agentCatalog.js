@@ -289,6 +289,33 @@ const TOOLS = [
     route: "/server/{id}/trashInfo",
     inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
   },
+  {
+    id: "server-bootcheck-progress",
+    name: "get_boot_check_progress",
+    title: "Server > Get Boot Check Progress",
+    description:
+      "Outcome of a \"did this server actually start\" watch job in flight or just finished, started by the restore-server-style verify-boot agent action. `status` is running until the watch settles, then done with `outcome` filled in: online (it came up), crashed (started and then stopped again - outcome.lastExit has the raw exit code/signal and outcome.looksLikeOOM flags an out-of-memory kill), never_started (never even entered a starting state - usually a port conflict or launch-command problem), or timed_out (didn't come online within the timeout - often just a large world or modpack still loading, not necessarily broken). Not found once nothing was ever started for this id or its 15-minute retention window has passed.",
+    route: "/server/{id}/bootCheck/progress",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
+    id: "server-restore-plan",
+    name: "get_restore_plan",
+    title: "Server > Get Restore Plan",
+    description:
+      "Whether a freed/expired server can be restored right now, and how - the same plan the customer's own 'Restore' button acts on. `kind` is archive (recoverable from the trashbin), live (nothing to do), conflict (both a live server AND a trashbin archive exist for this id - needs a human to pick one before anything else can proceed), missing (no archive and no live server - a restore would create a fresh empty one), or not_owned (this id isn't on the account or any of its linked accounts). `canRestore` plus `blockers` explain why not (a conflict needing manual resolution, no active subscription, a payment stuck processing, no free slot anywhere on this node) as distinct from merely `warnings` (restorable, but its original slot is taken so it will land on a DIFFERENT slot id with a different IP, or a subdomain tied to the old slot needs re-claiming). A read only - reserves nothing, and the slot it reports free can be claimed by someone else before an actual restore runs.",
+    route: "/server/{id}/restore/plan",
+    inputSchema: { type: "object", properties: { id: SERVER_ID, ...ACCOUNT_SELECTOR }, required: ["id"] },
+  },
+  {
+    id: "server-restore-progress",
+    name: "get_restore_progress",
+    title: "Server > Get Restore Job Progress",
+    description:
+      "Step-by-step status (verify, subscription, slot, data, world, account, access, billing, finalize) of a restore job in flight for this server id, however it was started - by the restore-server agent action or by the customer clicking Restore in the panel, since both share the exact same job. Each step is pending/running/done/skipped/failed/cancelled with a plain-language detail once it settles (e.g. \"Original slot was taken - assigned slot #50032\"). Not found once nothing is running for this id or its 15-minute retention window has passed - a finished job isn't kept around to replay.",
+    route: "/server/{id}/restore/progress",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
 
   // -------------------------------------------------------------------------
   // Modpack
@@ -342,6 +369,25 @@ const TOOLS = [
         version: { type: "string", description: "Minecraft version, e.g. \"1.21.1\"." },
       },
       required: ["loader", "version"],
+    },
+  },
+  {
+    id: "modpack-checks",
+    name: "get_modpack_check_results",
+    title: "Modpack > Get Automated Check Results",
+    description:
+      "Results of the scheduled modpack-checker sweep (weekly): the most-downloaded Forge modpacks, each booted on a throwaway reserved slot, with whether it actually reached an online state. Use this to tell \"this modpack is known-broken independent of anything the customer did\" apart from a customer-specific install problem. `running`/`progress` report a sweep in flight (one can take hours). All filters (status/platform/projectId/loader/gameVersion) are optional and just narrow the response - they don't change what was checked. Passing BOTH platform and projectId returns that one pack's full record including consoleTail (the raw boot output) and firstFailure (why an early retried attempt failed); without that pair, consoleTail is stripped from every entry to keep a listing across up to 60 packs a reasonable size - look up the specific pack for the detail.",
+    route: "/modpack/checks",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", description: "Filter to one status: \"passed\", \"failed\", or \"skipped\"." },
+        platform: { type: "string", description: "Filter to one platform, e.g. \"cf\" (CurseForge)." },
+        projectId: { type: "string", description: "Filter to one pack's project id. Combine with platform for that pack's full record (including consoleTail)." },
+        loader: { type: "string", description: "Filter to one loader, e.g. \"forge\"." },
+        gameVersion: { type: "string", description: "Filter to one Minecraft version, e.g. \"1.20.1\"." },
+        limit: { type: "integer", description: "Max results to return after filtering (default 100, capped at 500)." },
+      },
     },
   },
 

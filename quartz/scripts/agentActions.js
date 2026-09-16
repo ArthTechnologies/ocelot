@@ -4,6 +4,8 @@ const readJSON = utils.readJSON;
 const writeJSON = utils.writeJSON;
 const mc = require("./mc.js");
 const ftp = require("./ftp.js");
+const restoreLib = require("../routes/server/restore.js");
+const bootCheck = require("./bootCheck.js");
 
 // The complete set of things an outside agent may ask this node to CHANGE.
 //
@@ -73,6 +75,21 @@ function findAccountFile(accountSelector) {
   return null;
 }
 
+// { stem, data } for an account selector (file stem, billing email, or
+// internal id) - stem is what routes/server/restore.js's exported functions
+// call "email" throughout: not a literal email address, but the account
+// file's name with ".json" stripped, e.g. "google:josephalikamoses@gmail.com".
+// That's the same identity authenticate() in restore.js derives from a real
+// customer's session headers; this is how an /agent caller supplies it
+// instead, via findAccountFile()'s broader (email/id/stem) matching.
+function resolveAccount(accountSelector) {
+  const file = findAccountFile(accountSelector);
+  if (!file) return null;
+  const data = readJSON(file);
+  if (!data) return null;
+  return { file, data, stem: file.replace(/^accounts\//, "").replace(/\.json$/, "") };
+}
+
 const ACTIONS = {
   // ---------------------------------------------------------------------
   // Server lifecycle
@@ -136,6 +153,158 @@ const ACTIONS = {
     execute({ serverId }) {
       mc.stop(serverId);
       return { done: true, detail: `Server ${serverId} was asked to stop.` };
+    },
+  },
+
+  "server.verifyBoot": {
+    title: "Start a server and verify it boots successfully",
+    description:
+      "Starts a stopped server and watches it until it reaches an online state, crashes again, or times out - answering \"does this actually start, and if not, why\" in one call instead of hand-rolling a start + poll-getState + check-lastExit/logScan loop across several tool calls. Like server.restore, this is a background job: execute() starts the server and the watch, then returns a jobId right away - poll get_boot_check_progress (GET /agent/server/{id}/bootCheck/progress) for the outcome once it lands.\n" +
+      "\n" +
+      "job.outcome.status, once the job's status is \"done\":\n" +
+      "  online        - it reached a fully online state. The boot succeeded.\n" +
+      "  crashed       - it started (state went to starting/installing) and then stopped again before coming online. outcome.reason explains what kind of stop; outcome.lastExit carries the process's raw exit code/signal, and outcome.looksLikeOOM is true when the exit pattern (SIGKILL, or exit code 137) matches an out-of-memory kill rather than a config or mod problem - two very different next steps for a customer.\n" +
+      "  never_started - the process never even entered a starting state within the launch grace period (90s, not configurable) - usually a port conflict or something wrong with the launch command itself, not something inside the server's own files.\n" +
+      "  timed_out     - didn't reach online within the timeout (default 10 minutes; pass timeoutMs to raise it, capped at 20 minutes so a job can't run forever) - often just a large world or heavy modpack still loading, not necessarily a failure. Re-check get_server_state or scan_server_log afterwards to tell the two apart before reporting it as broken.\n" +
+      "\n" +
+      "For the actual WHY behind a crashed or timed_out result - real log lines, not just an exit code - follow up with scan_server_log, and with get_modpack_download_status/get_modpack_download_progress if a modpack install is involved (a download stuck mid-transfer is a very common cause here, and it shows up there, never in the exit code).\n" +
+      "\n" +
+      "Refuses outright if the server is already running (there's nothing to \"start\" - check get_server_state/scan_server_log for how it's doing right now instead) or if a boot check for this id is already in flight.",
+    params: {
+      serverId: "The numeric server id to start and watch.",
+    },
+    preflight({ serverId }) {
+      if (!serverExists(serverId)) return refuse(`No server ${serverId} exists on this node.`);
+      const state = mc.getState(serverId);
+      if (state && state !== "false") {
+        return refuse(
+          `Server ${serverId} is already "${state}", not stopped. Stop it first, or just check get_server_state/scan_server_log if you want to know how it's doing right now.`
+        );
+      }
+      const existing = bootCheck.jobs.get(String(serverId));
+      if (existing && existing.status === "running") {
+        return refuse(
+          `A boot check for server ${serverId} is already running (job ${existing.id}). Poll get_boot_check_progress instead of starting a second one.`
+        );
+      }
+      return {
+        ok: true,
+        currentState: "stopped",
+        effect: `Server ${serverId} will be started and watched until it comes online, crashes, or times out (default 10 minutes).`,
+        reversible: true,
+      };
+    },
+    execute({ serverId, timeoutMs }) {
+      const options = {};
+      const parsedTimeout = parseInt(timeoutMs);
+      if (Number.isFinite(parsedTimeout) && parsedTimeout > 0) {
+        // Capped so a caller-supplied value can't leave a job (and the memory
+        // it holds) running indefinitely.
+        options.timeoutMs = Math.min(parsedTimeout, 20 * 60 * 1000);
+      }
+      const job = bootCheck.startBootCheck(serverId, options);
+      return {
+        done: true,
+        jobId: job.id,
+        detail: `Server ${serverId} was started; watching for it to come online. Poll get_boot_check_progress for the outcome.`,
+      };
+    },
+  },
+
+  "server.restore": {
+    title: "Restore an expired or freed server",
+    description:
+      "Bring back a server whose lapsed subscription moved it to the trashbin (or, when there's no archive at all, carve out a fresh replacement slot for it) - the exact same flow routes/server/restore.js runs when a customer clicks \"Restore\" on their expired-server page. This calls that flow's own buildRestorePlan()/runRestore() functions rather than re-implementing them, so every nuance documented under \"Restoring an Expired Server\" in CLAUDE.md applies here unchanged. The ones worth knowing before proposing this:\n" +
+      "\n" +
+      "SLOT: the server's ORIGINAL id (servers/{serverId}) is only reused if it's still free or an abandoned empty folder. If another server, a live account reservation, or a restore already in flight holds that id, the job automatically finds the next untaken id in this node's slot range and restores there instead - it is NEVER refused just because the old slot is gone. Preflight surfaces this in advance as a warning (plan.slot.targetId / needsNewSlot) with the caveat that using a different slot changes the server's IP and releases any subdomain tied to the old one. This is re-verified a SECOND time, under a lock, at the instant the job actually claims a slot - a slot preflight reported free seconds earlier can be taken by another restore or a brand-new signup in the meantime, and it's the job's own re-check (not this preflight) that has the final say.\n" +
+      "\n" +
+      "WHEN IT REFUSES: only the \"archive\" (found in the trashbin) and \"missing\" (no archive AND no live server owned by this account - proceeds by creating a fresh one, since a slot with nothing recoverable in it isn't worth blocking on) kinds proceed. \"live\" (there's nothing to restore - it's already up) refuses as a no-op. \"conflict\" (a live server AND a trashbin archive both exist under this id - two copies of the customer's data) refuses outright and stays refused: resolving that is a judgment call about which copy to keep, which is exactly the kind of decision this codebase deliberately keeps behind a human in the panel (POST /server/restore/:id/conflict/resolve) rather than exposing as an agent verb. \"not_owned\" (id isn't on this account or any account sharing its billing email) also refuses outright.\n" +
+      "\n" +
+      "BILLING: on a provider-mode panel, restoring requires an active/trialing subscription (or free-tier slot allowance) covering it. past_due does NOT count as paid, on purpose - enforceSubscription() would just bin the server again on the very next sweep with no ended_at to measure a grace period from - so a payment that's merely stuck processing blocks with a distinct payment_pending reason instead of appearing to succeed and then expiring again in a day.\n" +
+      "\n" +
+      "WORLD DATA: the optional restoreWorld argument (default true - the safe reading of an unset value is \"keep the customer's world\") controls whether the archived world comes back. Passing restoreWorld: false does NOT delete anything - the old world is moved aside into trashbin/{id}-{owner}-world-{timestamp} and the server gets a fresh one, so getting this wrong costs a re-run, not data.\n" +
+      "\n" +
+      "SCOPE: resolved across the WHOLE group of accounts sharing this customer's billing email, same as every other trashbin-aware /agent route - the archive on disk is named after whichever login actually owned the server, which is not always the account handed to this verb.\n" +
+      "\n" +
+      "ASYNC: this is a background job, not an instant change - execute() only starts it (mirroring how the customer-facing POST /server/restore/:id itself answers 202 before the work is done) and returns a jobId immediately. Poll get_restore_progress (GET /agent/server/{id}/restore/progress) for its step-by-step status - it reads the SAME job map this starts, so a restore begun here is visible from the panel's own progress modal and vice versa.",
+    params: {
+      serverId: "The numeric server id to restore (its ORIGINAL id - the job decides on its own whether a different slot is actually needed; see the slot nuance above).",
+      account: "Account file stem ({provider}:{identifier}), billing email, or internal account id of the (or a linked) owner. Use get_account_by_server first if only the server id is known.",
+    },
+    async preflight({ serverId, account }) {
+      const resolved = resolveAccount(account);
+      if (!resolved) return refuse(`No account on this node matches "${account}".`);
+
+      const rawId = String(serverId);
+      if (!/^\d+$/.test(rawId)) return refuse(`"${serverId}" isn't a numeric server id.`);
+
+      let plan;
+      try {
+        plan = await restoreLib.buildRestorePlan(resolved.stem, resolved.data, rawId);
+      } catch (err) {
+        return refuse(`Could not build a restore plan for server ${rawId}: ${err.message}`);
+      }
+
+      if (!plan.canRestore) {
+        return refuse(plan.blockers.map((b) => b.message).join(" "));
+      }
+
+      const slotNote =
+        plan.slot.targetId && String(plan.slot.targetId) !== rawId
+          ? ` Its original slot (#${rawId}) is currently taken, so it will be restored to the next free slot instead - #${plan.slot.targetId} - which changes its IP.`
+          : ` It will be restored to its original slot, #${rawId}.`;
+      const warningNote = plan.warnings.length
+        ? ` Warnings: ${plan.warnings.map((w) => w.message).join(" ")}`
+        : "";
+
+      return {
+        ok: true,
+        currentState: plan.kind,
+        effect:
+          (plan.kind === "archive"
+            ? `Server ${rawId} is sitting in the trashbin and will be moved back.`
+            : `Server ${rawId} has no recoverable world data left, so a fresh server will be created in its place.`) +
+          slotNote +
+          warningNote,
+        reversible: true,
+        plan: restoreLib.publicPlan(plan),
+      };
+    },
+    execute({ serverId, account, restoreWorld }) {
+      const resolved = resolveAccount(account);
+      const rawId = String(serverId);
+      // Same default as the customer-facing route: an unset/non-false value
+      // means "keep the world". Args arrive over HTTP/JSON, so both the
+      // boolean and its stringified form are honoured.
+      const keepWorld = !(restoreWorld === false || restoreWorld === "false");
+
+      restoreLib.pruneJobs();
+      const existing = restoreLib.restoreJobs.get(rawId);
+      if (existing && existing.status === "running") {
+        return {
+          done: true,
+          alreadyRunning: true,
+          jobId: existing.id,
+          detail: `A restore for server ${rawId} was already running; not starting a second one.`,
+        };
+      }
+      // A finished job is history, not a result to replay - the same reason
+      // the customer-facing POST discards it before starting a fresh one, so
+      // a server that expired twice can actually be restored the second time.
+      restoreLib.restoreJobs.delete(rawId);
+
+      const job = restoreLib.createJob(rawId, resolved.stem);
+      restoreLib.restoreJobs.set(rawId, job);
+      // Deliberately not awaited - this mirrors POST /server/restore/:id,
+      // which answers 202 immediately and lets the job run in the
+      // background. The caller polls get_restore_progress for the outcome.
+      restoreLib.runRestore(job, resolved.stem, resolved.data, rawId, keepWorld);
+
+      return {
+        done: true,
+        jobId: job.id,
+        detail: `Restore for server ${rawId} started (keeping ${keepWorld ? "its existing" : "a fresh"} world). Poll get_restore_progress for status.`,
+      };
     },
   },
 

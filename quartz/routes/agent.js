@@ -9,6 +9,7 @@ const stripe = require("stripe")(config.stripeKey);
 const mc = require("../scripts/mc.js");
 const files = require("../scripts/files.js");
 const ftp = require("../scripts/ftp.js");
+const bootCheck = require("../scripts/bootCheck.js");
 const accountLinking = require("../scripts/accountLinking.js");
 const pathTraversal = require("../scripts/security/pathtraversal.js");
 const security = require("../scripts/security/rce.js");
@@ -1009,6 +1010,28 @@ router.get("/server/:id/logScan", (req, res) => {
 // routes/server/restore.js's restore-plan UI already computes for the
 // customer-facing restore flow. Source: servers/:id/... or
 // trashbin/{id}-{owner}/..., resolved via resolveServerRoot() above.
+// GET /agent/server/:id/bootCheck/progress
+// UI: "Server > Get Boot Check Progress" - the outcome of a "did this server
+// actually start" watch job in flight (or just finished) for this server id,
+// started by the "server.verifyBoot" agent action. `status` is "running"
+// until the watch settles, then "done" with `outcome` filled in - `online`
+// (it came up), `crashed` (started and then stopped again, with the raw
+// exit info and an OOM-kill guess), `never_started` (never even entered a
+// starting state), or `timed_out`. 404 once nothing was ever started for
+// this id, or its 15-minute retention window has passed. Source:
+// scripts/bootCheck.js's in-memory job map (server.verifyBoot's own state,
+// not shared with anything customer-facing - there is no equivalent panel
+// feature this mirrors, unlike the restore progress route above).
+router.get("/server/:id/bootCheck/progress", (req, res) => {
+  const rawId = String(req.params.id);
+  bootCheck.pruneJobs();
+  const job = bootCheck.jobs.get(rawId);
+  if (!job) {
+    return res.status(404).json({ error: "No boot check in progress for this server.", reason: "no_active_job" });
+  }
+  res.json(bootCheck.publicJob(job));
+});
+
 router.get("/server/:id/trashInfo", async (req, res) => {
   const id = req.params.id;
   const resolved = resolveServerRoot(id);
@@ -1055,6 +1078,96 @@ router.get("/server/:id/trashInfo", async (req, res) => {
     modCount: countFolder("mods"),
     pluginCount: countFolder("plugins"),
   });
+});
+
+// ---------------------------------------------------------------------------
+// Server > Restore
+// ---------------------------------------------------------------------------
+//
+// Read-only visibility into the SAME restore flow routes/server/restore.js
+// runs when a customer clicks "Restore" on their expired-server page - these
+// two routes call its exported buildRestorePlan()/restoreJobs directly
+// rather than re-deriving the logic a second time, so an agent's answer here
+// can never drift from what the panel itself would actually do. See
+// "Restoring an Expired Server" in CLAUDE.md for the full nuance list (slot
+// reassignment when the original id is taken, the conflict/archive/missing/
+// live/not_owned taxonomy, past_due not counting as paid, world data moved
+// aside rather than deleted) - all of it applies unchanged here.
+const restoreLib = require("./server/restore.js");
+
+// GET /agent/server/:id/restore/plan?account=|email=|accountId=
+// UI: "Server > Get Restore Plan" - whether this server can be restored right
+// now, and how. Reports `kind` (archive: recoverable from trashbin / live:
+// nothing to do / conflict: both a live server AND a trashbin archive exist
+// for this id, needs a human to pick one / missing: no archive and no live
+// server, a restore would create a fresh empty one / not_owned: this id
+// isn't on the account or any of its linked accounts), `canRestore` plus
+// `blockers` (why not - e.g. a conflict needing manual resolution first, no
+// active subscription, a payment stuck processing, no free slot anywhere on
+// this node) vs. merely `warnings` (restorable, but with a caveat - e.g. its
+// original slot is taken so it will land on a DIFFERENT slot id and its IP
+// will change, or a subdomain tied to the old slot will need re-claiming),
+// and the `slot`/`subscription` detail behind that verdict. This is a read
+// of the exact plan the "server.restore" agent action (scripts/
+// agentActions.js) and the customer-facing restore button both act on - it
+// does not reserve a slot or move any files, and the answer can go stale the
+// moment another restore or a new signup claims the slot this reported free
+// (the action re-checks under a lock at the moment it actually claims one).
+// Resolved across the WHOLE linked-account group owning this id, same as
+// every other trashbin-aware route above - the archive is named after
+// whichever login actually owned the server, which may not be the account
+// passed in. Source: routes/server/restore.js's buildRestorePlan().
+router.get("/server/:id/restore/plan", async (req, res) => {
+  const { email, accountId, account } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
+  }
+  const found = findAccount({ email, accountId, account });
+  if (!found) {
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
+
+  const rawId = String(req.params.id);
+  if (!/^\d+$/.test(rawId)) {
+    return res.status(400).json({ error: "Server id must be numeric" });
+  }
+
+  try {
+    const stem = found.file.replace(/\.json$/, "");
+    const plan = await restoreLib.buildRestorePlan(stem, found.data, rawId);
+    restoreLib.pruneJobs();
+    const running = restoreLib.restoreJobs.get(rawId);
+    res.json({
+      ...restoreLib.publicPlan(plan),
+      activeJob: running && running.status === "running" ? restoreLib.publicJob(running) : null,
+    });
+  } catch (err) {
+    console.error(`Error building restore plan for server ${rawId} via /agent:`, err);
+    res.status(500).json({ error: "Couldn't work out how to restore this server." });
+  }
+});
+
+// GET /agent/server/:id/restore/progress
+// UI: "Server > Get Restore Job Progress" - the step-by-step status (verify,
+// subscription, slot, data, world, account, access, billing, finalize) of a
+// restore job in flight for this server id, whichever side started it - the
+// "server.restore" agent action or the customer clicking Restore in the
+// panel - since both read and write the exact same in-memory job map. Each
+// step is pending/running/done/skipped/failed/cancelled, with a plain-
+// language `detail` once it settles (e.g. "Original slot was taken -
+// assigned slot #50032"). 404 once nothing is running for this id or the
+// job's 15-minute retention window has passed - a finished job is not
+// history to replay, the same reasoning the customer-facing progress
+// endpoint uses. Source: routes/server/restore.js's in-memory restoreJobs
+// map.
+router.get("/server/:id/restore/progress", (req, res) => {
+  const rawId = String(req.params.id);
+  restoreLib.pruneJobs();
+  const job = restoreLib.restoreJobs.get(rawId);
+  if (!job) {
+    return res.status(404).json({ error: "No restore in progress for this server.", reason: "no_active_job" });
+  }
+  res.json(restoreLib.publicJob(job));
 });
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1237,70 @@ router.get("/modpack/installerJar", (req, res) => {
     // assets/jars missing entirely - report as unavailable rather than erroring
   }
   res.json({ loader, version, available: jars.length > 0, matches: jars });
+});
+
+// GET /agent/modpack/checks?status=&platform=&projectId=&loader=&gameVersion=&limit=
+// UI: "Modpack > Get Automated Check Results" - the results of the scheduled
+// modpack-checker sweep (see "Automated Modpack Checks" in CLAUDE.md): the
+// most-downloaded Forge modpacks, booted weekly on a throwaway reserved slot
+// per pack, with whether each one actually reached an online state. Answers
+// "is this modpack known-broken (or known-good) independent of anything this
+// customer did" - the same question the admin dashboard's Modpack Checker
+// modal answers, read straight from the same log rather than a second copy
+// of the logic. `running`+`progress` report a sweep currently in flight (one
+// spans up to 60 packs across up to four game versions and can take hours,
+// so "23/60, currently checking X" is the only useful answer mid-run).
+//
+// Every filter is optional and purely narrows what's returned - none of them
+// change what was actually checked. Passing BOTH platform and projectId
+// returns that one pack's full record, including its consoleTail (the raw
+// boot output that explains a failure) and firstFailure (the reason an
+// early, likely-transient first attempt failed, before a retry either fixed
+// it or confirmed it). Without that pair, consoleTail is stripped from every
+// entry by default - each one can be sizeable, and a summary listing across
+// (up to) 60 packs would otherwise be huge for no benefit; look up the one
+// pack you care about for the detail instead. Source:
+// scripts/modpackChecker.js's readLog()/isRunning()/getProgress(), the exact
+// functions GET /admin/modpack-checks itself calls.
+router.get("/modpack/checks", (req, res) => {
+  const modpackChecker = require("../scripts/modpackChecker.js");
+  const { status, platform, projectId, loader, gameVersion } = req.query;
+
+  let limit = parseInt(req.query.limit);
+  if (!Number.isFinite(limit) || limit < 1) limit = 100;
+  if (limit > 500) limit = 500;
+
+  let data;
+  try {
+    data = modpackChecker.readLog();
+  } catch (err) {
+    console.error("Error reading modpack checks via /agent:", err);
+    return res.status(500).json({ error: "Failed to read modpack checks" });
+  }
+
+  const wantsOnePack = !!(platform && projectId);
+
+  let results = Array.isArray(data.results) ? data.results : [];
+  if (status) results = results.filter((r) => r.status === status);
+  if (platform) results = results.filter((r) => r.platform === platform);
+  if (projectId) results = results.filter((r) => String(r.projectId) === String(projectId));
+  if (loader) results = results.filter((r) => r.loader === loader);
+  if (gameVersion) results = results.filter((r) => r.gameVersion === gameVersion);
+
+  const totalMatched = results.length;
+  results = results.slice(0, limit).map((r) => (wantsOnePack ? r : { ...r, consoleTail: undefined }));
+
+  res.json({
+    lastRun: data.lastRun || null,
+    gameVersion: data.gameVersion || modpackChecker.GAME_VERSION,
+    gameVersions: data.gameVersions || null,
+    running: modpackChecker.isRunning(),
+    progress: modpackChecker.isRunning() ? modpackChecker.getProgress() : null,
+    forgeGameVersions: modpackChecker.FORGE_GAME_VERSIONS,
+    resultCount: totalMatched,
+    truncated: totalMatched > results.length,
+    results,
+  });
 });
 
 // ---------------------------------------------------------------------------

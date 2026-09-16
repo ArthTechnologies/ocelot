@@ -142,6 +142,84 @@ const lastExitInfo = {};
 function getLastExitInfo(id) {
   return lastExitInfo[id] || null;
 }
+
+// Polls a server's state until it reaches "true" (online), stops again after
+// having been seen starting/installing (a failed boot), or a timeout elapses.
+// The general-purpose version of the same poll-until-online logic
+// scripts/modpackChecker.js's waitForOnline() runs for its own reserved check
+// slots - same shape of outcome, minus the check-slot-specific RAM framing
+// (a real customer server has whatever RAM its own plan/override actually
+// grants it, not a fixed small check budget, so an OOM-looking kill here is
+// just reported as one rather than "not necessarily a problem with the pack").
+//
+// Does NOT start the server - call run() (or let the caller start it) first,
+// then poll with this. Used by the "server.verifyBoot" agent action
+// (scripts/agentActions.js) to answer "did this actually come up, and if
+// not, why" without the caller hand-rolling its own poll loop.
+function waitForBootOutcome(id, options) {
+  const opts = options || {};
+  const pollMs = opts.pollMs || 2000;
+  const launchGraceMs = opts.launchGraceMs || 90 * 1000;
+  const timeoutMs = opts.timeoutMs || 10 * 60 * 1000;
+
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    let sawLive = false;
+
+    const timer = setInterval(() => {
+      const state = getState(id);
+      const elapsed = Date.now() - startedAt;
+
+      if (state === "true") {
+        clearInterval(timer);
+        return resolve({
+          status: "online",
+          reason: "Server reached an online state.",
+          elapsedMs: elapsed,
+        });
+      }
+
+      if (state === "installing" || state === "starting") sawLive = true;
+
+      // "false" only means a failed boot once it was actually seen live first -
+      // the very first poll or two can land before run() has set a state at all.
+      if (state === "false" && sawLive) {
+        clearInterval(timer);
+        const exitInfo = getLastExitInfo(id);
+        const looksLikeOOM =
+          !!exitInfo && (exitInfo.signal === "SIGKILL" || exitInfo.code === 137);
+        return resolve({
+          status: "crashed",
+          reason: looksLikeOOM
+            ? `Killed (${exitInfo.signal || "exit code " + exitInfo.code}) while starting - this looks like it ran out of memory rather than a config or mod problem.`
+            : "Server stopped before coming online.",
+          looksLikeOOM,
+          lastExit: exitInfo,
+          elapsedMs: elapsed,
+        });
+      }
+
+      if (!sawLive && elapsed > launchGraceMs) {
+        clearInterval(timer);
+        return resolve({
+          status: "never_started",
+          reason: "The process never entered a starting state - it may have failed to launch at all.",
+          elapsedMs: elapsed,
+        });
+      }
+
+      if (elapsed > timeoutMs) {
+        clearInterval(timer);
+        return resolve({
+          status: "timed_out",
+          reason: `Didn't reach an online state within ${Math.round(timeoutMs / 60000)} minute(s) - it may still be installing or loading a large world/modpack rather than failing outright.`,
+          elapsedMs: elapsed,
+        });
+      }
+    }, pollMs);
+  });
+}
+
 function checkServer(id) {
   if (states[id] == undefined) {
     states[id] = "false";
@@ -2941,6 +3019,7 @@ module.exports = {
   stopAsync,
   proxiesToggle,
   getState,
+  waitForBootOutcome,
   downloadModpack,
   killAsync,
   getServersOnThreads,
