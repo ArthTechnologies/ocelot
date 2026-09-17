@@ -6,6 +6,8 @@ const $ = jQuery(new JSDOM().window);
 const {exec} = require("child_process");
 const files = require("./files.js");
 
+const { selectNeoForgeVersions } = require("./neoforgeVersions.js");
+
 let skipOldVersions = false;
 
 let index = {};
@@ -230,44 +232,25 @@ async function downloadNeoforgeJars() {
         let neoforgeVersions = await response.json();
         neoforgeVersions = neoforgeVersions.versions;
 
-        const latestVersions = [];
-        for (let i = neoforgeVersions.length - 1; i >= 0; i--) {
-            let version = neoforgeVersions[i];
+        if (!Array.isArray(neoforgeVersions)) throw new Error("Invalid NeoForge version list");
+        const latestVersions = selectNeoForgeVersions(neoforgeVersions);
+        if (!latestVersions.length) throw new Error("No recognized NeoForge versions");
 
-            // Skip invalid versions (like 0.25w14craftmine.*)
-            if (!version.match(/^\d+\.\d+/)) {
-                continue;
-            }
-
-            let minecraftVersion = version.split(".")[0] + "." + version.split(".")[1];
-
-            let minecraftVersionAlreadyPresent = false;
-            for (let j in latestVersions) {
-                let version2 = latestVersions[j];
-
-                if (version2.includes(minecraftVersion)) {
-                    minecraftVersionAlreadyPresent = true;
-                    break;
-                }
-            }
-
-            if (!minecraftVersionAlreadyPresent) {
-                latestVersions.push(version);
-            }
+        // These old labels lost the hotfix number; never guess what their JAR contains.
+        // Preserve them outside the asset pool instead of relabeling or deleting them.
+        for (const filename of fs.readdirSync("assets/jars")) {
+            const match = /^neoforge-1\.(\d+)\.\d+(?:-(?:release|beta|alpha))?\.jar$/.exec(filename);
+            if (!match || Number(match[1]) < 26) continue;
+            const archive = "assets/mislabeled-neoforge";
+            fs.mkdirSync(archive, { recursive: true });
+            fs.renameSync(path.join("assets/jars", filename), path.join(archive, `${Date.now()}-${filename}`));
+            delete index[filename];
         }
 
-        for (let i in latestVersions) {
-            let url = `https://maven.neoforged.net/releases/net/neoforged/neoforge/${latestVersions[i]}/neoforge-${latestVersions[i]}-installer.jar`;
-            // Convert NeoForge version (e.g., 21.6.15) to Minecraft version (e.g., 1.21.6)
-            let parts = latestVersions[i].split(".");
-            let minecraftVersion = "1." + parts[0] + "." + parts[1];
-            let channel = "release";
-            if (latestVersions[i].includes("beta")) {
-                channel = "beta";
-            }
-            let filename = `neoforge-${minecraftVersion}-${channel}.jar`;
-            console.log(`NeoForge: Version=${latestVersions[i]}, MinecraftVersion=${minecraftVersion}, Filename=${filename}`);
-
+        for (const { version, minecraftVersion, channel } of latestVersions) {
+            const url = `https://maven.neoforged.net/releases/net/neoforged/neoforge/${version}/neoforge-${version}-installer.jar`;
+            const filename = `neoforge-${minecraftVersion}-${channel}.jar`;
+            console.log(`NeoForge: Version=${version}, MinecraftVersion=${minecraftVersion}, Filename=${filename}`);
             if (!skipOldVersions || isRecentMinecraftVersion(minecraftVersion, 20)) {
                 await downloadAndLogJar(filename, url);
             }

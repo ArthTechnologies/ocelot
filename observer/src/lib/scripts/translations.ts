@@ -110,6 +110,8 @@ export default {
     "button.regenerateWorld": "Regenerate World",
     "versions.title": "Change Version",
     "versions.l.pickVersion": "Pick Version",
+    "warning.worldFormatDowngrade":
+      "Minecraft 26 and later use a newer world format that older versions cannot read. Downgrading may prevent your world from loading or cause data loss. Download a full backup first, and contact support to migrate your existing world before continuing.",
     "warning.changeVersion":
       "Your world, plugins/mods, and more may not work on a different version. Consider downloading your world beforehand.",
     "changeVersion.readyToUpdate": "Your server is ready to update to ",
@@ -456,6 +458,8 @@ export default {
     "button.regenerateWorld": "Regenerar Mundo",
     "versions.title": "Cambiar Versión",
     "versions.l.pickVersion": "Elegir Versión",
+    "warning.worldFormatDowngrade":
+      "Minecraft 26 y versiones posteriores usan un formato de mundo nuevo que las versiones anteriores no pueden leer. Volver a una versión anterior puede impedir que el mundo cargue o causar pérdida de datos. Descarga primero una copia de seguridad completa y contacta con soporte para migrar tu mundo antes de continuar.",
     "warning.changeVersion":
       "Su mundo, plugins/mods y más pueden no funcionar en una versión diferente. Considere descargar su mundo de antemano",
     "changeVersion.readyToUpdate":

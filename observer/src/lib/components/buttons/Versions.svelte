@@ -4,6 +4,9 @@
   import { t } from "$lib/scripts/i18n";
   import { apiurl, updateServer } from "../../scripts/req";
   import AccountButton from "./AccountButton.svelte";
+  import { crossesWorldFormatBoundary } from "$lib/scripts/worldFormat";
+  let worldFormatDowngrade = false;
+  $: worldFormatDowngrade = crossesWorldFormatBoundary(serverVersion, version);
   let latestUpdate = "";
   let version = "";
   let serverAddons = [];
@@ -44,7 +47,10 @@
 
   }
   export function checkV() {
-    version = document.getElementById("versionDropdown").value;
+    const dropdown = document.getElementById("versionDropdown") as HTMLSelectElement | null;
+    if (!dropdown) return;
+    version = dropdown.value;
+    serverVersion = localStorage.getItem("serverVersion") || "";
     if (localStorage.getItem("serverAddons") != null) {
       serverAddons = localStorage.getItem("serverAddons").split(",");
     }
@@ -72,7 +78,8 @@
   function onclick() {
     if (browser) {
       let html = "";
-    serverVersion = localStorage.getItem("serverVersion");
+    serverVersion = localStorage.getItem("serverVersion") || "";
+    serverSoftware = localStorage.getItem("serverSoftware") || "";
     fetch(apiurl + "info/jars")
       .then((x) => x.json())
       .then((x) => {
@@ -159,6 +166,12 @@
         <AlertTriangle size="48" />
         <span class="text-sm">{$t("warning.changeVersion")}</span>
       </div>
+      {#if worldFormatDowngrade}
+        <div role="alert" class="bg-warning w-full rounded-lg text-black p-3 flex items-start mb-3 space-x-2">
+          <AlertTriangle size={24} class="flex-shrink-0" />
+          <span class="text-sm">{$t("warning.worldFormatDowngrade")}</span>
+        </div>
+      {/if}
       <div class="flex my-2">
         {#if areWorldgenMods}
           {#each serverAddons as addon}
