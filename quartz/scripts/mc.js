@@ -1862,6 +1862,23 @@ function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1, extraHe
 
       if (ok) return resolve({ ok: true, reason: null });
 
+      // curl's actual failure - previously only console.log'd below, so a
+      // stalled/hung download gave no way to tell "why" from outside this
+      // process. Recorded on the SAME progress object the byte-count
+      // diagnostics already read, so a rich single-check result carries the
+      // real cause (timeout, connection reset, TLS error, ...) instead of
+      // just a frozen byte count with no explanation.
+      if (archiveDownloadProgress[id]) {
+        archiveDownloadProgress[id].lastError = {
+          attempt,
+          message: error ? error.message : "curl produced an empty file",
+          code: error && error.code !== undefined ? error.code : null,
+          signal: error && error.signal ? error.signal : null,
+          stderr: error && error.stderr ? String(error.stderr).trim().slice(0, 2000) : null,
+          at: Date.now(),
+        };
+      }
+
       if (attempt < MAX_ATTEMPTS) {
         const delay = BACKOFF_MS[attempt - 1] || 6000;
         console.log(
