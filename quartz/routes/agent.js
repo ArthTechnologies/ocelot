@@ -499,6 +499,58 @@ router.get("/account/resetState", async (req, res) => {
   });
 });
 
+// GET /agent/account/impersonateLink?email=...|accountId=...
+// UI: "Account > Get Admin Impersonate Link" - the Observer
+// /admin-impersonate URL that signs an admin in as this account, built the
+// same way the site's /lookup page and vega's lookupAccount() build it.
+// Unlike every other route here this DOES return the account's session token
+// (embedded in the URL) - that is the whole point of the link, so treat the
+// response as a credential. Source: accounts/{type}:{identifier}.json; the
+// node URL comes from config nodeName/address, the Observer URL from config
+// observerUrl (default https://servers.arthmc.xyz).
+router.get("/account/impersonateLink", (req, res) => {
+  const { email, accountId, account } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
+  }
+  const found = findAccount({ email, accountId, account });
+  if (!found) {
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
+  if (!found.data.token) {
+    return res.status(404).json({
+      error: "Account has no session token set, so there is nothing to impersonate with",
+      reason: "no_token",
+    });
+  }
+
+  const cfg = utils.getConfig();
+  const nodeName = cfg.nodeName || "quartz";
+  const address = cfg.address || "arthmc.xyz";
+  const nodeHost = nodeName.includes(".") ? nodeName : `${nodeName}.${address}`;
+  const observerUrl = (cfg.observerUrl || "https://servers.arthmc.xyz").replace(/\/+$/, "");
+
+  const stem = found.file.replace(/\.json$/, "");
+  const accountEmail = found.data.email || "";
+  const params = new URLSearchParams({
+    token: found.data.token,
+    accountId: found.data.accountId || stem,
+    email: accountEmail,
+    accountEmail: stem,
+    name: accountEmail.split("@")[0],
+    userNode: `https://${nodeHost}/`,
+  });
+
+  console.log(`[agent] impersonate link issued for ${stem} to ${req.agentCaller.local ? "loopback" : req.agentCaller.accountFile}`);
+
+  res.json({
+    account: stem,
+    accountId: found.data.accountId || null,
+    email: found.data.email || null,
+    url: `${observerUrl}/admin-impersonate?${params.toString()}`,
+  });
+});
+
 // GET /agent/account/servers?email=...|accountId=...
 // UI: "Account > Get Owned Servers" - the servers an account references,
 // cross-checked against each server's own recorded owner for mismatches. A

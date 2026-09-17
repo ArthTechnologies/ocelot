@@ -134,6 +134,16 @@ const TOOLS = [
       required: ["serverId"],
     },
   },
+  {
+    id: "account-impersonatelink",
+    name: "get_admin_impersonate_link",
+    title: "Account > Get Admin Impersonate Link",
+    description:
+      "The Observer admin-impersonate URL for an account - opening it signs you in to the panel as that customer. The URL embeds the account's live session token, so it is a credential: hand it only to the admin who asked, don't paste it into tickets or notes. Returns no_token if the account has never signed in. " +
+      ACCOUNT_LOOKUP_NOTE,
+    route: "/account/impersonateLink",
+    inputSchema: { type: "object", properties: { ...ACCOUNT_SELECTOR } },
+  },
 
   // -------------------------------------------------------------------------
   // Server
