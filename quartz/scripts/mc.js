@@ -2423,7 +2423,20 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
           fs.mkdirSync(folder + "/temp");
         }
         exec(
-          "unzip -o " + folder + "/modpack.zip" + " -d " + folder + "/temp",
+          "unzip -qo " + folder + "/modpack.zip" + " -d " + folder + "/temp",
+          // exec()'s default maxBuffer is 1MB combined stdout+stderr - without
+          // -q, unzip prints one "inflating:"/"extracting:" line per file, and
+          // a server pack with hundreds/thousands of entries (mods, configs,
+          // a whole world) can exceed that, silently killing this process.
+          // The callback below never checked `error`, so that death looked
+          // exactly like a hang: temp/ stays empty forever, this callback
+          // never runs, finishModpackDownload() never fires, and the modpack
+          // checker's outer timeout is the only thing that ever gives up -
+          // reporting a generic "didn't finish downloading" even though the
+          // download itself had already succeeded. -q avoids the volume
+          // entirely; maxBuffer is raised too as a backstop for other verbose
+          // failure output (e.g. a corrupt archive's warnings).
+          { maxBuffer: 1024 * 1024 * 50 },
           (error, stdout, stderr) => {
             let overridesFolder = "/temp/overrides";
             //if theres no overrides folder, get the name of the folder inside temp
