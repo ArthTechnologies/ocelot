@@ -1,3 +1,13 @@
+// @modelcontextprotocol/sdk's Node HTTP transport (from 1.30.0 on) calls the
+// Web Crypto API's global `crypto.randomUUID()` directly with no node:crypto
+// import. That global only exists by default on Node 19+, so on Node 18 (what
+// this panel runs) every /mcp request threw "ReferenceError: crypto is not
+// defined", which the SDK's own catch-all reported as a bogus -32700 parse
+// error. Polyfilling here, before the SDK is required, covers it everywhere.
+if (typeof globalThis.crypto === "undefined") {
+  globalThis.crypto = require("node:crypto").webcrypto;
+}
+
 const express = require("express");
 const router = express.Router();
 const { Server } = require("@modelcontextprotocol/sdk/server/index.js");
