@@ -1,6 +1,6 @@
 # Mycelium
 
-Mycelium is the MCP system that lets agents investigate and solve customer issues. These short experiences record practical lessons for future investigations.
+Mycelium is the MCP system that lets agents investigate and solve customer issues. These short experiences record practical lessons for future investigations. The goal is that every customer issue should be solveable in just 2 steps from the human's perspective, tickets in here are examples of how it can take way many more back and forths and what to learn to avoid that and get it closer to the 2 step ideal.
 
 ## A software switch can also be a world-format downgrade — ticket #586
 [September 16 2026]
