@@ -4,6 +4,7 @@
 // without each one having to opt in.
 (function () {
   const { callerTag } = require("./scripts/logPrefix.js");
+  const diagnostics = require("./scripts/diagnostics.js");
   const originalLog = console.log;
   const originalWarn = console.warn;
   const originalError = console.error;
@@ -23,6 +24,7 @@
   }
 
   function log(message, ...optionalParams) {
+    diagnostics.recordConsoleLine("log", [message, ...optionalParams]);
     // Dedup still keys on the message alone — folding the tag in would make
     // every line from a given file look like a repeat of the last.
     if (logCache.lastMessage === message) {
@@ -37,12 +39,14 @@
 
   // Warnings and errors are tagged but never deduped or swallowed.
   function warn(...args) {
+    diagnostics.recordConsoleLine("warn", args);
     flushRepeats();
     originalWarn(`[${getTimestamp()}] [${callerTag(warn)}]`, ...args);
   }
   console.warn = warn;
 
   function error(...args) {
+    diagnostics.recordConsoleLine("error", args);
     flushRepeats();
     originalError(`[${getTimestamp()}] [${callerTag(error)}]`, ...args);
   }
@@ -394,6 +398,9 @@ function removeUnusedAccounts() {
 //crash handling
 // Process-wide error handling
 process.on("unhandledRejection", (reason, promise) => {
+  // Recorded so a swallowed rejection is visible over /agent - see
+  // scripts/diagnostics.js for why this handler carrying on hides failures.
+  require("./scripts/diagnostics.js").recordProcessError("unhandledRejection", reason);
   console.error("Unhandled Rejection at:", promise, "reason:", reason);
   setTimeout(() => {
     let numServersOnline = 0;
@@ -410,6 +417,7 @@ process.on("unhandledRejection", (reason, promise) => {
 });
 
 process.on("uncaughtException", (error) => {
+  require("./scripts/diagnostics.js").recordProcessError("uncaughtException", error);
   console.error("Uncaught Exception thrown:", error);
   setTimeout(() => {
     let numServersOnline = 0;

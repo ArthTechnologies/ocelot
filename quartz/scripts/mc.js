@@ -40,7 +40,15 @@ const getDefaultStartupFlags = (allocatedRAM) => {
 
 let amountOfThreads = commands.getCpuThreadCount() || 16;
 
-const {execSync} = require("child_process");
+// exec has to be module-level: downloadModpack() and finishServerPackInstall()
+// call it, and the only other declaration is block-scoped inside run(). It
+// used not to be, so every server-pack and .mrpack install threw
+// "exec is not defined" at its unzip step - inside a promise callback, where
+// run.js's process-wide unhandledRejection handler logged it and carried on.
+// The install never settled, temp/ sat empty forever, and the modpack checker
+// eventually timed out blaming the download. See scripts/diagnostics.js.
+const { exec, execSync } = require("child_process");
+const diagnostics = require("./diagnostics.js");
 
 
 let threads = [];
@@ -1784,6 +1792,116 @@ function downloadModFileWithRetry(destPath, url, attempt = 1) {
   });
 }
 
+// Response headers worth keeping from a curl -D dump - enough to see the
+// redirect chain, what the CDN actually served, and any rate limiting,
+// without carrying cookies or anything request-specific.
+const INTERESTING_RESPONSE_HEADERS = [
+  "content-length",
+  "content-type",
+  "location",
+  "server",
+  "via",
+  "age",
+  "date",
+  "etag",
+  "last-modified",
+  "accept-ranges",
+  "cache-control",
+  "x-cache",
+  "cf-cache-status",
+  "cf-ray",
+  "x-amz-cf-pop",
+  "x-served-by",
+  "retry-after",
+  "x-ratelimit-remaining",
+];
+
+// curl -D with -L writes one header block per hop (redirects first), so the
+// first content-length in the file is usually a redirect's 0, not the file's.
+function parseCurlHeaderDump(text) {
+  if (!text) return null;
+  const hops = [];
+  let current = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (/^HTTP\/\S+\s+\d{3}/.test(line)) {
+      current = { status: parseInt(line.split(/\s+/)[1], 10), headers: {} };
+      hops.push(current);
+    } else if (current && line.includes(":")) {
+      const idx = line.indexOf(":");
+      const key = line.slice(0, idx).trim().toLowerCase();
+      if (INTERESTING_RESPONSE_HEADERS.includes(key)) current.headers[key] = line.slice(idx + 1).trim();
+    }
+  }
+  return hops;
+}
+
+function finalContentLength(hops) {
+  const ok = (hops || []).filter((h) => h.status >= 200 && h.status < 300 && h.headers["content-length"]);
+  return ok.length ? parseInt(ok[ok.length - 1].headers["content-length"], 10) : null;
+}
+
+function topEntries(dir, max = 25) {
+  try {
+    const all = fs.readdirSync(dir);
+    return { count: all.length, names: all.slice(0, max) };
+  } catch (e) {
+    return { count: null, error: e.code || e.message };
+  }
+}
+
+function countFilesBounded(dir, limit = 5000) {
+  let count = 0;
+  const stack = [dir];
+  while (stack.length && count < limit) {
+    const d = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch (e) {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) stack.push(d + "/" + entry.name);
+      else count++;
+      if (count >= limit) break;
+    }
+  }
+  return { count, capped: count >= limit };
+}
+
+// exec() with the step recorded to this server's install trace (command,
+// duration, exit code/signal, output tails), and its callback guarded: a throw
+// in there used to vanish into run.js's process-wide handlers and leave the
+// install unsettled forever. Now it's traced, and onThrow settles the install
+// so whoever is waiting finds out immediately instead of timing out.
+function tracedExec(id, step, command, options, callback, onThrow) {
+  const startedAt = Date.now();
+  diagnostics.traceInstall(id, step + ".start", { command });
+  return exec(command, options, (error, stdout, stderr) => {
+    diagnostics.traceInstall(id, step + ".end", {
+      durationMs: Date.now() - startedAt,
+      ok: !error,
+      exitCode: error ? (error.code !== undefined ? error.code : null) : 0,
+      signal: error && error.signal ? error.signal : null,
+      killed: !!(error && error.killed),
+      errorMessage: error ? diagnostics.tail(error.message, 1000) : null,
+      stdoutTail: diagnostics.tail(stdout, 1500),
+      stderrTail: diagnostics.tail(stderr, 1500),
+    });
+    try {
+      callback(error, stdout, stderr);
+    } catch (e) {
+      diagnostics.traceInstall(id, step + ".callbackThrew", {
+        message: e.message,
+        stack: diagnostics.tail(e.stack, 2000),
+      });
+      console.log(`Modpack install step ${step} threw for server ${id}: ${e.message}`);
+      if (onThrow) onThrow(e);
+    }
+  });
+}
+
 // Same treatment as downloadModFileWithRetry, but for the modpack archive
 // itself (.zip/.mrpack) rather than a single mod jar. Unlike per-mod
 // downloads, this one previously went through files.downloadAsync, which has
@@ -1820,6 +1938,16 @@ function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1, extraHe
       totalBytes: null,
       startedAt: Date.now(),
     };
+    const attemptStartedAt = Date.now();
+    diagnostics.traceInstall(id, "archive.attempt.start", {
+      attempt,
+      url,
+      maxTimeSec: MAX_TIME_SEC,
+      // Names only - the values carry the CurseForge API key.
+      requestHeaders: extraHeaderArgs
+        .filter((arg, i) => extraHeaderArgs[i - 1] === "-H")
+        .map((h) => h.split(":")[0]),
+    });
 
     const poll = setInterval(() => {
       const progress = archiveDownloadProgress[id];
@@ -1827,10 +1955,12 @@ function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1, extraHe
       try {
         progress.bytesDownloaded = fs.statSync(destPath).size;
       } catch (e) {}
-      if (progress.totalBytes == null) {
+      if (!progress.totalBytes) {
+        // The first content-length in this file is a redirect hop's (0) -
+        // take the 2xx response's instead. See parseCurlHeaderDump.
         try {
-          const match = fs.readFileSync(headerPath, "utf8").match(/content-length:\s*(\d+)/i);
-          if (match) progress.totalBytes = parseInt(match[1], 10);
+          const length = finalContentLength(parseCurlHeaderDump(fs.readFileSync(headerPath, "utf8")));
+          if (length) progress.totalBytes = length;
         } catch (e) {}
       }
     }, POLL_MS);
@@ -1848,9 +1978,36 @@ function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1, extraHe
     function downloadModpackArchiveFinish(error) {
       clearInterval(poll);
       if (archiveDownloadProgress[id]) archiveDownloadProgress[id].active = false;
+      let headerDump = null;
+      try {
+        headerDump = fs.readFileSync(headerPath, "utf8");
+      } catch (e) {}
       try {
         fs.unlinkSync(headerPath);
       } catch (e) {}
+      let finalSize = null;
+      try {
+        finalSize = fs.statSync(destPath).size;
+      } catch (e) {}
+      // The 750ms poll can stop one tick short of the real final size.
+      if (archiveDownloadProgress[id] && finalSize !== null) archiveDownloadProgress[id].bytesDownloaded = finalSize;
+      const hops = parseCurlHeaderDump(headerDump);
+      const contentLength = finalContentLength(hops);
+      const elapsedMs = Date.now() - attemptStartedAt;
+      diagnostics.traceInstall(id, "archive.attempt.end", {
+        attempt,
+        durationMs: elapsedMs,
+        curlOk: !error,
+        exitCode: error ? (error.code !== undefined ? error.code : null) : 0,
+        signal: error && error.signal ? error.signal : null,
+        errorMessage: error ? diagnostics.tail(error.message, 1000) : null,
+        stderrTail: error && error.stderr ? diagnostics.tail(error.stderr, 1500) : null,
+        fileSize: finalSize,
+        contentLength,
+        sizeMatchesContentLength: contentLength !== null && finalSize !== null ? contentLength === finalSize : null,
+        avgBytesPerSec: finalSize ? Math.round(finalSize / Math.max(1, elapsedMs / 1000)) : null,
+        responseHops: hops,
+      });
 
       // Same reasoning as downloadModFileWithRetryFinish: curl can leave a
       // truncated but non-empty archive behind on a timed-out or reset
@@ -1886,11 +2043,14 @@ function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1, extraHe
             (error ? ` (${error.message})` : " (empty file)") +
             ` - retrying in ${delay}ms (attempt ${attempt + 1}/${MAX_ATTEMPTS}).`
         );
+        diagnostics.traceInstall(id, "archive.retryScheduled", { nextAttempt: attempt + 1, delayMs: delay });
         setTimeout(() => {
           downloadModpackArchiveWithRetry(id, destPath, url, attempt + 1, extraHeaderArgs).then(resolve);
         }, delay);
         return;
       }
+
+      diagnostics.traceInstall(id, "archive.gaveUp", { attempts: MAX_ATTEMPTS });
 
       resolve({
         ok: false,
@@ -2073,10 +2233,31 @@ function finishModpackDownload(id, manualMods, download) {
   // downloadModpack() call has replaced the record for this id. Marking the
   // new record done would let whoever is waiting on it proceed with a
   // half-installed pack, so a finish only counts for the record it belongs to.
-  if (download && modpackDownloads[id] !== download) return;
+  if (download && modpackDownloads[id] !== download) {
+    diagnostics.traceInstall(id, "download.finishIgnoredAsStale", {});
+    return;
+  }
   if (!modpackDownloads[id]) beginModpackDownload(id);
   modpackDownloads[id].manualMods = manualMods || [];
   modpackDownloads[id].done = true;
+  diagnostics.traceInstall(id, "download.settled", { manualMods: modpackDownloads[id].manualMods.length });
+}
+
+// Read-only view of the install record the modpack checker (and run()) wait
+// on - "is it settled, and how long has it been going" is the first question
+// when an install looks stuck.
+function getModpackDownloadRecord(id) {
+  const d = modpackDownloads[id];
+  if (!d) return null;
+  return {
+    done: d.done,
+    startedAt: d.startedAt,
+    ageMs: Date.now() - d.startedAt,
+    announced: d.announced,
+    released: d.released,
+    cancelled: d.cancelled,
+    manualModsCount: d.manualMods.length,
+  };
 }
 
 // True once the downloadModpack() call currently on record for this server has
@@ -2258,6 +2439,7 @@ function finishServerPackInstall(id, folder, download) {
         console.log(
           `Server pack for ${id} extracted with mods/ nested under ${nested} - recovering it into ${folder}/mods.`
         );
+        diagnostics.traceInstall(id, "serverPack.recoveringNestedMods", { from: nested });
         for (const jar of fs.readdirSync(nested)) {
           fs.renameSync(nested + "/" + jar, folder + "/mods/" + jar);
         }
@@ -2274,7 +2456,12 @@ function finishServerPackInstall(id, folder, download) {
   } catch (e) {}
   downloadProgress[id].total = serverPackModCount;
   downloadProgress[id].completed = serverPackModCount;
-  exec("rm -r " + folder + "/temp");
+  diagnostics.traceInstall(id, "serverPack.finish", {
+    jarCount: serverPackModCount,
+    removedClientSide: (modFilterStats[id] && modFilterStats[id].removedClientSide.length) || 0,
+    disabledByConflict: (modFilterStats[id] && modFilterStats[id].disabledByConflict.length) || 0,
+  });
+  tracedExec(id, "serverPack.removeTemp", "rm -r " + folder + "/temp", {}, () => {});
   finishModpackDownload(id, [], download);
 }
 
@@ -2283,10 +2470,30 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
   resetDownloadProgress(id);
   resetModFilterStats(id);
   resetArchiveDownloadProgress(id);
+  diagnostics.resetInstallTrace(id);
   beginModpackDownload(id);
   // Every finish below names this record so a finish outliving this call
   // can't settle a newer install's record - see finishModpackDownload.
   const download = modpackDownloads[id];
+  diagnostics.traceInstall(id, "download.begin", {
+    url: modpackURL,
+    modpackID: modpackID === undefined ? null : modpackID,
+    versionID: versionID === undefined ? null : versionID,
+    branch: modpackURL.includes("modrinth.com") ? "modrinth" : modpackURL.includes("forge") ? "curseforge" : "unrecognised",
+    concurrency: concurrency === Infinity ? "unbounded" : concurrency,
+  });
+  // Anything thrown in the callback chains below used to vanish into run.js's
+  // process-wide handlers and leave this install unsettled forever - trace it
+  // and settle, so whoever is waiting learns about it immediately.
+  const failInstall = (step) => (e) => {
+    diagnostics.traceInstall(id, "install.threw", {
+      during: step,
+      message: e && e.message,
+      stack: diagnostics.tail(e && e.stack, 2000),
+    });
+    console.log("Modpack install for server " + id + " threw during " + step + ": " + (e && e.message));
+    finishModpackDownload(id, [], download);
+  };
 
   // Every mod below is fetched with `curl -o <folder>/mods/<name>.jar`, and
   // curl won't create the directory — it just fails, silently, for every mod.
@@ -2304,15 +2511,25 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
         console.log("Modpack archive download failed for server " + id + ": " + reason);
         return finishModpackDownload(id, [], download);
       }
-        exec(
-          "unzip -o " + folder + "/modpack.mrpack" + " -d " + folder,
+        tracedExec(
+          id,
+          "mrpack.unzip",
+          "unzip -qo " + folder + "/modpack.mrpack" + " -d " + folder,
+          { maxBuffer: 1024 * 1024 * 50 },
           (error, stdout, stderr) => {
-            exec(
+            tracedExec(
+              id,
+              "mrpack.copyOverrides",
               "cp -r " + folder + "/overrides/* " + folder + "/",
+              {},
               (error, stdout, stderr) => {
+                diagnostics.traceInstall(id, "mrpack.afterCopy", {
+                  hasIndex: fs.existsSync(folder + "/modrinth.index.json"),
+                  serverRootTop: topEntries(folder, 40),
+                });
                 if (fs.existsSync(folder + "/modrinth.index.json")) {
                   //there's an odd bug where the file has no read access, so this changes that
-                  exec("chmod +r " + folder + "/modrinth.index.json", (x) => {
+                  tracedExec(id, "mrpack.chmodIndex", "chmod +r " + folder + "/modrinth.index.json", {}, (x) => {
                     let modpack = JSON.parse(
                       fs.readFileSync(folder + "/modrinth.index.json")
                     );
@@ -2387,20 +2604,22 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
                       console.log("Modpack icon failed for " + id + ": " + e.message)
                     );
                     return utils.refreshPermissions();
-                    });
-                  });
+                    }).catch(failInstall("mrpack.afterModDownloads"));
+                  }, failInstall("mrpack.chmodIndex"));
                 } else {
                   // No index file means the download or unzip fell over. Let
                   // the server through rather than parking it on a hold that
                   // will never resolve.
                   finishModpackDownload(id, [], download);
                 }
-              }
+              },
+              failInstall("mrpack.copyOverrides")
             );
-          }
+          },
+          failInstall("mrpack.unzip")
         );
       }
-    );
+    ).catch(failInstall("mrpack.afterArchiveDownload"));
     //curseforge download URLs are usually from 'forgecdn.net', so we check for 'forge' instead of 'curseforge'.
   } else if (modpackURL.includes("forge")) {
     const apiKey = config.curseforgeKey;
@@ -2422,22 +2641,20 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
         if (!fs.existsSync(folder + "/temp")) {
           fs.mkdirSync(folder + "/temp");
         }
-        exec(
+        tracedExec(
+          id,
+          "serverPack.unzip",
           "unzip -qo " + folder + "/modpack.zip" + " -d " + folder + "/temp",
-          // exec()'s default maxBuffer is 1MB combined stdout+stderr - without
-          // -q, unzip prints one "inflating:"/"extracting:" line per file, and
-          // a server pack with hundreds/thousands of entries (mods, configs,
-          // a whole world) can exceed that, silently killing this process.
-          // The callback below never checked `error`, so that death looked
-          // exactly like a hang: temp/ stays empty forever, this callback
-          // never runs, finishModpackDownload() never fires, and the modpack
-          // checker's outer timeout is the only thing that ever gives up -
-          // reporting a generic "didn't finish downloading" even though the
-          // download itself had already succeeded. -q avoids the volume
-          // entirely; maxBuffer is raised too as a backstop for other verbose
-          // failure output (e.g. a corrupt archive's warnings).
+          // Quiet, with room to spare: without -q unzip prints a line per
+          // entry, and exec()'s default 1MB buffer is small for a pack with
+          // thousands of files.
           { maxBuffer: 1024 * 1024 * 50 },
           (error, stdout, stderr) => {
+            diagnostics.traceInstall(id, "serverPack.extracted", {
+              tempTop: topEntries(folder + "/temp"),
+              tempFiles: countFilesBounded(folder + "/temp"),
+              hasOverridesFolder: fs.existsSync(folder + "/temp/overrides"),
+            });
             let overridesFolder = "/temp/overrides";
             //if theres no overrides folder, get the name of the folder inside temp
             if (!fs.existsSync(folder + "/temp/overrides")) {
@@ -2448,11 +2665,18 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
               //unrelated sync read meant a leftover .txt could make
               //tempFiles.length come out wrong depending on timing, silently
               //skipping the flatten below on an otherwise perfectly good pack.
+              const txtCleanupStartedAt = Date.now();
               try {
                 execSync(
                   "find " + folder + "/temp -type f -name '*.txt' -delete"
                 );
+                diagnostics.traceInstall(id, "serverPack.removeTxtFiles", { durationMs: Date.now() - txtCleanupStartedAt, ok: true });
               } catch (e) {
+                diagnostics.traceInstall(id, "serverPack.removeTxtFiles", {
+                  durationMs: Date.now() - txtCleanupStartedAt,
+                  ok: false,
+                  errorMessage: diagnostics.tail(e.message, 1000),
+                });
                 console.log(
                   "Could not clean up server pack .txt files for " + id + ": " + e.message
                 );
@@ -2501,12 +2725,28 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
 
             console.log("Unzipping modpack for server " + id + "...");
             if (error) console.log("Modpack unzip error for " + id + ": " + error.message);
-            exec(
+            diagnostics.traceInstall(id, "serverPack.copySource", {
+              overridesFolder,
+              sourceTop: topEntries(folder + overridesFolder, 40),
+            });
+            tracedExec(
+              id,
+              "serverPack.copyContent",
               "cp -r " + folder + overridesFolder + "/* " + folder + "/",
+              {},
               (error, stdout, stderr) => {
+                let modsJarCount = null;
+                try {
+                  modsJarCount = fs.readdirSync(folder + "/mods").filter((f) => f.endsWith(".jar")).length;
+                } catch (e) {}
+                diagnostics.traceInstall(id, "serverPack.afterCopy", {
+                  serverRootTop: topEntries(folder, 40),
+                  modsJarCount,
+                  hasManifest: fs.existsSync(folder + "/temp/manifest.json"),
+                });
                 if (fs.existsSync(folder + "/temp/manifest.json")) {
                   //there's an odd bug where the file has no read access, so this changes that
-                  exec("chmod +r " + folder + "/temp/manifest.json", (x) => {
+                  tracedExec(id, "serverPack.chmodManifest", "chmod +r " + folder + "/temp/manifest.json", {}, (x) => {
                     fs.copyFileSync(
                       folder + "/temp/manifest.json",
                       folder + "/curseforge.index.json"
@@ -2514,6 +2754,11 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
                     let modpack = JSON.parse(
                       fs.readFileSync(folder + "/curseforge.index.json")
                     );
+                    diagnostics.traceInstall(id, "serverPack.manifest", {
+                      isCurseForgeManifest: looksLikeCurseForgeManifest(modpack),
+                      manifestType: modpack && modpack.manifestType ? modpack.manifestType : null,
+                      filesCount: modpack && Array.isArray(modpack.files) ? modpack.files.length : null,
+                    });
 
                     if (!looksLikeCurseForgeManifest(modpack)) {
                       console.log(
@@ -2534,6 +2779,8 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
                     // server until the user uploads them.
                     const blocked = [];
                     const clientSideModProjectIds = loadClientSideModProjectIds();
+                    const metaStartedAt = Date.now();
+                    diagnostics.traceInstall(id, "mods.metaLookup.start", { count: modpack.files.length });
                     fetchCurseForgeModMeta(
                       modpack.files.map((f) => f.projectID),
                       apiKey
@@ -2543,6 +2790,11 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
                           (modMeta.get(Number(f.projectID)) || {})
                             .allowModDistribution === false
                       ).length;
+                      diagnostics.traceInstall(id, "mods.metaLookup.end", {
+                        durationMs: Date.now() - metaStartedAt,
+                        metaFound: modMeta.size,
+                        blockedUpFront,
+                      });
                       if (blockedUpFront > 0) {
                         console.log(
                           "Modpack for server " + id + ": " + blockedUpFront + " of " +
@@ -2623,6 +2875,11 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
                       });
                     }));
                     }).then(() => {
+                    diagnostics.traceInstall(id, "mods.downloadsDone", {
+                      completed: downloadProgress[id].completed,
+                      failed: downloadProgress[id].failed,
+                      blocked: blocked.length,
+                    });
                     //add in modpackID so that it frontends can check for updates later
                     modpack.projectID = modpackID;
                     modpack.platform = "cf";
@@ -2650,14 +2907,9 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
                       console.log("Modpack icon failed for " + id + ": " + e.message)
                     );
                     //remove temp folder
-                    exec("rm -r " + folder + "/temp");
-                    }).catch((e) => {
-                      // Anything thrown above would otherwise leave run()
-                      // waiting on a download that never reports back.
-                      console.log("Modpack install for server " + id + " failed: " + e.message);
-                      finishModpackDownload(id, [], download);
-                    });
-                  });
+                    tracedExec(id, "serverPack.removeTemp", "rm -r " + folder + "/temp", {}, () => {});
+                    }).catch(failInstall("mods.pipeline"));
+                  }, failInstall("serverPack.chmodManifest"));
                 } else {
                   // No manifest.json at all - a plain server pack, mods
                   // pre-bundled with nothing to download per-mod. Same
@@ -2666,16 +2918,19 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
                   // finishServerPackInstall.
                   finishServerPackInstall(id, folder, download);
                 }
-              }
+              },
+              failInstall("serverPack.copyContent")
             );
-          }
+          },
+          failInstall("serverPack.unzip")
         );
       }
-    );
+    ).catch(failInstall("serverPack.afterArchiveDownload"));
   } else {
     // A URL from neither host means nothing will be downloaded, so settle the
     // record immediately - run() waits on it before booting.
     console.log("Unrecognised modpack URL for server " + id + ": " + modpackURL);
+    diagnostics.traceInstall(id, "download.unrecognisedUrl", {});
     finishModpackDownload(id, [], download);
   }
 }
@@ -3075,4 +3330,6 @@ module.exports = {
   releaseManualModsHold,
   isModpackDownloadSettled,
   isModpackDownloadActive,
+  getModpackDownloadRecord,
+  getInstallTrace: diagnostics.getInstallTrace,
 };

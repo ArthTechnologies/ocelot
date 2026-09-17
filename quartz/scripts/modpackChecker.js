@@ -1,5 +1,7 @@
 const fs = require("fs");
-const { exec } = require("child_process");
+const os = require("os");
+const { exec, execFileSync } = require("child_process");
+const panelDiagnostics = require("./diagnostics.js");
 const utils = require("./utils.js");
 const readJSON = utils.readJSON;
 const writeJSON = utils.writeJSON;
@@ -192,6 +194,7 @@ function getProgress() {
 // and any old readers.
 function setSlotPhase(slotId, phase) {
   progress.phase = phase;
+  if (liveAttempt && liveAttempt.id === String(slotId)) liveAttempt.phase = phase;
   const idx = checkServerIds().indexOf(slotId);
   const current = idx !== -1 ? progress.currentPacks[idx] : null;
   if (current) current.phase = phase;
@@ -727,6 +730,268 @@ function waitForOnline(id, isSingleRecheck = false) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Rich single-recheck diagnostics
+// ---------------------------------------------------------------------------
+//
+// Only an on-demand single-pack recheck gathers any of this - the weekly sweep
+// stays lean. The goal is that a failed recheck explains itself. It didn't use
+// to: for weeks every server-pack install threw "exec is not defined" at its
+// unzip step, run.js's process-wide handler swallowed it, and all a check ever
+// reported was "didn't finish downloading within 6 minutes".
+//
+//   timeline       - a sample of the slot every 5s: archive bytes, temp/ and
+//                    mods/ contents, install settled?, last install step, load
+//   installTrace   - mc.js's step-by-step record of this install (curl
+//                    attempts with response headers, every exec with exit
+//                    code/output, extraction counts, where it settled or threw)
+//   slotSnapshot   - taken just before cleanup wipes the slot: file tree,
+//                    archive integrity (central directory), processes still
+//                    touching the slot, disk/inodes, memory, install record
+//   processErrors  - unhandled rejections / uncaught exceptions anywhere in the
+//                    panel during this attempt (the class of bug above)
+//   panelLog       - the panel's own console lines mentioning this slot
+//   summary        - a short read of all of the above, with a plain hint
+
+const TIMELINE_SAMPLE_MS = 5000;
+const MAX_TIMELINE_SAMPLES = 240; // 20 minutes
+const MAX_STORED_TIMELINE_SAMPLES = 120;
+
+// The single recheck in flight, if any - read mid-run by getLiveDiagnostics().
+let liveAttempt = null;
+
+function safe(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    return null;
+  }
+}
+
+function fileSize(p) {
+  return safe(() => fs.statSync(p).size);
+}
+
+function entryCount(dir) {
+  return safe(() => fs.readdirSync(dir).length);
+}
+
+function jarCount(dir) {
+  return safe(() => fs.readdirSync(dir).filter((f) => f.endsWith(".jar")).length);
+}
+
+function runQuiet(file, args, timeoutMs = 15000) {
+  try {
+    const output = execFileSync(file, args, { timeout: timeoutMs, maxBuffer: 20 * 1024 * 1024, encoding: "utf8" });
+    return { ok: true, output: panelDiagnostics.tail(output, 6000) };
+  } catch (e) {
+    return {
+      ok: false,
+      error: panelDiagnostics.tail(e.message, 1000),
+      output: panelDiagnostics.tail(e.stdout ? String(e.stdout) : null, 3000),
+      stderr: panelDiagnostics.tail(e.stderr ? String(e.stderr) : null, 2000),
+    };
+  }
+}
+
+function sampleSlot(id, attemptStartedAt) {
+  const folder = `servers/${id}`;
+  const archive = safe(() => mc().getArchiveDownloadProgress(id));
+  const dl = safe(() => mc().getDownloadProgress(id));
+  const trace = safe(() => mc().getInstallTrace(id));
+  const lastEvent = trace && trace.events.length ? trace.events[trace.events.length - 1] : null;
+  return {
+    t: Date.now() - attemptStartedAt,
+    phase: liveAttempt ? liveAttempt.phase : null,
+    serverState: safe(() => mc().getState(id)),
+    archive: archive ? { active: archive.active, bytes: archive.bytesDownloaded, totalBytes: archive.totalBytes } : null,
+    archiveFileSize: fileSize(`${folder}/modpack.zip`) ?? fileSize(`${folder}/modpack.mrpack`),
+    tempEntries: entryCount(`${folder}/temp`),
+    modsJars: jarCount(`${folder}/mods`),
+    perModDownloads: dl ? { total: dl.total, completed: dl.completed, failed: dl.failed, inFlight: dl.inFlight.length } : null,
+    installSettled: safe(() => mc().isModpackDownloadSettled(id)),
+    lastInstallStep: lastEvent ? lastEvent.step : null,
+    msSinceLastInstallStep: lastEvent ? Date.now() - lastEvent.at : null,
+    load1m: Math.round(os.loadavg()[0] * 100) / 100,
+    freeMemMB: Math.round(os.freemem() / 1048576),
+  };
+}
+
+function startLiveAttempt(id, pack, attemptStartedAt) {
+  const attempt = {
+    id: String(id),
+    pack: { platform: pack.platform, projectId: pack.projectId, name: pack.name, gameVersion: pack.gameVersion },
+    startedAt: attemptStartedAt,
+    phase: "preparing",
+    timeline: [],
+  };
+  liveAttempt = attempt;
+  const take = () => {
+    if (attempt.timeline.length < MAX_TIMELINE_SAMPLES) attempt.timeline.push(sampleSlot(id, attemptStartedAt));
+  };
+  take();
+  attempt.timer = setInterval(take, TIMELINE_SAMPLE_MS);
+  return attempt;
+}
+
+// Keeps the stored copy bounded while always keeping the first and last
+// samples - the start and the moment the check gave up are what matter most.
+function downsample(samples, max) {
+  if (samples.length <= max) return samples;
+  const step = (samples.length - 1) / (max - 1);
+  return Array.from({ length: max }, (_, i) => samples[Math.round(i * step)]);
+}
+
+function listTreeBounded(root, maxDepth = 3, maxEntries = 300) {
+  const entries = [];
+  let truncated = false;
+  (function walk(dir, depth) {
+    if (depth > maxDepth || truncated) return;
+    let children;
+    try {
+      children = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      return;
+    }
+    for (const child of children) {
+      if (entries.length >= maxEntries) {
+        truncated = true;
+        return;
+      }
+      const full = `${dir}/${child.name}`;
+      const rel = full.slice(root.length + 1);
+      if (child.isDirectory()) {
+        entries.push({ path: rel + "/", type: "dir", entries: entryCount(full) });
+        // Huge and never where an install problem shows up.
+        if (!["libraries", "world", "versions", "config"].includes(child.name)) walk(full, depth + 1);
+      } else {
+        const st = safe(() => fs.statSync(full));
+        entries.push({ path: rel, type: "file", size: st ? st.size : null, modifiedAt: st ? st.mtime : null });
+      }
+    }
+  })(root, 1);
+  return { root, truncated, entries };
+}
+
+function takeSlotSnapshot(id) {
+  const folder = `servers/${id}`;
+  const archivePath = [`${folder}/modpack.zip`, `${folder}/modpack.mrpack`].find((p) => fs.existsSync(p)) || null;
+  const ps = runQuiet("ps", ["-eo", "pid,ppid,etimes,stat,pcpu,rss,args"]);
+  if (ps.ok) {
+    const lines = ps.output.split("\n");
+    ps.output = [lines[0], ...lines.slice(1).filter((l) => l.includes(folder))].join("\n");
+  }
+  const unzipVersion = runQuiet("unzip", ["-v"], 5000);
+  return {
+    takenAt: Date.now(),
+    installRecord: safe(() => mc().getModpackDownloadRecord(id)),
+    serverState: safe(() => mc().getState(id)),
+    fileTree: listTreeBounded(folder),
+    archive: archivePath
+      ? {
+          path: archivePath,
+          size: fileSize(archivePath),
+          // Reads only the central directory, so a truncated or corrupt
+          // archive fails here in milliseconds without extracting anything.
+          centralDirectory: runQuiet("unzip", ["-Z", "-t", archivePath], 20000),
+        }
+      : null,
+    unzipBinary: { ok: unzipVersion.ok, firstLine: unzipVersion.output ? unzipVersion.output.split("\n")[0] : unzipVersion.error },
+    processesTouchingSlot: ps,
+    disk: runQuiet("df", ["-Pk", "servers"], 5000),
+    inodes: runQuiet("df", ["-Pi", "servers"], 5000),
+    system: {
+      loadavg: os.loadavg().map((n) => Math.round(n * 100) / 100),
+      freeMemMB: Math.round(os.freemem() / 1048576),
+      totalMemMB: Math.round(os.totalmem() / 1048576),
+      cpus: os.cpus().length,
+      uptimeSec: Math.round(os.uptime()),
+      panelRssMB: Math.round(process.memoryUsage().rss / 1048576),
+      nodeVersion: process.version,
+    },
+  };
+}
+
+function summarize({ outcome, installTrace, processErrors, slotSnapshot, timeline }) {
+  const events = installTrace ? installTrace.events : [];
+  const last = events.length ? events[events.length - 1] : null;
+  // tracedExec records a callback throw and then (via failInstall) the install
+  // failing because of it - count that once.
+  const installThrew = events.filter((e) => e.step === "install.threw");
+  const threw = installThrew.length ? installThrew : events.filter((e) => e.step.endsWith(".callbackThrew"));
+  const archiveEnds = events.filter((e) => e.step === "archive.attempt.end");
+  const lastArchive = archiveEnds.length ? archiveEnds[archiveEnds.length - 1] : null;
+  const timedSteps = events.filter((e) => e.step.endsWith(".end") && typeof e.durationMs === "number");
+  const slowest = timedSteps.sort((a, b) => b.durationMs - a.durationMs)[0] || null;
+  const settled = slotSnapshot && slotSnapshot.installRecord ? slotSnapshot.installRecord.done : null;
+  const quietForMs = last ? slotSnapshot.takenAt - last.at : null;
+  const lastSample = timeline.length ? timeline[timeline.length - 1] : null;
+
+  let hint;
+  if (threw.length) {
+    hint = `The install pipeline threw during ${threw[0].during || threw[0].step}: ${threw[0].message}`;
+  } else if (processErrors.length) {
+    hint = `The panel logged ${processErrors.length} unhandled error(s) during this attempt - first: ${processErrors[0].message}`;
+  } else if (lastArchive && lastArchive.sizeMatchesContentLength === false) {
+    hint = `The archive download was incomplete: ${lastArchive.fileSize} of ${lastArchive.contentLength} bytes (curl ${lastArchive.curlOk ? "exited cleanly" : "failed: " + lastArchive.errorMessage}).`;
+  } else if (settled === false && last) {
+    hint = last.step.endsWith(".start")
+      ? `The install is stuck inside ${last.step.replace(/\.start$/, "")} - no result after ${quietForMs}ms.`
+      : `The install stopped making progress after "${last.step}" - nothing further for ${quietForMs}ms and it never settled.`;
+  } else if (settled && lastSample && lastSample.modsJars === 0) {
+    hint = "The install settled, but mods/ is empty - extraction or copying didn't produce any jars.";
+  } else if (outcome.status === "passed") {
+    hint = "Passed.";
+  } else {
+    hint = `Install ${settled ? "settled" : "state unknown"}; the failure came later: ${outcome.reason}`;
+  }
+
+  return {
+    hint,
+    installSettled: settled,
+    lastInstallStep: last ? last.step : null,
+    msSinceLastInstallStep: quietForMs,
+    exceptions: threw.map((e) => ({ during: e.during || e.step, message: e.message })),
+    processErrorCount: processErrors.length,
+    archive: lastArchive
+      ? {
+          attempts: archiveEnds.length,
+          fileSize: lastArchive.fileSize,
+          contentLength: lastArchive.contentLength,
+          complete: lastArchive.sizeMatchesContentLength,
+          avgBytesPerSec: lastArchive.avgBytesPerSec,
+          durationMs: lastArchive.durationMs,
+          httpStatuses: (lastArchive.responseHops || []).map((h) => h.status),
+        }
+      : null,
+    slowestStep: slowest ? { step: slowest.step.replace(/\.end$/, ""), durationMs: slowest.durationMs } : null,
+    archiveIntegrity:
+      slotSnapshot && slotSnapshot.archive
+        ? slotSnapshot.archive.centralDirectory.ok
+          ? slotSnapshot.archive.centralDirectory.output.trim().split("\n").pop()
+          : `unreadable: ${slotSnapshot.archive.centralDirectory.error}`
+        : null,
+  };
+}
+
+// What a single recheck in flight looks like right now - backs
+// GET /agent/modpack/checkOne/progress.
+function getLiveDiagnostics() {
+  const attempt = liveAttempt;
+  if (!attempt) return null;
+  const trace = safe(() => mc().getInstallTrace(attempt.id));
+  return {
+    slotId: attempt.id,
+    pack: attempt.pack,
+    phase: attempt.phase,
+    elapsedMs: Date.now() - attempt.startedAt,
+    latestSample: sampleSlot(attempt.id, attempt.startedAt),
+    timeline: attempt.timeline.slice(-30),
+    installTrace: trace ? { ...trace, events: trace.events.slice(-60) } : null,
+    processErrors: panelDiagnostics.getProcessErrorsSince(attempt.startedAt),
+  };
+}
+
 // One install-and-boot attempt. Always leaves the slot killed and empty, so
 // the next attempt (or pack) starts from nothing.
 async function runAttempt(pack, id, isSingleRecheck = false) {
@@ -744,6 +1009,7 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
   };
   // Phase boundaries, only used to build `diagnostics.timings` below.
   const phaseAt = { prepareStartedAt: attemptStartedAt };
+  const live = isSingleRecheck ? startLiveAttempt(id, pack, attemptStartedAt) : null;
 
   try {
     await prepareSlot(id, pack, isSingleRecheck);
@@ -849,7 +1115,19 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
     } catch (e) {
       /* leave null */
     }
+    // Slot snapshot and final sample first - both must see the slot exactly as
+    // the check left it, before cleanup below kills and wipes it.
+    const slotSnapshot = takeSlotSnapshot(id);
+    if (live) {
+      clearInterval(live.timer);
+      live.timeline.push(sampleSlot(id, attemptStartedAt));
+    }
+    const timeline = live ? live.timeline : [];
+    const installTrace = safe(() => mc().getInstallTrace(id));
+    const processErrors = panelDiagnostics.getProcessErrorsSince(attemptStartedAt);
+    const panelLog = panelDiagnostics.getConsoleLinesSince(attemptStartedAt, [String(id)], 300);
     diagnostics = {
+      summary: summarize({ outcome, installTrace, processErrors, slotSnapshot, timeline }),
       timings: {
         prepareMs: (phaseAt.downloadStartedAt || Date.now()) - phaseAt.prepareStartedAt,
         downloadMs: phaseAt.downloadSettledAt
@@ -871,6 +1149,11 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
       archiveDownloadProgress,
       lastExit,
       looksLikeOOM: looksLikeOOMKill(lastExit),
+      installTrace,
+      timeline: downsample(timeline, MAX_STORED_TIMELINE_SAMPLES),
+      slotSnapshot,
+      processErrors,
+      panelLog,
     };
   }
 
@@ -901,6 +1184,8 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
   // than guessing a fixed settle - see waitForPortFree.
   await waitForPortFree(id);
   await removeFolder(`servers/${id}`);
+
+  if (live && liveAttempt === live) liveAttempt = null;
 
   return { outcome, mods, consoleTail, diagnostics, durationMs: Date.now() - attemptStartedAt };
 }
@@ -1220,4 +1505,5 @@ module.exports = {
   FORGE_GAME_VERSIONS,
   getForgeOnlyModpacks,
   isForgeOnlyModpack,
+  getLiveDiagnostics,
 };

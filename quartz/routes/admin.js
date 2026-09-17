@@ -47,6 +47,11 @@ router.get("/modpack-checks", (req, res) => {
     // useful answer during one.
     res.json({
       ...data,
+      // Single-recheck diagnostics are for /agent/modpack/checks's one-pack
+      // lookup - the dashboard modal never renders them.
+      results: Array.isArray(data.results)
+        ? data.results.map((r) => ({ ...r, diagnostics: undefined, attemptHistory: undefined }))
+        : data.results,
       running: modpackChecker.isRunning(),
       progress: modpackChecker.getProgress(),
       forgeGameVersions: modpackChecker.FORGE_GAME_VERSIONS,

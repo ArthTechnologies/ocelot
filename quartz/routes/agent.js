@@ -1288,7 +1288,11 @@ router.get("/modpack/checks", (req, res) => {
   if (gameVersion) results = results.filter((r) => r.gameVersion === gameVersion);
 
   const totalMatched = results.length;
-  results = results.slice(0, limit).map((r) => (wantsOnePack ? r : { ...r, consoleTail: undefined }));
+  // A single recheck's `diagnostics` can run to hundreds of KB (install trace,
+  // timeline, slot snapshot) - only the one-pack lookup carries it.
+  results = results
+    .slice(0, limit)
+    .map((r) => (wantsOnePack ? r : { ...r, consoleTail: undefined, diagnostics: undefined, attemptHistory: undefined }));
 
   res.json({
     lastRun: data.lastRun || null,
@@ -1364,7 +1368,14 @@ router.get("/modpack/checkOne", (req, res) => {
 router.get("/modpack/checkOne/progress", (req, res) => {
   const modpackChecker = require("../scripts/modpackChecker.js");
   const running = modpackChecker.isRunning();
-  res.json({ running, progress: running ? modpackChecker.getProgress() : null });
+  res.json({
+    running,
+    progress: running ? modpackChecker.getProgress() : null,
+    // Mid-run view of a single recheck: current phase, a fresh sample of the
+    // slot, the recent timeline, the tail of the install trace and any
+    // unhandled errors so far. null for a weekly sweep or when idle.
+    live: running ? modpackChecker.getLiveDiagnostics() : null,
+  });
 });
 
 // ---------------------------------------------------------------------------
