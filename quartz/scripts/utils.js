@@ -277,23 +277,42 @@ async function enforceSubscription(entry) {
   let isActiveSubscription = false;
   let latestEndDate = 0;
   let latestStartDate = 0;
+  // Stripe timestamps (and everything in subscriptions.json) are unix
+  // SECONDS. These were compared against Date.now() milliseconds, so the
+  // 24-hour "just started" check never fired and the 7-day grace period below
+  // was always already over - a cancelled server was binned on the first sweep.
   for (const sub of entry.subscriptions) {
     if (sub.status == "active" || sub.status == "trialing") {
       isActiveSubscription = true;
       break;
     }
-    if (sub.ended_at > latestEndDate) latestEndDate = sub.ended_at;
+    // No ended_at yet (past_due, unpaid): the period end is the nearest thing
+    // to when it lapsed - the same date info.js counts its reset date from.
+    const endedAt = sub.ended_at || sub.current_period_end || 0;
+    if (endedAt > latestEndDate) latestEndDate = endedAt;
     if (sub.start_date > latestStartDate) latestStartDate = sub.start_date;
   }
 
   // If the latest start date was within the past 24 hours, treat it as active:
   // subscriptions.json may simply not have caught up yet.
-  if (latestStartDate > Date.now() - 1000 * 60 * 60 * 24) {
+  if (latestStartDate * 1000 > Date.now() - 1000 * 60 * 60 * 24) {
     isActiveSubscription = true;
   }
 
   if (isActiveSubscription) {
     console.log("Server " + entry.serverId + " has an active subscription.");
+    return;
+  }
+
+  // Covered by a free slot instead - see scripts/freeSlots.js. Lazy requires:
+  // both modules import from this one.
+  const ownerName = entry.owner.replace(/\.json$/, "");
+  const groupFiles = require("./accountLinking.js").getLinkedAccountFiles(
+    ownerName,
+    readJSON(`accounts/${entry.owner}`)
+  );
+  if (require("./freeSlots.js").freeSlotCoveredServers(groupFiles).has(String(entry.serverId))) {
+    console.log("Server " + entry.serverId + " is covered by a free slot.");
     return;
   }
 
@@ -305,7 +324,7 @@ async function enforceSubscription(entry) {
     console.log("Server " + entry.serverId + " stopped.");
   });
 
-  const timeToTrash = Date.now() - latestEndDate > 1000 * 60 * 60 * 24 * 7;
+  const timeToTrash = Date.now() - latestEndDate * 1000 > 1000 * 60 * 60 * 24 * 7;
   let newOwner = false;
   if (fs.existsSync(`servers/${entry.serverId}/server.json`)) {
     newOwner =

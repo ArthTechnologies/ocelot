@@ -13,6 +13,7 @@ const stripeKey = config.stripeKey;
 const stripe = require("stripe")(stripeKey);
 const security = require("../scripts/security/rce.js");
 const commands = require("../scripts/commands.js");
+const { freeSlotCoveredServers } = require("../scripts/freeSlots.js");
 
 // server.allowedAccounts is a comma-separated string of accountIds
 // (see /server/:id/allowAccount).
@@ -100,6 +101,8 @@ router.get(`/servers`, function (req, res) {
       mode === "provider"
         ? getLinkedAccountFiles(email, account)
         : [`${email}.json`];
+    // Servers this group's free slots pay for - they count as subscribed below.
+    const freeSlotServers = mode === "provider" ? freeSlotCoveredServers(linkedOwners) : new Set();
 
     for (let i in account.servers) {
                 const serverId = account.servers[i];
@@ -148,10 +151,14 @@ router.get(`/servers`, function (req, res) {
           console.log("Error parsing subscriptions.json: " + e);
         }
 
-        console.log("hasValidSubscription: " + hasValidSubscription);
-        if (latestStartDate > 0 && latestStartDate > Date.now() - 86400000) {
+        // start_date is unix seconds, like every Stripe timestamp.
+        if (latestStartDate > 0 && latestStartDate * 1000 > Date.now() - 86400000) {
           hasValidSubscription = true;
         }
+        if (!hasValidSubscription && freeSlotServers.has(serverId.split(":")[0])) {
+          hasValidSubscription = true;
+        }
+        console.log("hasValidSubscription: " + hasValidSubscription);
       }
 
       if (serverId.includes(":freed")) {
