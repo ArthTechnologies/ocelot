@@ -103,6 +103,7 @@ function resolveAccount(accountSelector) {
 }
 
 const ACTIONS = {
+  "server.changeVersion": require("./serverVersionAction.js").createVersionAction(mc),
   // ---------------------------------------------------------------------
   // Server lifecycle
   // ---------------------------------------------------------------------

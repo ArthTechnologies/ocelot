@@ -704,3 +704,9 @@ node build
 - Main Wiki: Check GitHub wiki for API documentation
 - Next Branch: Development happens on `next` branch, not `main`
 - Contributing: See README files in each project for contribution guidelines
+
+### Mycelium version changes through Vega
+
+`server.changeVersion` is an approval-only action in `scripts/agentActions.js`, discovered by Vega's existing `list_hosting_actions` and queued through `propose_hosting_action`; it is intentionally absent from direct low-risk MCP tools. Supply `serverId`, target Minecraft `version`, and the inspected `expectedSoftware` and `expectedVersion`; execution rechecks the stopped state, original config, local JAR availability, and known world-format downgrade risks. The action uses the same Java selection as the panel version route and archives the old configuration and runtime files under `version-changes/`, leaving worlds and mods untouched and the server stopped. It does not perform the Paper world migration: complete that separately before requesting `server.verifyBoot`, and never treat a successful config change as a successful boot or ticket resolution.
+
+Focused regression check: `node --test quartz/tests/serverVersionAction.node.cjs` from the repository root.
