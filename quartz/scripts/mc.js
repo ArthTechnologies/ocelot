@@ -1902,6 +1902,24 @@ function tracedExec(id, step, command, options, callback, onThrow) {
   });
 }
 
+// Copies everything inside `src` into `dest`, merging into existing folders -
+// what `cp -r src/* dest/` did, minus the shell. The source here is a folder
+// named by whoever built the modpack zip ("Cursed Walking - 1.20.1 -
+// v3.3(patch) Server Pack"), and interpolating that into a shell string both
+// broke on ordinary punctuation (/bin/sh: Syntax error: "(" unexpected - the
+// copy failed and the pack booted with an empty mods/ folder) and would have
+// run anything a hostile pack put in a folder name. Like the glob, dotfiles at
+// the top level are skipped.
+function copyDirContents(src, dest) {
+  let copied = 0;
+  for (const name of fs.readdirSync(src)) {
+    if (name.startsWith(".")) continue;
+    fs.cpSync(src + "/" + name, dest + "/" + name, { recursive: true, force: true });
+    copied++;
+  }
+  return copied;
+}
+
 // Same treatment as downloadModFileWithRetry, but for the modpack archive
 // itself (.zip/.mrpack) rather than a single mod jar. Unlike per-mod
 // downloads, this one previously went through files.downloadAsync, which has
@@ -2729,12 +2747,24 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
               overridesFolder,
               sourceTop: topEntries(folder + overridesFolder, 40),
             });
-            tracedExec(
-              id,
-              "serverPack.copyContent",
-              "cp -r " + folder + overridesFolder + "/* " + folder + "/",
-              {},
-              (error, stdout, stderr) => {
+            // Native copy, not a shell - see copyDirContents.
+            const copyStartedAt = Date.now();
+            diagnostics.traceInstall(id, "serverPack.copyContent.start", { from: folder + overridesFolder, to: folder });
+            let copyError = null;
+            let copiedEntries = 0;
+            try {
+              copiedEntries = copyDirContents(folder + overridesFolder, folder);
+            } catch (e) {
+              copyError = e;
+              console.log("Copying server pack contents failed for " + id + ": " + e.message);
+            }
+            diagnostics.traceInstall(id, "serverPack.copyContent.end", {
+              durationMs: Date.now() - copyStartedAt,
+              ok: !copyError,
+              copiedEntries,
+              errorMessage: copyError ? diagnostics.tail(copyError.message, 1000) : null,
+            });
+            (() => {
                 let modsJarCount = null;
                 try {
                   modsJarCount = fs.readdirSync(folder + "/mods").filter((f) => f.endsWith(".jar")).length;
@@ -2918,9 +2948,7 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
                   // finishServerPackInstall.
                   finishServerPackInstall(id, folder, download);
                 }
-              },
-              failInstall("serverPack.copyContent")
-            );
+            })();
           },
           failInstall("serverPack.unzip")
         );
