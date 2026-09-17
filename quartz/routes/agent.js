@@ -1623,10 +1623,13 @@ router.get("/catalog", (req, res) => {
 // "restart server 50001" and "restart server 50001, which is live with eight
 // players on it" are different decisions.
 //
-// Deliberately NOT an MCP tool. An MCP client is a model deciding on its own
-// what to call; a write belongs behind a person. vega's MCP server can only
-// record a proposal for a human to approve, and the approval - a human
-// pressing a button in vega - is what reaches /run.
+// Deliberately NOT MCP tools, with one carve-out. An MCP client is a model
+// deciding on its own what to call; a write belongs behind a person. vega's
+// MCP server can only record a proposal for a human to approve, and the
+// approval - a human pressing a button in vega - is what reaches /run. Verbs
+// marked lowRisk in scripts/agentActions.js (currently only server.start) are
+// the exception: routes/mcp.js exposes them as tools that go through the same
+// agentActions.runAction() this route uses.
 
 // GET /agent/actions
 // Every verb this node will accept, with what each one does and needs.
@@ -1670,46 +1673,9 @@ router.post("/actions/:verb/preflight", async (req, res) => {
 // target that changed between the approval and the click (server started,
 // account already reset) stops here rather than acting on a stale picture.
 router.post("/actions/:verb/run", async (req, res) => {
-  const action = agentActions.get(req.params.verb);
-  if (!action) {
-    return res.status(404).json({ error: `No such action "${req.params.verb}".`, reason: "unknown_action" });
-  }
-
-  const args = req.body || {};
-  const missing = agentActions.missingParams(action, args);
-  if (missing.length) {
-    return res.status(400).json({ error: `Missing required parameter(s): ${missing.join(", ")}`, reason: "missing_params" });
-  }
-
-  let preflight;
-  try {
-    preflight = await action.preflight(args);
-  } catch (err) {
-    console.error(`[agent] preflight for ${req.params.verb} threw:`, err);
-    return res.status(500).json({ error: "The preflight check itself failed, so nothing was run.", reason: "preflight_error" });
-  }
-
-  if (!preflight.ok) {
-    return res.status(409).json({
-      error: preflight.reason,
-      reason: "preflight_refused",
-      verb: req.params.verb,
-      ran: false,
-    });
-  }
-
-  // Writes are worth a record whoever made them, including loopback callers -
-  // unlike the read audit above, which skips local traffic.
   const who = req.agentCaller && req.agentCaller.accountFile ? req.agentCaller.accountFile : "local";
-  console.log(`[agent] ACTION ${req.params.verb} by ${who} args=${JSON.stringify(args)}`);
-
-  try {
-    const result = await action.execute(args);
-    return res.json({ verb: req.params.verb, title: action.title, ran: true, preflight, ...result });
-  } catch (err) {
-    console.error(`[agent] action ${req.params.verb} threw:`, err);
-    return res.status(500).json({ error: "The action failed while running.", reason: "execute_error", ran: true, done: false });
-  }
+  const { status, body } = await agentActions.runAction(req.params.verb, req.body, who);
+  return res.status(status).json(body);
 });
 
 module.exports = router;

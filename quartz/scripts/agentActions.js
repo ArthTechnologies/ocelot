@@ -23,9 +23,14 @@ const bootCheck = require("./bootCheck.js");
 //      sense in the current state. A caller can therefore show a human the
 //      real consequence before anything happens - which is the whole design
 //      of vega's approval queue on the other side.
-//   3. Nothing here is autonomous. vega's MCP server cannot reach these
-//      routes; it can only record a proposal for a human to approve, and the
-//      approval is what calls this.
+//   3. Almost nothing here is autonomous. vega's MCP server cannot reach
+//      these routes; it can only record a proposal for a human to approve,
+//      and the approval is what calls this. The one exception is a verb
+//      marked lowRisk: true, which routes/mcp.js also exposes as an MCP tool
+//      an agent may call directly (still preflighted, still audit-logged).
+//      That flag is for operations whose worst case is trivially undone and
+//      touches no customer data - starting a stopped server qualifies,
+//      stopping or restarting one (players get disconnected) does not.
 //
 // Verbs are deliberately narrow and reversible-ish. Deleting a server,
 // deleting a backup, or anything that destroys customer data on one HTTP call
@@ -39,6 +44,13 @@ function refuse(reason) {
 
 function serverExists(id) {
   return fs.existsSync(`servers/${id}/server.json`);
+}
+
+// mc.getState() returns strings - "false", "starting", "installing", "true",
+// "stopping" - so a bare truthiness check reads a stopped server as running.
+function isStopped(id) {
+  const state = mc.getState(id);
+  return !state || state === "false";
 }
 
 /** Loader caches that survive a software switch and break the next install. */
@@ -101,7 +113,7 @@ const ACTIONS = {
     params: { serverId: "The numeric server id." },
     preflight({ serverId }) {
       if (!serverExists(serverId)) return refuse(`No server ${serverId} exists on this node.`);
-      const running = mc.getState(serverId);
+      const running = !isStopped(serverId);
       return {
         ok: true,
         currentState: running ? "running" : "stopped",
@@ -123,11 +135,20 @@ const ACTIONS = {
 
   "server.start": {
     title: "Start a server",
-    description: "Start a stopped server.",
+    description:
+      "Start a stopped server. Refuses if it is already running, starting, installing or stopping, so it never interrupts anything. Only asks the server to start - use server.verifyBoot or poll get_server_state/scan_server_log to see whether it actually came up.",
     params: { serverId: "The numeric server id." },
+    // Starting a stopped server disconnects nobody and touches no files the
+    // server wouldn't touch on any normal boot, and a stop undoes it - so an
+    // agent may call this directly over MCP without a vega approval.
+    lowRisk: true,
+    mcpName: "start_server",
     preflight({ serverId }) {
+      if (!/^\d+$/.test(String(serverId))) return refuse(`"${serverId}" is not a numeric server id.`);
       if (!serverExists(serverId)) return refuse(`No server ${serverId} exists on this node.`);
-      if (mc.getState(serverId)) return refuse(`Server ${serverId} is already running.`);
+      if (!isStopped(serverId)) {
+        return refuse(`Server ${serverId} is already "${mc.getState(serverId)}", not stopped - nothing to start.`);
+      }
       return { ok: true, currentState: "stopped", effect: `Server ${serverId} will start.`, reversible: true };
     },
     execute({ serverId }) {
@@ -142,7 +163,7 @@ const ACTIONS = {
     params: { serverId: "The numeric server id." },
     preflight({ serverId }) {
       if (!serverExists(serverId)) return refuse(`No server ${serverId} exists on this node.`);
-      if (!mc.getState(serverId)) return refuse(`Server ${serverId} is already stopped.`);
+      if (isStopped(serverId)) return refuse(`Server ${serverId} is already stopped.`);
       return {
         ok: true,
         currentState: "running",
@@ -320,7 +341,7 @@ const ACTIONS = {
       if (!serverExists(serverId)) return refuse(`No server ${serverId} exists on this node.`);
       const paths = loaderArtifactPaths(serverId);
       if (paths.length === 0) return refuse(`Server ${serverId} has no loader cache directories to clear.`);
-      if (mc.getState(serverId)) {
+      if (!isStopped(serverId)) {
         return refuse(`Server ${serverId} is running. Stop it first — deleting these directories under a live server corrupts the run.`);
       }
       return {
@@ -429,6 +450,7 @@ function descriptors() {
     verb,
     title: action.title,
     description: action.description,
+    lowRisk: !!action.lowRisk,
     params: Object.entries(action.params || {}).map(([key, description]) => ({ key, description, required: true })),
   }));
 }
@@ -445,4 +467,54 @@ function missingParams(action, args) {
   });
 }
 
-module.exports = { ACTIONS, descriptors, get, missingParams };
+/** Verbs an agent may run directly over MCP, without a human approval. */
+function lowRiskActions() {
+  return Object.entries(ACTIONS)
+    .filter(([, action]) => action.lowRisk)
+    .map(([verb, action]) => ({ verb, action }));
+}
+
+/**
+ * Validate, preflight, audit-log and execute one verb. Shared by
+ * POST /agent/actions/:verb/run and routes/mcp.js's low-risk action tools so
+ * the two paths can't disagree about what gets refused or recorded.
+ * Resolves to { status, body } - an HTTP status and a JSON body.
+ */
+async function runAction(verb, args, who) {
+  const action = get(verb);
+  if (!action) {
+    return { status: 404, body: { error: `No such action "${verb}".`, reason: "unknown_action" } };
+  }
+
+  args = args || {};
+  const missing = missingParams(action, args);
+  if (missing.length) {
+    return { status: 400, body: { error: `Missing required parameter(s): ${missing.join(", ")}`, reason: "missing_params" } };
+  }
+
+  let preflight;
+  try {
+    preflight = await action.preflight(args);
+  } catch (err) {
+    console.error(`[agent] preflight for ${verb} threw:`, err);
+    return { status: 500, body: { error: "The preflight check itself failed, so nothing was run.", reason: "preflight_error" } };
+  }
+
+  if (!preflight.ok) {
+    return { status: 409, body: { error: preflight.reason, reason: "preflight_refused", verb, ran: false } };
+  }
+
+  // Writes are worth a record whoever made them, including loopback callers -
+  // unlike the read audit in routes/agent.js, which skips local traffic.
+  console.log(`[agent] ACTION ${verb} by ${who || "local"} args=${JSON.stringify(args)}`);
+
+  try {
+    const result = await action.execute(args);
+    return { status: 200, body: { verb, title: action.title, ran: true, preflight, ...result } };
+  } catch (err) {
+    console.error(`[agent] action ${verb} threw:`, err);
+    return { status: 500, body: { error: "The action failed while running.", reason: "execute_error", ran: true, done: false } };
+  }
+}
+
+module.exports = { ACTIONS, descriptors, get, missingParams, lowRiskActions, runAction };

@@ -24,6 +24,11 @@ const pkg = require("../package.json");
 // needing admin username/token headers. There is no new trust boundary here,
 // and the tools stay read-only for the same reason /agent's do - admin
 // credentials prove who is asking, not that writes are safe to grant remotely.
+//
+// The one exception is a verb scripts/agentActions.js marks lowRisk (currently
+// only server.start, as start_server). Those become tools that call
+// agentActions.runAction() - the same preflight, refusal and ACTION audit line
+// POST /agent/actions/:verb/run goes through - with no vega approval in front.
 
 // The tool list itself lives in scripts/agentCatalog.js so that routes/agent.js
 // can serve the same descriptions at GET /agent/catalog without either file
@@ -31,6 +36,29 @@ const pkg = require("../package.json");
 const catalog = require("../scripts/agentCatalog.js");
 const TOOLS = catalog.TOOLS;
 const TOOLS_BY_NAME = catalog.TOOLS_BY_NAME;
+const agentActions = require("../scripts/agentActions.js");
+
+// Low-risk action verbs as MCP tools. Every current verb takes only string
+// params, so the schema is derived from the verb's own params list.
+const ACTION_TOOLS = agentActions.lowRiskActions().map(({ verb, action }) => ({
+  verb,
+  name: action.mcpName,
+  title: action.title,
+  description: `${action.description}\n\nThis is a write: it changes the panel. It is preflighted first and refuses (as a tool error) rather than acting on a target in the wrong state.`,
+  inputSchema: {
+    type: "object",
+    properties: Object.fromEntries(
+      Object.entries(action.params || {}).map(([key, description]) => [key, { type: "string", description }])
+    ),
+    required: Object.keys(action.params || {}),
+  },
+}));
+const ACTION_TOOLS_BY_NAME = new Map(ACTION_TOOLS.map((tool) => [tool.name, tool]));
+for (const tool of ACTION_TOOLS) {
+  if (!tool.name || TOOLS_BY_NAME.has(tool.name)) {
+    throw new Error(`[mcp] low-risk action ${tool.verb} needs a unique mcpName in scripts/agentActions.js`);
+  }
+}
 
 // Splits a tool's arguments into the path substitutions its route asks for and
 // the query params everything else becomes. Values are stringified because the
@@ -201,7 +229,8 @@ function buildServer(sourceReq) {
         "Read-only access to this Arth Panel (Quartz) node: customer accounts and their Stripe subscriptions, " +
         "Minecraft server state, console output, config, on-disk files and logs, modpack install progress, node " +
         "capacity and FTP status. Built for answering support questions - why a server won't start, whether a " +
-        "customer is paying, what is actually on disk. Nothing here can change the panel. Account lookups accept " +
+        "customer is paying, what is actually on disk. Nothing here can change the panel except start_server, " +
+        "which starts a stopped server and refuses if it is already running. Account lookups accept " +
         "an email, an internal account id, or an account file stem; note that subscriptions and server ownership " +
         "resolve across every account sharing a billing email, so check get_linked_accounts before concluding a " +
         "customer doesn't own or pay for something.",
@@ -215,10 +244,37 @@ function buildServer(sourceReq) {
       description: tool.description,
       inputSchema: tool.inputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    })),
+    })).concat(
+      ACTION_TOOLS.map((tool) => ({
+        name: tool.name,
+        title: tool.title,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      }))
+    ),
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const actionTool = ACTION_TOOLS_BY_NAME.get(request.params.name);
+    if (actionTool) {
+      const raw = request.params.arguments;
+      const provided = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+      // Only the verb's declared params, stringified the way the REST body
+      // would arrive, so a stray argument can't reach execute().
+      const args = {};
+      for (const key of Object.keys(actionTool.inputSchema.properties)) {
+        const value = provided[key];
+        if (value === undefined || value === null) continue;
+        if (typeof value === "object") return textResult(`Argument "${key}" must be a single value`, true);
+        args[key] = String(value);
+      }
+      const caller = sourceReq.agentCaller;
+      const who = `${caller && caller.accountFile ? caller.accountFile : "local"} via mcp`;
+      const { status, body } = await agentActions.runAction(actionTool.verb, args, who);
+      return textResult(JSON.stringify(body, null, 2), status >= 400);
+    }
+
     const tool = TOOLS_BY_NAME.get(request.params.name);
     if (!tool) return textResult(`No such tool: ${request.params.name}`, true);
 
@@ -285,10 +341,11 @@ router.all("/", (req, res) => {
 // /catalog answers "what tools exist", which an MCP client already gets from
 // tools/list - a tool that returns the tool list is a loop nobody needs.
 //
-// /actions lists what this node can be asked to CHANGE, and none of that is
-// reachable from MCP on purpose: an MCP client is a model deciding for itself
+// /actions lists what this node can be asked to CHANGE, and almost none of that
+// is reachable from MCP on purpose: an MCP client is a model deciding for itself
 // what to call, and a write belongs behind a person. vega's MCP server can
 // only record a proposal; a human approving it is what calls /actions/:verb/run.
+// Low-risk verbs are the exception, and are exposed as ACTION_TOOLS above.
 const NOT_TOOLS = new Set(["/catalog", "/actions"]);
 
 (function checkToolsMatchRoutes() {
