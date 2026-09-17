@@ -1793,7 +1793,7 @@ function downloadModFileWithRetry(destPath, url, attempt = 1) {
 // mods extracted" with no indication the download itself was the problem.
 // The timeout is longer than the per-mod one since these archives (server
 // packs especially) can run into the hundreds of MB.
-function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1) {
+function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1, extraHeaderArgs = []) {
   const MAX_ATTEMPTS = 3;
   const BACKOFF_MS = [2000, 6000];
   // Some server packs (Better MC-style megapacks especially) run close to
@@ -1836,7 +1836,10 @@ function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1) {
     }, POLL_MS);
 
     security
-      .curlDownloadFile(url, destPath, { maxTimeSec: MAX_TIME_SEC, extraArgs: ["-D", headerPath] })
+      .curlDownloadFile(url, destPath, {
+        maxTimeSec: MAX_TIME_SEC,
+        extraArgs: ["-D", headerPath, ...extraHeaderArgs],
+      })
       .then(
         () => downloadModpackArchiveFinish(null),
         (error) => downloadModpackArchiveFinish(error)
@@ -1867,7 +1870,7 @@ function downloadModpackArchiveWithRetry(id, destPath, url, attempt = 1) {
             ` - retrying in ${delay}ms (attempt ${attempt + 1}/${MAX_ATTEMPTS}).`
         );
         setTimeout(() => {
-          downloadModpackArchiveWithRetry(id, destPath, url, attempt + 1).then(resolve);
+          downloadModpackArchiveWithRetry(id, destPath, url, attempt + 1, extraHeaderArgs).then(resolve);
         }, delay);
         return;
       }
@@ -2384,8 +2387,15 @@ function downloadModpack(id, modpackURL, modpackID, versionID, concurrency = Inf
     //curseforge download URLs are usually from 'forgecdn.net', so we check for 'forge' instead of 'curseforge'.
   } else if (modpackURL.includes("forge")) {
     const apiKey = config.curseforgeKey;
+    // CurseForge requires this on the actual CDN download now too (not just
+    // the metadata/resolve API calls) - see "Introducing API Key
+    // Authentication for CurseForge File Downloads" (enforced 2026-07-16).
+    // Without it, edge.forgecdn.net downloads aren't cleanly rejected, just
+    // heavily deprioritized - which is what a "didn't finish downloading"
+    // timeout with a large-but-incomplete file on disk actually was.
+    const archiveHeaderArgs = apiKey ? ["-H", "x-api-key: " + apiKey] : [];
 
-    downloadModpackArchiveWithRetry(id, folder + "/modpack.zip", modpackURL).then(({ ok, reason }) => {
+    downloadModpackArchiveWithRetry(id, folder + "/modpack.zip", modpackURL, 1, archiveHeaderArgs).then(({ ok, reason }) => {
       if (!ok) {
         console.log("Modpack archive download failed for server " + id + ": " + reason);
         return finishModpackDownload(id, [], download);
