@@ -1303,6 +1303,70 @@ router.get("/modpack/checks", (req, res) => {
   });
 });
 
+// GET /agent/modpack/checkOne?platform=cf&projectId=887839&gameVersion=1.20.1&loader=forge&name=&slug=
+// UI: "Modpack > Run Single Check" - the same on-demand recheck the admin
+// dashboard's "recheck" button runs (routes/admin.js POST /modpack-checks/run-one),
+// just reachable over /agent. Boots exactly one pack on the node's single
+// reserved recheck slot and records a MUCH richer result than the weekly
+// sweep does for this one pack - see checkOneModpack/runAttempt in
+// scripts/modpackChecker.js: a full (20000-char) consoleTail captured on
+// every outcome (not just failures), a `diagnostics` object with per-phase
+// timings (prepare/download/boot) and the raw in-flight download-progress
+// snapshot (total/completed/failed/inFlight/failedMods, each failed mod with
+// its own reason - rate limited, author blocked the download, a bad file...),
+// the last exit code/signal and an OOM guess, and (if it needed a retry)
+// `attemptHistory` carrying the same detail for attempt 1 too. This is what
+// turns a generic "didn't finish downloading within 6 minutes" into "0 of
+// 187 mods ever completed, all still in-flight" (the download path itself is
+// broken) versus "182 of 187 completed, 5 failed with 429 Too Many Requests"
+// (rate-limited, not dead).
+//
+// Fire-and-forget, same as the admin route: this only starts the job and
+// answers immediately (409 if one is already running - this node has a
+// single recheck slot, shared with the weekly sweep's `running` flag). Poll
+// GET /agent/modpack/checkOne/progress while it's in flight, then read the
+// finished result back with GET /agent/modpack/checks (pass platform +
+// projectId + gameVersion for the full record, consoleTail included) once
+// `running` goes false - checkOneModpack writes its result into the exact
+// same logs/modpackChecks.json the weekly sweep does, upserted by
+// platform+projectId+gameVersion. Read-only towards customers: the slot this
+// uses is never a customer server, and nothing here can touch one. Source:
+// scripts/modpackChecker.js's checkOneModpack(), the exact function the
+// admin "recheck" button calls.
+router.get("/modpack/checkOne", (req, res) => {
+  const modpackChecker = require("../scripts/modpackChecker.js");
+  const { platform, projectId, gameVersion, loader, name, slug } = req.query;
+
+  if (!platform || projectId === undefined || projectId === null || projectId === "" || !gameVersion) {
+    return res.status(400).json({ error: "Provide platform, projectId and gameVersion" });
+  }
+  if (modpackChecker.isRunning()) {
+    return res.status(409).json({ error: "A modpack check is already running.", reason: "already_running" });
+  }
+
+  modpackChecker
+    .checkOneModpack({ platform, projectId, gameVersion, loader, name, slug })
+    .catch((err) => console.error(`[agent] modpack checkOne for ${platform}:${projectId} (${gameVersion}) failed:`, err.message));
+
+  res.json({ started: true, platform, projectId, gameVersion });
+});
+
+// GET /agent/modpack/checkOne/progress
+// UI: "Modpack > Get Single Check Progress" - whether a check started via
+// checkOne (or the admin recheck button, or the weekly sweep - they share
+// one `running` flag and slot) is in flight right now, plus the same
+// `progress` shape (phase, currentPacks, counts) the admin dashboard polls
+// during a batch run. `running: false` means nothing is in flight - the
+// result itself has already landed in logs/modpackChecks.json; read it with
+// GET /agent/modpack/checks. Source: scripts/modpackChecker.js's
+// isRunning()/getProgress(), the exact functions GET /admin/modpack-checks
+// itself calls.
+router.get("/modpack/checkOne/progress", (req, res) => {
+  const modpackChecker = require("../scripts/modpackChecker.js");
+  const running = modpackChecker.isRunning();
+  res.json({ running, progress: running ? modpackChecker.getProgress() : null });
+});
+
 // ---------------------------------------------------------------------------
 // Infrastructure
 // ---------------------------------------------------------------------------

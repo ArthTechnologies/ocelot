@@ -742,9 +742,12 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
     removedClientSide: 0,
     disabledByConflict: 0,
   };
+  // Phase boundaries, only used to build `diagnostics.timings` below.
+  const phaseAt = { prepareStartedAt: attemptStartedAt };
 
   try {
     await prepareSlot(id, pack, isSingleRecheck);
+    phaseAt.downloadStartedAt = Date.now();
     // The filters/download tracker set these on every install, but a retry
     // reusing the slot must never be able to read the previous attempt's
     // numbers.
@@ -756,6 +759,7 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
     setSlotPhase(id, "downloading");
     mc().downloadModpack(id, pack.downloadUrl, pack.projectId, pack.versionId, MOD_DOWNLOAD_CONCURRENCY);
     const installed = await waitForModpackInstall(id, pack);
+    phaseAt.downloadSettledAt = Date.now();
 
     if (!installed.ok) {
       outcome = { status: "failed", reason: installed.reason };
@@ -778,10 +782,12 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
         };
       } else {
         setSlotPhase(id, "booting");
+        phaseAt.bootStartedAt = Date.now();
         // modpackURL is deliberately undefined: the pack is already on disk and
         // passing it would make run() download it a second time.
         mc().run(id, pack.software, pack.gameVersion || GAME_VERSION, [], [], undefined, true, undefined);
         outcome = await waitForOnline(id, isSingleRecheck);
+        phaseAt.bootSettledAt = Date.now();
 
         // Recount mods after successful boot — manifest mods may have arrived
         // during startup, and server packs might populate the folder during boot.
@@ -816,14 +822,68 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
     outcome = { status: "failed", reason: `Check errored: ${err.message}` };
   }
 
-  // Console tail is only interesting when something went wrong - including an
-  // OOM-looking skip, where it's the evidence for that call (output stopping
-  // mid-line with no exception is what makes it look like a kill rather than
-  // an ordinary crash).
-  let consoleTail = "";
-  if (outcome.status === "failed" || looksLikeOOMKill(mc().getLastExitInfo(id))) {
+  // Rich, per-mod diagnostics for an on-demand single-pack recheck only - the
+  // weekly ~60-pack sweep already stores a lot, and this is exactly the extra
+  // detail someone reaching for a targeted recheck is trying to see. Gathered
+  // here, before cleanup below wipes the slot: getDownloadProgress/
+  // getArchiveDownloadProgress/getLastExitInfo are in-memory, keyed by id, and
+  // only reset at the START of the next attempt, so they still hold this
+  // attempt's numbers right up until then.
+  let diagnostics = null;
+  if (isSingleRecheck) {
+    let downloadProgress = null;
+    let archiveDownloadProgress = null;
+    let lastExit = null;
     try {
-      consoleTail = mc().getTerminalTail(id, 4000);
+      downloadProgress = mc().getDownloadProgress(id);
+    } catch (e) {
+      /* leave null */
+    }
+    try {
+      archiveDownloadProgress = mc().getArchiveDownloadProgress(id);
+    } catch (e) {
+      /* leave null */
+    }
+    try {
+      lastExit = mc().getLastExitInfo(id);
+    } catch (e) {
+      /* leave null */
+    }
+    diagnostics = {
+      timings: {
+        prepareMs: (phaseAt.downloadStartedAt || Date.now()) - phaseAt.prepareStartedAt,
+        downloadMs: phaseAt.downloadSettledAt
+          ? phaseAt.downloadSettledAt - phaseAt.downloadStartedAt
+          : null,
+        bootMs:
+          phaseAt.bootStartedAt && phaseAt.bootSettledAt
+            ? phaseAt.bootSettledAt - phaseAt.bootStartedAt
+            : null,
+      },
+      // total/completed/failed/inFlight/failedMods (each with a per-mod
+      // reason - rate limited, author blocked the download, bad file, ...)
+      // - see fetchCurseForgeDownloadUrl/downloadModFileWithRetry in mc.js.
+      // On a "didn't finish downloading" timeout this is the actual evidence:
+      // 0 completed with a full inFlight list points at the download path
+      // itself (network/API/rate-limit), while most mods completed and a
+      // handful failed points at those specific mods instead.
+      downloadProgress,
+      archiveDownloadProgress,
+      lastExit,
+      looksLikeOOM: looksLikeOOMKill(lastExit),
+    };
+  }
+
+  // Console tail: normally only interesting when something went wrong -
+  // including an OOM-looking skip, where it's the evidence for that call
+  // (output stopping mid-line with no exception is what makes it look like a
+  // kill rather than an ordinary crash). A single recheck wants it every
+  // time (a "passed" run is worth comparing against a failing one) and wants
+  // more of it.
+  let consoleTail = "";
+  if (isSingleRecheck || outcome.status === "failed" || looksLikeOOMKill(mc().getLastExitInfo(id))) {
+    try {
+      consoleTail = mc().getTerminalTail(id, isSingleRecheck ? 20000 : 4000);
     } catch (e) {
       consoleTail = "";
     }
@@ -842,7 +902,7 @@ async function runAttempt(pack, id, isSingleRecheck = false) {
   await waitForPortFree(id);
   await removeFolder(`servers/${id}`);
 
-  return { outcome, mods, consoleTail, durationMs: Date.now() - attemptStartedAt };
+  return { outcome, mods, consoleTail, diagnostics, durationMs: Date.now() - attemptStartedAt };
 }
 
 async function checkOne(pack, id, isSingleRecheck = false) {
@@ -859,6 +919,10 @@ async function checkOne(pack, id, isSingleRecheck = false) {
     versionId: pack.versionId || null,
     versionName: pack.versionName || null,
     checkedAt: startedAt,
+    // The exact file this check attempted - only worth the extra fields on a
+    // targeted recheck, where "did it even try the right thing" is itself
+    // part of the diagnosis.
+    ...(isSingleRecheck ? { downloadUrl: pack.downloadUrl || null, serverPack: !!pack.serverPack } : {}),
   };
 
   if (pack.unavailable) {
@@ -881,6 +945,10 @@ async function checkOne(pack, id, isSingleRecheck = false) {
   let attempt = await runAttempt(pack, id, isSingleRecheck);
   let attempts = 1;
   let firstFailure = null;
+  // Both attempts' full diagnostics when a recheck gets retried - attempt 1's
+  // numbers would otherwise be gone the moment attempt 2 resets them, and
+  // "what changed between the two tries" is often the actual answer.
+  const attemptHistory = isSingleRecheck ? [{ attempt: 1, ...attempt }] : null;
 
   // Only retry if the failure was early (transient) — if it failed after 2 min,
   // it's likely a real problem with the pack, not infrastructure.
@@ -889,11 +957,12 @@ async function checkOne(pack, id, isSingleRecheck = false) {
     log(`${pack.name}: attempt 1 failed early (${firstFailure}) — retrying once.`);
     attempts = 2;
     attempt = await runAttempt(pack, id, isSingleRecheck);
+    if (attemptHistory) attemptHistory.push({ attempt: 2, ...attempt });
   } else if (attempt.outcome.status === "failed") {
     firstFailure = attempt.outcome.reason;
   }
 
-  const { outcome, mods, consoleTail } = attempt;
+  const { outcome, mods, consoleTail, diagnostics } = attempt;
 
   const filteredOut = (mods.removedClientSide || 0) + (mods.disabledByConflict || 0);
   log(
@@ -915,6 +984,10 @@ async function checkOne(pack, id, isSingleRecheck = false) {
     attempts,
     firstFailure,
     consoleTail,
+    // Rich data lives here, single-recheck only: `diagnostics` is the final
+    // attempt's timings/download-progress/exit info, and `attemptHistory`
+    // (only when it retried) carries the same for attempt 1 too.
+    ...(isSingleRecheck ? { diagnostics, attemptHistory: attempts > 1 ? attemptHistory : undefined } : {}),
     durationMs: Date.now() - startedAt,
   };
 }

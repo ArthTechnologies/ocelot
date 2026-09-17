@@ -390,6 +390,35 @@ const TOOLS = [
       },
     },
   },
+  {
+    id: "modpack-checkone",
+    name: "run_modpack_check",
+    title: "Modpack > Run Single Check",
+    description:
+      "Boots exactly one modpack on this node's reserved recheck slot and records a MUCH richer result than the weekly sweep keeps for it - a full consoleTail on every outcome (not just failures), a `diagnostics` object with per-phase timings (prepare/download/boot) and the raw in-flight download-progress snapshot (total/completed/failed/inFlight/failedMods, each failed mod with its own reason - rate limited, author blocked the download, a bad file...), the last exit code/signal and an OOM guess, and (if it needed a retry) `attemptHistory` with the same detail for attempt 1 too. This is what turns a generic \"didn't finish downloading within 6 minutes\" into \"0 of 187 mods ever completed, all still in-flight\" (the download path itself is broken) versus \"182 of 187 completed, 5 failed with 429 Too Many Requests\" (rate-limited, not dead). Fire-and-forget: answers immediately with started:true (409 if a check is already running - this node has one recheck slot, shared with the weekly sweep). Poll get_modpack_checkone_progress while it runs, then read the finished record back with get_modpack_check_results (platform+projectId+gameVersion, for the full consoleTail) once running goes false. Never touches a customer server.",
+    route: "/modpack/checkOne",
+    inputSchema: {
+      type: "object",
+      properties: {
+        platform: { type: "string", description: "\"cf\" (CurseForge) or \"mr\" (Modrinth)." },
+        projectId: { type: "string", description: "The pack's project id on that platform." },
+        gameVersion: { type: "string", description: "Minecraft version to check, e.g. \"1.20.1\"." },
+        loader: { type: "string", description: "Loader name, e.g. \"forge\". Carried through for display; not required to resolve the pack." },
+        name: { type: "string", description: "Pack name, carried through for display while the check runs." },
+        slug: { type: "string", description: "Pack slug, carried through for display while the check runs." },
+      },
+      required: ["platform", "projectId", "gameVersion"],
+    },
+  },
+  {
+    id: "modpack-checkone-progress",
+    name: "get_modpack_checkone_progress",
+    title: "Modpack > Get Single Check Progress",
+    description:
+      "Whether a check started by run_modpack_check (or the admin dashboard's recheck button, or the weekly sweep - they all share one running flag and recheck slot) is in flight right now, plus the same progress shape (phase, currentPacks, counts) the admin dashboard polls during a batch run. running:false means nothing is in flight and the result has already landed in logs/modpackChecks.json - read it with get_modpack_check_results.",
+    route: "/modpack/checkOne/progress",
+    inputSchema: { type: "object", properties: {} },
+  },
 
   // -------------------------------------------------------------------------
   // Infrastructure
