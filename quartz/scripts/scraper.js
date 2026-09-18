@@ -2,6 +2,7 @@ const jQuery = require("jquery");
 const {JSDOM} = require("jsdom");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const $ = jQuery(new JSDOM().window);
 const {exec} = require("child_process");
 const files = require("./files.js");
@@ -13,49 +14,133 @@ let skipOldVersions = false;
 let index = {};
 let scraperLog = [];
 
-// Helper function to download a jar and track it
-async function downloadAndLogJar(filename, url) {
-    try {
-        const jarPath = path.join("assets/jars", filename);
+const JAR_DIR = "assets/jars";
+// Downloads are staged here and renamed into place, so a server starting mid-download
+// copies either the old jar or the new one, never a half-written file. It lives under
+// assets/jars/ (same filesystem, so the rename is atomic) but in a subfolder, since the
+// jar listings only look at the top level.
+const JAR_TMP_DIR = path.join(JAR_DIR, "downloads");
+const JAR_META_PATH = "assets/jars-meta.json";
 
-        // Check if file already exists (but always download geyser and floodgate)
-        const isGeyserOrFloodgate = filename.includes("geyser") || filename.includes("floodgate");
-        if (fs.existsSync(jarPath) && !isGeyserOrFloodgate) {
+// What we last downloaded into each jar filename: { url, sha256, size, etag, lastModified, updatedAt }.
+// Kept in its own file (not assets/scraper.json, which is rebuilt from scratch every run, and not
+// beside the jars, where directory listings would pick it up) so a restart doesn't forget it.
+let jarMeta = {};
+try {
+    jarMeta = JSON.parse(fs.readFileSync(JAR_META_PATH, "utf8"));
+} catch (e) {
+    jarMeta = {};
+}
+
+function saveJarMeta() {
+    const tmp = `${JAR_META_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(jarMeta, null, 2));
+    fs.renameSync(tmp, JAR_META_PATH);
+}
+
+function hashFile(filePath) {
+    return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+// Removes a jar and everything we track about it.
+function removeJar(filename) {
+    delete index[filename];
+    if (jarMeta[filename]) {
+        delete jarMeta[filename];
+        saveJarMeta();
+    }
+    const jarPath = path.join(JAR_DIR, filename);
+    if (fs.existsSync(jarPath)) fs.unlinkSync(jarPath);
+}
+
+// Downloads a jar into assets/jars and keeps it on the newest build.
+//
+// Most sources put the build in the URL (Paper's includes the file hash, Fabric's the loader and
+// installer versions, Forge/NeoForge/Velocity/Modrinth the version), so a different URL than last
+// time means a newer jar and an identical one means we already hold it - no request needed.
+//
+// `mutable` is for sources whose URL never changes while the file behind it does (Quilt's
+// "latest installer", Floodgate's "latest"): those are re-requested every run, with ETag /
+// Last-Modified so an unchanged file costs a 304, and the bytes are hashed so an unchanged file
+// that doesn't send validators isn't rewritten.
+//
+// `sha256`, when the source publishes one, is checked before anything replaces the current jar.
+// Every failure path leaves the existing jar untouched.
+async function downloadAndLogJar(filename, url, { mutable = false, sha256 = null } = {}) {
+    const record = (fields) => scraperLog.push({
+        filename: filename,
+        url: url,
+        timestamp: new Date().toISOString(),
+        ...fields
+    });
+
+    try {
+        const jarPath = path.join(JAR_DIR, filename);
+        const known = jarMeta[filename];
+        const onDisk = fs.existsSync(jarPath) && fs.statSync(jarPath).size > 0;
+        const sameSource = onDisk && known && known.url === url;
+
+        if (sameSource && !mutable) {
             index[filename] = url;
-            scraperLog.push({
-                filename: filename,
-                url: url,
-                success: true,
-                timestamp: new Date().toISOString(),
-                note: "File already exists"
-            });
+            record({ success: true, note: "Up to date" });
             return true;
         }
 
-        // Download the jar
-        const response = await fetch(url);
+        const headers = {};
+        if (sameSource && known.etag) headers["If-None-Match"] = known.etag;
+        if (sameSource && known.lastModified) headers["If-Modified-Since"] = known.lastModified;
+
+        const response = await fetch(url, { headers });
+        if (response.status === 304) {
+            index[filename] = url;
+            record({ success: true, note: "Up to date (not modified)" });
+            return true;
+        }
         if (!response.ok) {
-            scraperLog.push({
-                filename: filename,
-                url: url,
-                success: false,
-                timestamp: new Date().toISOString(),
-                error: `HTTP ${response.status}`
-            });
+            record({ success: false, error: `HTTP ${response.status}` });
             return false;
         }
 
-        const arrayBuffer = await response.arrayBuffer();
-        const buffer = Buffer.from(arrayBuffer);
-        fs.writeFileSync(jarPath, buffer);
+        const buffer = Buffer.from(await response.arrayBuffer());
+        const digest = crypto.createHash("sha256").update(buffer).digest("hex");
 
-        index[filename] = url;
-        scraperLog.push({
-            filename: filename,
+        if (sha256 && digest !== String(sha256).toLowerCase()) {
+            record({ success: false, error: `Checksum mismatch (expected ${sha256}, got ${digest}) - kept existing jar` });
+            return false;
+        }
+
+        const meta = {
             url: url,
+            sha256: digest,
+            size: buffer.length,
+            etag: response.headers.get("etag"),
+            lastModified: response.headers.get("last-modified"),
+            updatedAt: new Date().toISOString()
+        };
+
+        // Jars from before this tracking existed have no recorded hash; take it from the file.
+        const currentDigest = known ? known.sha256 : (onDisk ? hashFile(jarPath) : null);
+        if (onDisk && currentDigest === digest) {
+            // Same bytes as the jar we already have - only the bookkeeping changes.
+            jarMeta[filename] = { ...meta, updatedAt: known ? known.updatedAt : meta.updatedAt };
+            saveJarMeta();
+            index[filename] = url;
+            record({ success: true, note: "Up to date (identical content)" });
+            return true;
+        }
+
+        fs.mkdirSync(JAR_TMP_DIR, { recursive: true });
+        const tmpPath = path.join(JAR_TMP_DIR, `${filename}.part`);
+        fs.writeFileSync(tmpPath, buffer);
+        fs.renameSync(tmpPath, jarPath);
+
+        jarMeta[filename] = meta;
+        saveJarMeta();
+        index[filename] = url;
+        record({
             success: true,
-            timestamp: new Date().toISOString(),
-            fileSize: buffer.length
+            fileSize: buffer.length,
+            note: onDisk ? "Replaced with newer build" : "Downloaded"
         });
         return true;
     } catch (err) {
@@ -114,17 +199,20 @@ async function downloadPaperJars() {
                 const serverDownload = build.downloads && Object.values(build.downloads)[0];
                 if (!serverDownload) continue;
 
+                // The filename carries no build number, so downloadAndLogJar tells builds apart by
+                // the URL (which embeds the file hash) and verifies the download against the
+                // sha256 the API publishes.
                 const filename = `paper-${version}-${channel}.jar`;
-                await downloadAndLogJar(filename, serverDownload.url);
+                const ok = await downloadAndLogJar(filename, serverDownload.url, {
+                    sha256: serverDownload.checksums && serverDownload.checksums.sha256
+                });
 
-                // If the channel is release, clean up any stale beta/alpha jars for this version
-                if (channel === "release") {
-                    for (const stale of ["beta", "alpha"]) {
-                        const staleFilename = `paper-${version}-${stale}.jar`;
-                        if (index[staleFilename]) delete index[staleFilename];
-                        if (fs.existsSync(`assets/jars/${staleFilename}`)) {
-                            fs.unlinkSync(`assets/jars/${staleFilename}`);
-                        }
+                // Once a version is promoted, drop the jars of its lower channels.
+                // Only after the promoted jar is in place, so a failed download never leaves the version with none.
+                if (ok) {
+                    const lowerChannels = channel === "release" ? ["beta", "alpha"] : channel === "beta" ? ["alpha"] : [];
+                    for (const stale of lowerChannels) {
+                        removeJar(`paper-${version}-${stale}.jar`);
                     }
                 }
             }
@@ -290,7 +378,8 @@ async function downloadQuiltJars() {
 
     let filename = "quilt-installer.jar";
 
-        await downloadAndLogJar(filename, url);
+        // Same URL whichever installer is current
+        await downloadAndLogJar(filename, url, { mutable: true });
 
 }
 
@@ -335,16 +424,19 @@ async function downloadGeyserJars() {
         const tag = Buffer.from(`${buildNumber}:${timestamp}`).toString("base64");
         const stamped = `geyser-spigot-${tag}.jar`;
 
-        // Remove old stamped geyser jars
-        const jarsDir = "assets/jars";
-        for (const f of fs.readdirSync(jarsDir)) {
-            if (f.startsWith("geyser-spigot-") && f.endsWith(".jar")) {
-                fs.unlinkSync(path.join(jarsDir, f));
+        // The stamp is the build, so an existing stamped jar is already current. Old ones are only
+        // removed once the new one is in place - mc.js picks up whichever stamped jar exists, and
+        // a failed download must not leave servers without Geyser.
+        const geyserOk = await downloadAndLogJar(stamped, "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot");
+        if (geyserOk) {
+            for (const f of fs.readdirSync(JAR_DIR)) {
+                if (f !== stamped && f.startsWith("geyser-spigot-") && f.endsWith(".jar")) {
+                    removeJar(f);
+                }
             }
         }
 
-        await downloadAndLogJar(stamped, "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot");
-        await downloadAndLogJar("floodgate-spigot.jar", "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot");
+        await downloadAndLogJar("floodgate-spigot.jar", "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot", { mutable: true });
 }
 
 async function downloadWorldgenMods() {
@@ -568,4 +660,4 @@ function getProgress() {
 partialDownload();
 
 
-module.exports = {fullDownload, partialDownload, isRunning, getProgress};
+module.exports = {fullDownload, partialDownload, isRunning, getProgress, downloadAndLogJar};
