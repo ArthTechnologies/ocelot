@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const fs = require("fs");
 const path = require("path");
+const zlib = require("zlib");
 const utils = require("../scripts/utils.js");
 const readJSON = utils.readJSON;
 const config = utils.getConfig();
@@ -937,12 +938,20 @@ router.get("/server/:id/listDir", (req, res) => {
 // UI: "Server > Read Text File" - a bounded slice of one plain-text config or
 // log file under a server's folder. Only text-shaped extensions are allowed
 // (.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh
-// .bat); anything else is refused. When the file is larger than maxBytes the
-// LAST maxBytes are returned (truncatedStart: true) so a log tail is the
-// default. maxBytes defaults to 20000, hard cap 200000. Falls back to its
-// trashbin archive when the live folder is gone (see the Trashbin section
-// above). Source: filesystem read under the resolved server root,
-// path-traversal-checked via scripts/security/pathtraversal.js.
+// .bat) plus gzipped rotated logs (.log.gz - the older logs/2026-09-20-1.log.gz
+// files Minecraft leaves next to latest.log); anything else is refused. A
+// .log.gz is decompressed in memory and sliced exactly like a plain file, so
+// totalBytes/returnedBytes/truncatedStart describe the DECOMPRESSED text
+// (compressed: true and compressedBytes are added for those). Archives over
+// 8MB compressed, or that inflate past 32MB, are refused rather than read.
+// When the content is larger than maxBytes the LAST maxBytes are returned
+// (truncatedStart: true) so a log tail is the default. maxBytes defaults to
+// 20000, hard cap 200000. Falls back to its trashbin archive when the live
+// folder is gone (see the Trashbin section above). Source: filesystem read
+// under the resolved server root, path-traversal-checked via
+// scripts/security/pathtraversal.js.
+const GZ_MAX_COMPRESSED_BYTES = 8 * 1024 * 1024;
+const GZ_MAX_INFLATED_BYTES = 32 * 1024 * 1024;
 router.get("/server/:id/fileText", (req, res) => {
   const id = req.params.id;
   const rawPath = req.query.path;
@@ -952,9 +961,9 @@ router.get("/server/:id/fileText", (req, res) => {
   const resolved = pathTraversal.resolveWithin(base.dir, rawPath);
   if (!resolved) return res.status(400).json({ error: "Invalid path" });
 
-  const ALLOWED = /\.(log|txt|properties|ya?ml|json|mcmeta|toml|cfg|conf|ini|sh|bat)$/i;
+  const ALLOWED = /\.(log|txt|properties|ya?ml|json|mcmeta|toml|cfg|conf|ini|sh|bat)$|\.log\.gz$/i;
   if (!ALLOWED.test(resolved)) {
-    return res.status(400).json({ error: "Only plain-text config/log files can be read through this route" });
+    return res.status(400).json({ error: "Only plain-text config/log files (or .log.gz archived logs) can be read through this route" });
   }
 
   if (!fs.existsSync(resolved)) return res.json({ id, path: rawPath, exists: false, trashed: base.trashed });
@@ -964,6 +973,33 @@ router.get("/server/:id/fileText", (req, res) => {
   let maxBytes = parseInt(req.query.maxBytes) || 20000;
   if (!Number.isFinite(maxBytes) || maxBytes < 1) maxBytes = 20000;
   if (maxBytes > 200000) maxBytes = 200000;
+
+  if (/\.gz$/i.test(resolved)) {
+    if (stat.size > GZ_MAX_COMPRESSED_BYTES) {
+      return res.status(413).json({ error: `Archive is ${stat.size} bytes compressed, over the ${GZ_MAX_COMPRESSED_BYTES} byte limit` });
+    }
+    let inflated;
+    try {
+      inflated = zlib.gunzipSync(fs.readFileSync(resolved), { maxOutputLength: GZ_MAX_INFLATED_BYTES });
+    } catch (err) {
+      const tooBig = err && err.code === "ERR_BUFFER_TOO_LARGE";
+      return res.status(tooBig ? 413 : 422).json({ error: tooBig ? "Archive inflates past the size limit" : "Not a valid gzip file" });
+    }
+    const start = inflated.length > maxBytes ? inflated.length - maxBytes : 0;
+    return res.json({
+      id,
+      path: rawPath,
+      exists: true,
+      trashed: base.trashed,
+      compressed: true,
+      compressedBytes: stat.size,
+      totalBytes: inflated.length,
+      returnedBytes: inflated.length - start,
+      truncatedStart: start > 0,
+      modifiedAt: stat.mtime,
+      content: inflated.subarray(start).toString("utf-8"),
+    });
+  }
 
   const readLen = Math.min(stat.size, maxBytes);
   const start = stat.size > maxBytes ? stat.size - maxBytes : 0;

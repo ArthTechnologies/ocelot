@@ -256,7 +256,7 @@ const TOOLS = [
     name: "read_server_text_file",
     title: "Server > Read Text File",
     description:
-      "A bounded read of one plain-text config or log file under a server's folder. Only text-shaped extensions are allowed (.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh .bat). When the file is larger than maxBytes the LAST maxBytes are returned, so a log tail is what you get by default. Works on a freed server too - falls back to its trashbin archive when the live folder is gone (see trashed in the response).",
+      "A bounded read of one plain-text config or log file under a server's folder. Only text-shaped extensions are allowed (.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh .bat), plus gzipped rotated logs (.log.gz, e.g. \"logs/2026-09-20-3.log.gz\" - list_server_directory on \"logs\" shows which older logs exist). A .log.gz is decompressed for you; totalBytes/returnedBytes then describe the decompressed text. When the content is larger than maxBytes the LAST maxBytes are returned, so a log tail is what you get by default. Works on a freed server too - falls back to its trashbin archive when the live folder is gone (see trashed in the response).",
     route: "/server/{id}/fileText",
     inputSchema: {
       type: "object",
@@ -264,11 +264,11 @@ const TOOLS = [
         id: SERVER_ID,
         path: {
           type: "string",
-          description: "File relative to the server folder, e.g. \"server.properties\".",
+          description: "File relative to the server folder, e.g. \"server.properties\" or \"logs/2026-09-20-3.log.gz\".",
         },
         maxBytes: {
           type: "integer",
-          description: "Bytes to return, from the end of the file (default 20000, capped at 200000).",
+          description: "Bytes to return, from the end of the file (from the end of the decompressed text for a .log.gz; default 20000, capped at 200000).",
         },
       },
       required: ["id", "path"],
