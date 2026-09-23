@@ -109,19 +109,18 @@ function readFilesRecursive(directoryPath) {
       // 1) Recurse
       const subTree = readFilesRecursive(curPath);
 
-      // 2) Sum sizes in subtree
+      // 2) Sum sizes in subtree. A child directory's descriptor already carries
+      // its own full recursive total, so adding that AND walking its children
+      // counted every nested file once per level above it - a file k levels
+      // down was multiplied by 2^(k-1), which reported a 1.2GB world as 19.2GB.
       let totalSize = 0;
       const accumulate = (node) => {
         if (typeof node === 'string') {
           // "name:path:size"
-          const parts = node.split(':');
-          totalSize += Number(parts[2]) || 0;
+          totalSize += Number(node.split(':')[2]) || 0;
         } else if (Array.isArray(node)) {
-          // [ "name:path:size", [ ... ] ]
-          const [dirDescriptor, children] = node;
-          const sizePart = Number(dirDescriptor.split(':')[2]) || 0;
-          totalSize += sizePart;
-          children.forEach(accumulate);
+          // [ "name:path:size", [ ... ] ] - size is already the subtree total
+          totalSize += Number(node[0].split(':')[2]) || 0;
         }
       };
       subTree.forEach(accumulate);
@@ -209,19 +208,18 @@ async function readFilesRecursiveAsync(directoryPath) {
         // 1) Recurse
         const subTree = await readFilesRecursiveAsync(curPath);
 
-        // 2) Sum sizes in subtree
+        // 2) Sum sizes in subtree. A child directory's descriptor already carries
+        // its own full recursive total, so adding that AND walking its children
+        // counted every nested file once per level above it - a file k levels
+        // down was multiplied by 2^(k-1), which reported a 1.2GB world as 19.2GB.
         let totalSize = 0;
         const accumulate = (node) => {
           if (typeof node === 'string') {
             // "name:path:size"
-            const parts = node.split(':');
-            totalSize += Number(parts[2]) || 0;
+            totalSize += Number(node.split(':')[2]) || 0;
           } else if (Array.isArray(node)) {
-            // [ "name:path:size", [ ... ] ]
-            const [dirDescriptor, children] = node;
-            const sizePart = Number(dirDescriptor.split(':')[2]) || 0;
-            totalSize += sizePart;
-            children.forEach(accumulate);
+            // [ "name:path:size", [ ... ] ] - size is already the subtree total
+            totalSize += Number(node[0].split(':')[2]) || 0;
           }
         };
         subTree.forEach(accumulate);
