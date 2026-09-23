@@ -1,3 +1,12 @@
+// A lightweight parent owns the terminal across code refreshes.
+if (process.env.QUARTZ_WORKER !== '1') {
+  require('./scripts/supervisor').supervise(__filename);
+  return;
+}
+const refreshCode = require('./scripts/refreshCode');
+// Read before any startup side effects; corrupt checkpoints fail closed.
+const refreshHandoff = refreshCode.load();
+
 // Override the console to consolidate duplicate logs, append timestamps, and
 // tag each line with the script or route it came from. The tag is worked out
 // from the call site (see scripts/logPrefix.js), so it covers every module
@@ -182,7 +191,7 @@ const backups = require("./scripts/backups.js");
 const commands = require("./scripts/commands.js");
 
 
-try {ftp.startFtpServer();} catch (e) {
+try {if (!refreshHandoff) ftp.startFtpServer();} catch (e) {
   console.log("Error starting FTP server " + e);
 }
 
@@ -457,9 +466,26 @@ process.stdin.on("data", (data) => {
     case "end":
     case "exit":
       process.exit(0);
+    case "refreshCode":
+      try {
+        const backupStatus = backups.getProgressSummary();
+        if (modpackChecker.isRunning() || scraper.isRunning() || backupStatus.cycle.running ||
+            backupStatus.servers.some(server => server.status === 'in_progress')) {
+          throw new Error("Wait for modpack checks, downloads, and backups to finish before refreshing.");
+        }
+        refreshCode.prepare(f, ftp, config);
+        console.log("Refreshing Quartz code; Minecraft and FTP containers remain running.");
+        // Exit synchronously: no requests or timer callbacks can mutate the
+        // runtime between the snapshot and the supervisor's replacement.
+        process.exit(75);
+      } catch (error) {
+        console.error("refreshCode cancelled:", error.message);
+      }
+      break;
     case "help":
       console.log(`Commands:
   stop | end | exit           - Exit the Quartz process.
+  refreshCode                 - Reload Quartz and reattach running Docker servers without restarting them.
   help                        - Show this help text.
   clear                       - Clear the terminal output.
 
@@ -865,7 +891,17 @@ function getServerStates() {
 }
 
 // Kill any containers using server ports left over from a previous run
-commands.cleanupStalePortContainers();
+if (refreshHandoff) {
+  try {
+    refreshCode.restore(refreshHandoff, f, ftp);
+    console.log("refreshCode: restored Minecraft controls and preserved FTP.");
+  } catch (error) {
+    console.error("refreshCode recovery failed; containers left untouched:", error);
+    process.exit(1);
+  }
+} else {
+  commands.cleanupStalePortContainers();
+}
 
 //automatic server start-up system
 const data = readJSON("./assets/data.json");
@@ -879,6 +915,7 @@ if (!data.serverStateDetails) {
 
 // Process servers that should be running
 for (let i in data.serverStates) {
+  if (refreshHandoff) break; // Restore the exact live set, not old desired states.
   if (data.serverStates[i] != null) {
     let id = parseInt(data.serverStates[i].split(":")[0]);
     let state = data.serverStates[i].split(":")[1];
@@ -917,6 +954,18 @@ for (let i in data.serverStates) {
   }
 }
 
+// A deliberately stopped server must not be restarted by stale retry metadata.
+if (refreshHandoff) {
+  data.serverStates = [];
+  for (const id of fs.readdirSync('servers')) {
+    const state = f.getState(id);
+    data.serverStates.push(`${id}:${state}`);
+    data.serverStateDetails[id] = {
+      shouldBeRunning: state === 'true', lastState: state, failureCount: 0,
+      lastFailure: null, lastSuccess: state === 'true' ? Date.now() : null,
+    };
+  }
+}
 // Save the updated state
 writeJSON("./assets/data.json", data);
 
@@ -1018,7 +1067,10 @@ if (fs.existsSync(extensionsPath)) {
 
 // port
 const port = process.env.PORT || 4000;
-app.listen(port, () => console.log(`Listening on Port: ${port}`));
+app.listen(port, () => {
+  if (refreshHandoff) refreshCode.complete();
+  console.log(`Listening on Port: ${port}`);
+});
 
 // Initialize scheduler
 schedules.startScheduler(require("./scripts/mc.js"), files);

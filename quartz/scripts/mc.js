@@ -311,6 +311,11 @@ function pickLoaderBuild(libDir, version) {
   return sorted[sorted.length - 1];
 }
 
+// Create with persistent stdin, then attach without forwarding host signals.
+function attachLaunch(command) {
+  return `container=$(${command}) && exec docker attach --sig-proxy=false --logs "$container"`;
+}
+
 function run(
   id,
   software,
@@ -323,6 +328,7 @@ function run(
   modpackID,
   modpackVersionID
 ) {
+  if (getState(id) !== "false") return;
   try {
     const { exec, execSync, spawn } = require("child_process");
     //this looks for servers running on the same port that may obstruct startup
@@ -561,7 +567,7 @@ function run(
 
 
     //the .1 is to let java have some extra room to prevent crashes
-    let prefix = `docker run -m ${allocatedRAM}.1g -i -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + 33}:${port + 33}/udp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
+    let prefix = `docker run -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + 33}:${port + 33}/udp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
     console.log("prefix: " + prefix);
 
     let doneInstallingServer = false;
@@ -1166,7 +1172,7 @@ function run(
           let timestamp = new Date().toLocaleTimeString();
           console.log(timestamp + " :t starting server " + id + " with:\n" + execLine);
           ls = spawn(
-            execLine,
+            attachLaunch(execLine),
             { cwd: cwd, stdio: ["pipe", "pipe", "pipe"], shell: true },
             (error, stdout, stderr) => {
               if (states[id] != "false") terminalOutput[id] = stdout;
@@ -1251,7 +1257,7 @@ function run(
       let timestamp = new Date().toLocaleTimeString();
       console.log(timestamp + " :t starting server " + id + " with:\n" + prefix + " " + args);
       ls = spawn(
-        prefix + " " + args,
+        attachLaunch(prefix + " " + args),
         { cwd: folder, stdio: ["pipe", "pipe", "pipe"], shell: true },
         (error, stdout, stderr) => {
           if (states[id] != "false") terminalOutput[id] = stdout;
@@ -3325,7 +3331,69 @@ function resolveModConflicts(id) {
 
 
 
+function snapshotForRefresh() {
+  const result = [];
+  for (const id of fs.readdirSync('servers')) {
+    const state = getState(id);
+    if (archiveDownloadProgress[id]?.active || downloadProgress[id]?.inFlight?.length) {
+      throw new Error(`Server ${id} is downloading; wait for it to finish.`);
+    }
+    if (state === 'false') continue;
+    if (state !== 'true') throw new Error(`Server ${id} is ${state}; wait until it is online or stopped.`);
+    readTerminal(id); // Bring player bookkeeping up to date before saving it.
+    result.push({ id, state, output: getTerminalTail(id, 1024 * 1024),
+      players: players[id] || [], pendingUuids: pendingUuids[id] || {},
+      threads: serversOnThreads.find(s => String(s.id) === String(id))?.threads || '' });
+  }
+  return result;
+}
+
+function restoreAfterRefresh(saved, since) {
+  const { spawn } = require('child_process');
+  const id = saved.id;
+  states[id] = saved.state;
+  terminalOutput[id] = saved.output;
+  players[id] = saved.players;
+  pendingUuids[id] = saved.pendingUuids;
+  globalTerminalState[id] = { index: saved.output.length };
+  serversOnThreads.push({ id, threads: saved.threads });
+  // Separate log following from stdin so output emitted during the restart is
+  // replayed, while attach does not duplicate the entire historical log.
+  const input = spawn('docker', ['attach', '--sig-proxy=false', saved.containerId]);
+  input.stdout.resume();
+  input.stderr.on('data', chunk => console.error(`Server ${id} attach: ${chunk}`));
+  const logs = spawn('docker', ['logs', '--follow', '--since', since, saved.containerId]);
+  const append = chunk => { terminalOutput[id] = (terminalOutput[id] + chunk.toString()).slice(-100 * 1024 * 1024); };
+  logs.stdout.on('data', append);
+  logs.stderr.on('data', append);
+  const write = () => { if (!input.stdin.destroyed) input.stdin.write(terminalInput + '\n'); };
+  eventEmitter.on('writeCmd:' + id, write);
+  const timer = setInterval(() => {
+    if (states[id] === 'stopping' && !input.stdin.destroyed) input.stdin.write('stop\n');
+  }, 200);
+  input.stdin.on('error', error => console.error(`Server ${id} stdin: ${error.message}`));
+  logs.on('error', error => console.error(`Server ${id} logs: ${error.message}`));
+  input.on('error', error => console.error(`Server ${id} attach: ${error.message}`));
+  input.on('exit', (code, signal) => {
+    clearInterval(timer);
+    eventEmitter.removeListener('writeCmd:' + id, write);
+    logs.kill();
+    // A failed CLI connection does not imply Minecraft stopped. Fail closed
+    // instead of allowing automatic recovery to kill a still-running server.
+    try {
+      const info = JSON.parse(require('child_process').execFileSync('docker', ['inspect', saved.containerId], { encoding: 'utf8', timeout: 15000 }))[0];
+      states[id] = info.State.Running ? 'disconnected' : 'false';
+      lastExitInfo[id] = { code: info.State.ExitCode, signal, at: Date.now() };
+    } catch (error) {
+      states[id] = 'disconnected';
+      console.error(`Server ${id} connection lost: ${error.message}`);
+    }
+  });
+}
+
 module.exports = {
+  snapshotForRefresh,
+  restoreAfterRefresh,
   run,
   stop,
   kill,

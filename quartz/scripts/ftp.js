@@ -95,6 +95,11 @@ function isServerMounted(serverId) {
 }
 
 module.exports = {
+  snapshotForRefresh() {
+    if (restartInProgress || restartQueued) throw new Error('Wait for the FTP rebuild to finish.');
+    return { users };
+  },
+  restoreAfterRefresh(saved) { users = saved.users; },
   startFtpServer,
     getTempToken,
     isServerMounted

@@ -43,3 +43,40 @@ This mode features a robust account system allowing for discord and email-based 
 Make sure to run `git checkout next` to switch to the next branch, where future updates are being worked on.
 
 ### Check out our frontend, [Observer](https://github.com/arthmc/observer).
+
+### Refreshing Quartz code without restarting game servers
+
+After updating the files on disk, enter `refreshCode` in the Quartz admin
+terminal. In Docker mode this replaces the Quartz application process, restores
+Minecraft console input, logs, player state and CPU assignments, and keeps the
+existing SFTP container and its authenticated sessions running. Stopped servers
+stay stopped. The panel/API is briefly unavailable while the application reloads.
+This command reloads installed code; it does not pull Git changes or install dependencies.
+
+Launch Quartz normally with `node run.js` or the existing start scripts. The
+launcher now supervises the application so repeated refreshes retain the same
+terminal. Installing this feature initially requires restarting Quartz. Older
+Minecraft containers whose stdin closes on detach need one normal server restart;
+`refreshCode` checks this and refuses an unsafe handoff.
+
+Wait for server starts/stops, installations, downloads, modpack checks, backups,
+and FTP rebuilds to finish before refreshing. Preflight failures leave the current
+application running. A failed replacement leaves the containers untouched and
+retains `assets/refresh-code.json` for recovery on the next startup. Correct the
+startup error and relaunch Quartz; do not delete that checkpoint while its
+containers are running, since ordinary startup cleans up stale containers.
+The checkpoint contains FTP credentials, is written with owner-only permissions,
+and is removed when the replacement reaches HTTP readiness.
+
+Validation (from the `quartz` directory):
+
+```sh
+node --test tests/refreshCode.node.cjs tests/serverVersionAction.node.cjs
+QUARTZ_DOCKER_TEST=1 node --test tests/refreshCode.docker.node.cjs
+```
+
+The optional Docker test uses disposable `eclipse-temurin:21` and `atmoz/sftp`
+containers. It verifies unchanged workload identity, restored console commands,
+and file transfers over the same SFTP session across three application workers;
+it does not launch a full Minecraft server. It requires Docker, `ssh-keygen`, and
+`sftp`, and removes its test containers afterward.
