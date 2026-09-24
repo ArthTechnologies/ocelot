@@ -890,7 +890,14 @@ function getServerStates() {
   writeJSON("./assets/data.json", data);
 }
 
-// Kill any containers using server ports left over from a previous run
+// Kill any containers using server ports left over from a previous run.
+// Awaited so the auto-start loop below never races a `docker run` against a
+// container that cleanup hasn't actually stopped yet - it used to fire this
+// and immediately schedule startups, and containers now survive a plain
+// restart (they run detached - see refreshCode), so the stale ones were
+// routinely still bound to the port when the new `docker run` fired,
+// failing every server with docker's own "port is already allocated" error.
+(async () => {
 if (refreshHandoff) {
   try {
     refreshCode.restore(refreshHandoff, f, ftp);
@@ -900,7 +907,7 @@ if (refreshHandoff) {
     process.exit(1);
   }
 } else {
-  commands.cleanupStalePortContainers();
+  await commands.cleanupStalePortContainers();
 }
 
 //automatic server start-up system
@@ -968,6 +975,7 @@ if (refreshHandoff) {
 }
 // Save the updated state
 writeJSON("./assets/data.json", data);
+})();
 
 setInterval(() => {
   getServerStates();

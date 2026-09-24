@@ -17,7 +17,7 @@
 
 const os = require("os");
 const fs = require("fs");
-const { exec, execFile, execSync } = require("child_process");
+const { exec, execFile, execSync, execFileSync } = require("child_process");
 
 const platform = process.platform;
 const isMac = platform === "darwin";
@@ -166,20 +166,34 @@ async function cleanupStalePortContainers() {
   }
 }
 
-// Stops, then (after a grace period) force-kills, whatever container is
-// publishing `port`. Used when a server's port is already claimed by a
-// leftover container from a previous crash.
+// Stops, then (if it didn't respond) kills, whatever container is publishing
+// `port` - and blocks until it's actually gone. Used when a server's port is
+// already claimed by a leftover container, e.g. one orphaned by an earlier
+// Quartz process (containers run detached now, so they outlive a plain
+// restart - see refreshCode). This runs synchronously and is called from
+// mc.js's run() right before `docker run` binds the same port: firing the
+// stop and returning immediately used to race the new `docker run`, which
+// lost more often than not and failed with "port is already allocated"
+// (docker exit code 125) before the server ever printed a line of output.
 function stopContainerOnPort(port) {
-  execFileAsync("docker", ["ps", "--filter", `publish=${port}`, "--format", "{{.ID}}"])
-    .then(({ stdout }) => {
-      const id = stdout.trim();
-      if (!id) return;
-      execFile("docker", ["stop", id], () => {});
-      setTimeout(() => {
-        execFile("docker", ["kill", id], () => {});
-      }, 2500);
-    })
-    .catch((e) => console.log(e));
+  try {
+    const id = execFileSync("docker", ["ps", "--filter", `publish=${port}`, "--format", "{{.ID}}"], {
+      encoding: "utf8",
+    }).trim();
+    if (!id) return;
+    try {
+      // docker stop already waits (up to its timeout) for the container to exit.
+      execFileSync("docker", ["stop", "-t", "3", id], { stdio: "ignore" });
+    } catch (e) {
+      // fall through to the kill fallback below regardless of why stop failed
+    }
+    const stillUp = execFileSync("docker", ["ps", "-q", "--filter", `id=${id}`], { encoding: "utf8" }).trim();
+    if (stillUp) {
+      execFileSync("docker", ["kill", id], { stdio: "ignore" });
+    }
+  } catch (e) {
+    console.log("stopContainerOnPort error (non-fatal):", e.message);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -312,8 +312,17 @@ function pickLoaderBuild(libDir, version) {
 }
 
 // Create with persistent stdin, then attach without forwarding host signals.
+// No --logs here: this attaches right after `docker run` creates the
+// container, so there's nothing to replay yet, and this Docker CLI doesn't
+// support that flag on `attach` anyway (`docker attach --help` lists only
+// --detach-keys/--no-stdin/--sig-proxy) - it used to fail every start with
+// "unknown flag: --logs" (docker exit code 125) after `docker run` had
+// already succeeded, leaving the container running but unattached and the
+// panel reporting the server as stopped. restoreAfterRefresh below is the
+// path that actually needs a log replay (reattaching after a refresh), and
+// it already gets that from a separate `docker logs --follow --since`.
 function attachLaunch(command) {
-  return `container=$(${command}) && exec docker attach --sig-proxy=false --logs "$container"`;
+  return `container=$(${command}) && exec docker attach --sig-proxy=false "$container"`;
 }
 
 function run(
