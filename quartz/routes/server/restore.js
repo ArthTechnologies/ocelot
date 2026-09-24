@@ -321,8 +321,9 @@ router.get('/world-info/:id', async function (req, res) {
   }
 });
 
-// Read-only lookup for an unused slot id. An id with no servers/{id} folder
-// isn't necessarily free — an account may have already claimed it via
+// Lookup for an unused slot id; also heals archived, folderless claims.
+// An id with no servers/{id} folder isn't necessarily free — an account may
+// have already claimed it via
 // /server/reserve and just not created the server yet (pending creation), so
 // every account's `servers` list is cross-referenced before an id counts as
 // available. Does not reserve or claim anything.
@@ -338,26 +339,12 @@ router.get('/available-slot', function (req, res) {
   const idOffset = parseInt(config.idOffset);
   const maxServers = parseInt(config.maxServers);
 
-  const claimedIds = new Set();
-  for (const file of fs.readdirSync('accounts')) {
-    if (file.includes('swp')) continue;
-    try {
-      const acc = readJSON(`accounts/${file}`);
-      for (const entry of acc.servers || []) {
-        // A ":freed" entry means the id was explicitly released for reuse
-        // (see mergeDuplicateEmailAccounts / restore/:id/conflict) — only a
-        // plain id entry means the slot is still actively claimed.
-        if (typeof entry === 'string' && !entry.includes(':freed')) {
-          claimedIds.add(entry);
-        }
-      }
-    } catch (e) {}
-  }
+  const claimed = claimedIds();
 
   let id = null;
   for (let i = idOffset; i < idOffset + maxServers; i++) {
     if (fs.existsSync(`servers/${i}`)) continue;
-    if (claimedIds.has(String(i))) continue;
+    if (claimed.has(String(i)) || pendingSlots.has(String(i))) continue;
     id = i;
     break;
   }
@@ -466,7 +453,8 @@ function findArchives(members, rawId) {
 
 // Ids some account still holds as a plain (non-":freed") entry. A folderless id
 // can still be spoken for: /server/reserve hands one out before the folder is
-// ever created.
+// ever created. Only an exact archive owned by this account group proves a
+// folderless claim is stale; displaced archives do not count.
 function claimedIds() {
   const claimed = new Map();
   let accountFiles = [];
@@ -483,6 +471,31 @@ function claimedIds() {
       account = readJSON(`accounts/${file}`);
     } catch (e) {
       continue;
+    }
+    if (!account || !Array.isArray(account.servers)) continue;
+    const name = file.replace(/\.json$/, "");
+    let owners;
+    let changed = false;
+    const healedServers = account.servers.map((entry) => {
+      if (typeof entry !== "string" || !/^\d+$/.test(entry)) return entry;
+      // Keep existing folders and in-flight restores protected even if an
+      // older archive remains. No archive means a pending creation claim.
+      if (fs.existsSync(`servers/${entry}`) || pendingSlots.has(entry)) return entry;
+      owners ||= mode === "provider"
+        ? accountLinking.getLinkedAccountFiles(name, account)
+        : [file];
+      if (!owners.some((owner) =>
+        fs.existsSync(`trashbin/${entry}-${owner.replace(/\.json$/, "")}`)
+      )) return entry;
+      changed = true;
+      return `${entry}:freed`;
+    });
+    if (changed) {
+      writeJSON(`accounts/${file}`, { ...account, servers: healedServers });
+      // writeJSON logs write errors without throwing. Only release claims
+      // whose healed markers were actually persisted.
+      const persisted = readJSON(`accounts/${file}`);
+      if (persisted && Array.isArray(persisted.servers)) account = persisted;
     }
     for (const entry of (account && account.servers) || []) {
       const value = String(entry);
