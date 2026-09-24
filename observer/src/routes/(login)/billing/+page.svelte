@@ -187,7 +187,7 @@
       (subscription.status === "active" ||
         subscription.status === "trialing" ||
         subscription.status === "past_due") &&
-      !subscription.canceled_at
+      !subscription.cancel_at_period_end
     );
   }
 
@@ -222,8 +222,8 @@
 
       const data = await response.json();
 
-      if (response.ok && data.status === "canceled") {
-        alert("Subscription successfully canceled.", "success");
+      if (response.ok && data.cancel_at_period_end) {
+        alert("Your subscription will cancel at the end of the current billing period.", "success");
         showCancelModal = false;
         cancelTarget = null;
         invoiceHistory = {};
@@ -613,12 +613,15 @@
                   <div class="meta-line mt-3">
                     <Clock size="12" />
                     Started {formatDate(subscription.created)}
-                    {#if subscription.status === 'trialing' && subscription.trial_end}
+                    {#if subscription.status === 'canceled'}
+                      <span class="dot">·</span>
+                      Ended {formatDate(subscription.ended_at || subscription.canceled_at)}
+                    {:else if subscription.cancel_at_period_end}
+                      <span class="dot">·</span>
+                      Cancels {formatDate(subscription.current_period_end)}
+                    {:else if subscription.status === 'trialing' && subscription.trial_end}
                       <span class="dot">·</span>
                       <span class="text-sky-300/90">Free trial ends {formatDate(subscription.trial_end)}</span>
-                    {:else if subscription.canceled_at}
-                      <span class="dot">·</span>
-                      {subscription.status === 'active' ? 'Cancels' : 'Ended'} {formatDate(subscription.canceled_at)}
                     {/if}
                   </div>
 
@@ -857,20 +860,22 @@
       <div class="cancel-badge">
         <ShieldAlert size="22" />
       </div>
-      <h3 class="m-title mt-4">Cancel this subscription?</h3>
+      <h3 class="m-title mt-4">Cancel at the end of your billing period?</h3>
       <p class="muted text-sm mt-2">
-        You're about to cancel your
+        Your
         <b class="text-ink">
           {cancelTarget.name.charAt(0).toUpperCase() + cancelTarget.name.slice(1)} Plan
         </b>
-        ({formatCurrency(cancelTarget.price, cancelTarget.currency)} / {cancelTarget.interval}).
+        ({formatCurrency(cancelTarget.price, cancelTarget.currency)} / {cancelTarget.interval})
+        will cancel at the end of the current billing period{cancelTarget.current_period_end ? ` on ${formatDate(cancelTarget.current_period_end)}` : ''} and won't renew.
       </p>
 
       <div class="warn-box mt-4">
         <AlertCircle size="16" class="shrink-0 mt-0.5" />
         <span>
-          Your server tied to this plan will stop working, and its data may be
-          permanently deleted after 7 days.
+          Cancelling won't end your server access early. When the billing period ends,
+          your server tied to this plan will stop working, and its data may be
+          permanently deleted 7 days after that.
         </span>
       </div>
 
@@ -888,10 +893,10 @@
         <button class="danger-btn" on:click={confirmCancel} disabled={cancelSubmitting}>
           {#if cancelSubmitting}
             <Loader2 size="15" class="animate-spin" />
-            Cancelling…
+            Scheduling cancellation…
           {:else}
             <Ban size="15" />
-            Cancel subscription
+            Cancel at period end
           {/if}
         </button>
       </div>

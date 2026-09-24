@@ -375,6 +375,9 @@ router.get(`/billing`, function (req, res) {
                         currency: plan.currency,
                         created: subscriptions2.data[i].created,
                         canceled_at: subscriptions2.data[i].canceled_at,
+                        cancel_at_period_end: subscriptions2.data[i].cancel_at_period_end,
+                        current_period_end: subscriptions2.data[i].current_period_end,
+                        ended_at: subscriptions2.data[i].ended_at,
                         trial_end: subscriptions2.data[i].trial_end,
                       });
 
@@ -636,8 +639,14 @@ router.post(`/billing/cancel`, async function (req, res) {
       return res.status(400).json({ msg: "Subscription is already canceled." });
     }
 
-    const canceled = await stripe.subscriptions.cancel(subscriptionId);
-    res.status(200).json({ status: canceled.status });
+    const updated = await stripe.subscriptions.update(subscriptionId, {
+      cancel_at_period_end: true,
+    });
+    res.status(200).json({
+      status: updated.status,
+      cancel_at_period_end: updated.cancel_at_period_end,
+      current_period_end: updated.current_period_end,
+    });
   } catch (err) {
     console.log("Error canceling subscription:", err);
     res.status(500).json({ msg: "Failed to cancel subscription" });
