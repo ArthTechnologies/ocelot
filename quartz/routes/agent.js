@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const fs = require("fs");
 const path = require("path");
+const dns = require("dns");
 const zlib = require("zlib");
 const utils = require("../scripts/utils.js");
 const readJSON = utils.readJSON;
@@ -507,9 +508,10 @@ router.get("/account/resetState", async (req, res) => {
 // Unlike every other route here this DOES return the account's session token
 // (embedded in the URL) - that is the whole point of the link, so treat the
 // response as a credential. Source: accounts/{type}:{identifier}.json; the
-// node URL comes from config nodeName/address, the Observer URL from config
-// observerUrl (default https://servers.arthmc.xyz).
-router.get("/account/impersonateLink", (req, res) => {
+// node URL is {nodeName}.{apex(address)} via utils.panelNodeHost (so a
+// region address like eu-de-1.arthmc.xyz still yields eu-germany-1.arthmc.xyz).
+// Observer URL from config observerUrl (default https://servers.arthmc.xyz).
+router.get("/account/impersonateLink", async (req, res) => {
   const { email, accountId, account } = req.query;
   if (!email && !accountId && !account) {
     return res.status(400).json({ error: "Provide one of: email, accountId, account" });
@@ -528,7 +530,10 @@ router.get("/account/impersonateLink", (req, res) => {
   const cfg = utils.getConfig();
   const nodeName = cfg.nodeName || "quartz";
   const address = cfg.address || "arthmc.xyz";
-  const nodeHost = nodeName.includes(".") ? nodeName : `${nodeName}.${address}`;
+  // Use apex of address (eu-de-1.arthmc.xyz → arthmc.xyz) so region hosts are
+  // not concatenated into an unresolvable panel URL.
+  const nodeHost = utils.panelNodeHost(nodeName, address);
+  const userNode = `https://${nodeHost}/`;
   const observerUrl = (cfg.observerUrl || "https://servers.arthmc.xyz").replace(/\/+$/, "");
 
   const stem = found.file.replace(/\.json$/, "");
@@ -539,15 +544,26 @@ router.get("/account/impersonateLink", (req, res) => {
     email: accountEmail,
     accountEmail: stem,
     name: accountEmail.split("@")[0],
-    userNode: `https://${nodeHost}/`,
+    userNode,
   });
 
   console.log(`[agent] impersonate link issued for ${stem} to ${req.agentCaller.local ? "loopback" : req.agentCaller.accountFile}`);
+
+  let userNodeResolves = null;
+  try {
+    await dns.promises.lookup(nodeHost);
+    userNodeResolves = true;
+  } catch (err) {
+    userNodeResolves = false;
+    console.warn(`[agent] impersonate userNode host does not resolve: ${nodeHost} (${err && err.code ? err.code : err})`);
+  }
 
   res.json({
     account: stem,
     accountId: found.data.accountId || null,
     email: found.data.email || null,
+    userNode,
+    userNodeResolves,
     url: `${observerUrl}/admin-impersonate?${params.toString()}`,
   });
 });

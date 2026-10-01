@@ -437,6 +437,28 @@ async function runPeriodicTasks() {
   }
 }
 
+
+// Public panel hostname helpers. config.address can be a region host like
+// eu-de-1.arthmc.xyz (used for SRV / some Cloudflare targets), but the panel
+// itself is always served at {nodeName}.{apex} — e.g. eu-germany-1.arthmc.xyz.
+// Joining nodeName onto the full address produced unresolvable hosts such as
+// eu-germany-1.eu-de-1.arthmc.xyz (see agent impersonateLink userNode).
+function panelApexDomain(address) {
+  const parts = String(address || "arthmc.xyz").split(".").filter(Boolean);
+  if (parts.length >= 2) return parts.slice(-2).join(".");
+  return parts[0] || "arthmc.xyz";
+}
+
+function panelNodeHost(nodeName, address) {
+  const apex = panelApexDomain(address);
+  const name = String(nodeName || "quartz").trim();
+  if (!name) return apex;
+  if (name === apex || name.endsWith("." + apex)) return name;
+  // Drop accidental region labels (eu-germany-1.eu-de-1 → eu-germany-1).
+  const label = name.includes(".") ? name.split(".")[0] : name;
+  return `${label}.${apex}`;
+}
+
 module.exports = { 
   getConfig, 
   readJSON, 
@@ -445,5 +467,7 @@ module.exports = {
   hasAccess, 
   sanitizePath, 
   checkSubscriptions,
-  runPeriodicTasks
+  runPeriodicTasks,
+  panelApexDomain,
+  panelNodeHost
 };
