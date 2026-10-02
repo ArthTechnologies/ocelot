@@ -19,6 +19,7 @@ private.pem
 /assets/migrations.json
 /assets/uploads
 /backups
+/voice-config-changes
 config.json
 accounts.tsv
 servers.tsv
