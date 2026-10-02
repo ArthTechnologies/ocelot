@@ -55,9 +55,11 @@ This monorepo structure keeps both projects in sync and allows coordinated devel
 ## Project Structure
 
 ```
-panel/
+ocelot/
 ├── quartz/          # Backend API server (Node.js/Express)
-└── observer/        # Frontend web interface (SvelteKit)
+├── observer/        # Frontend web interface (SvelteKit)
+├── quartz.sh        # Root-only host setup script for a Quartz node
+└── mycelium.md      # Lessons from agent-driven support investigations
 ```
 
 ---
@@ -68,70 +70,125 @@ panel/
 
 Quartz is the backend API server that handles:
 - Server management and control
-- User authentication (email + Discord OAuth)
+- User authentication (email, Discord and Google OAuth)
 - Stripe payment processing
-- Real-time communication via WebSockets
-- Multi-node routing (Ocelot) for distributed deployments
 - File management, mods/plugins, and terminal access
+- Read-only support tooling for agents (`/agent`, `/mcp`) and approval-gated actions
+
+One Quartz process runs one hosting node. There is no central service: each node has its own `accounts/`, `servers/` and `config.txt`.
 
 ### Tech Stack
 
-- **Runtime**: Node.js
+- **Runtime**: Node.js 18, CommonJS
 - **Framework**: Express.js
-- **Database**: MySQL (XDevAPI)
-- **Real-time**: Socket.io
+- **Storage**: JSON files on disk — there is **no database**. `mysql`, `mysql2` and `@mysql/xdevapi` are in `package.json` but nothing uses them.
+- **Real-time**: none. The terminal, player list and progress endpoints are polled over HTTP. `socket.io` is in `package.json` but unused.
+- **Minecraft servers**: one `docker run eclipse-temurin:<java>` container per server, driven through `docker attach` stdin/stdout (no RCON)
 - **Payments**: Stripe
-- **Deployment**: Docker + FTP support
+- **File access**: SFTP through a single shared `atmoz/sftp` container (`scripts/ftp.js`)
 
 ### Development Commands
 
 ```bash
-# Install dependencies
+cd quartz            # Quartz must run with quartz/ as its working directory
 npm i
-
-# Start development server with auto-reload
-npm run server   # Uses nodemon (runs index.js)
-
-# Start production server
-node run
+node run             # Entry point is run.js; listens on process.env.PORT or 4000
 ```
+
+`npm run server` points at a nonexistent `index.js`, and `npm test` runs `vitest`, which has no specs. Real tests are `quartz/tests/*.node.cjs` (see [Testing](#testing)).
 
 ### Project Structure
 
 ```
 quartz/
-├── run.js              # Main application entry point (31KB)
+├── run.js              # Entry point: supervisor + worker, config merge, migrations, Express, stdin commands
 ├── setup.js            # Initial setup wizard
-├── routes/
-│   ├── accounts.js     # Authentication and account management
-│   ├── info.js         # Server information and details
-│   ├── node.js         # Node/Ocelot routing endpoints
-│   ├── dashboard.js    # Dashboard statistics
-│   ├── checkout.js     # Stripe payment processing
-│   ├── curseforge.js   # CurseForge integration
-│   ├── referrals.js    # Referral system
-│   ├── translate.js    # Translation API
-│   ├── admin.js        # Admin dashboard/lookup endpoints
-│   ├── agent.js        # Localhost-only endpoints for AI agents (e.g. Claude Code)
+├── start.sh            # Production launcher (screen + autorestart + hourly chown of servers/)
+├── routes/             # All mounted at the root — there is no /api prefix
+│   ├── accounts.js     # /accounts — email/Discord/Google signup, signin, reset
+│   ├── info.js         # /info — dashboard server list, error codes 100–106, billing info
+│   ├── node.js         # /node — node info, cross-node data dump (forwardingSecret)
+│   ├── dashboard.js    # Legacy port-4001 dashboard; not mounted (use /admin)
+│   ├── checkout.js     # /checkout — Stripe payment processing
+│   ├── curseforge.js   # /curseforge — CurseForge proxy
+│   ├── referrals.js    # /referrals
+│   ├── translate.js    # /translate — DeepL
+│   ├── admin.js        # /admin — admin dashboard/lookup endpoints (verifyAdmin)
+│   ├── modpackChecks.js # /modpack-checks — public verified-modpack list
+│   ├── agent.js        # /agent — read-only endpoints for agents and support tooling
+│   ├── mcp.js          # /mcp — MCP server exposing /agent as tools
 │   └── server/
-│       ├── index.js    # Server CRUD, mounted at /server
-│       └── restore.js  # Expired-server restore flow, mounted at /server/restore
+│       ├── index.js    # /server — reserve/claim/new, control, mods, modpacks, subdomains
+│       ├── restore.js  # /server/restore — expired-server restore flow (mounted before /server)
+│       ├── access.js   # /server/:id/access — whitelist/ban/kick
+│       ├── files.js    # File manager (paths use * as separator)
+│       ├── settings.js # Settings, startup flags, icon
+│       ├── terminal.js # Console read/write
+│       ├── proxy.js    # Velocity/Waterfall networks
+│       └── scheduler.js # User scheduled tasks
 ├── scripts/
-│   ├── mc.js           # Minecraft server control (start, stop, install)
-│   ├── files.js        # File system operations
-│   ├── ftp.js          # FTP server setup
-│   ├── backups.js      # Server backup management
-│   ├── stats.js        # Server statistics collection
-│   ├── scraper.js      # Mod/plugin scraping (CurseForge, Modrinth)
-│   ├── security.js     # Security utilities
-│   ├── utils.js        # General utilities
+│   ├── mc.js           # Core: server run/stop/kill, install, modpacks, console, players (~136KB)
+│   ├── supervisor.js   # Supervisor that respawns the worker on exit code 75
+│   ├── refreshCode.js  # Hot code reload handoff (reattach to running containers)
+│   ├── utils.js        # readJSON/writeJSON, getConfig, hasAccess, subscription enforcement
+│   ├── files.js        # File system operations, simplifyTerminal
+│   ├── ftp.js          # SFTP container management
+│   ├── backups.js      # Zip backups (+ backupState.js, backupInspection.js)
+│   ├── schedules.js    # Cron scheduler (user + system tasks)
+│   ├── scraper.js      # Server jar scraping into assets/jars
+│   ├── stats.js, commands.js # CPU/memory/disk stats, stale container cleanup
+│   ├── stripe.js       # Stripe helpers
 │   ├── accountLinking.js # Cross-login-method account lookup/linking helpers
+│   ├── freeSlots.js    # Which servers free slots cover
 │   ├── modpackChecker.js # Automated boot-check of popular modpacks
+│   ├── diagnostics.js  # Ring buffers of swallowed errors and console lines
 │   ├── logPrefix.js    # Derives the [script] tag on every console line
-│   └── migrations.js   # Database migrations
-├── config.txt          # Configuration file (API keys, settings)
-└── servers/            # Running server instances
+│   ├── agentCatalog.js # Tool list shared by /mcp and /agent/catalog
+│   ├── agentActions.js # Closed verb list for /agent/actions (+ nodeRefreshAction.js, serverVersionAction.js)
+│   ├── migrations.js   # One-off data migrations over the JSON files
+│   └── security/
+│       ├── pathtraversal.js # resolveInServer and friends
+│       └── rce.js      # execFile/curl helpers, input validators, file-access keys
+├── tests/              # node:test suites (*.node.cjs)
+├── assets/             # data.json, schedules.json, jars/, template/config.txt, mod filter lists
+├── config.txt          # key=value settings (rebuilt from assets/template/config.txt on boot)
+├── accounts/           # One JSON file per login method
+├── servers/            # One folder per Minecraft server, bind-mounted into its container
+├── trashbin/           # Servers moved out after their subscription lapsed (never auto-purged)
+├── backups/            # Zip backups per server
+└── logs/               # subscriptions.json, modpackChecks.json, crash.txt, …
 ```
+
+### How Quartz Works (read before changing code)
+
+Most mistakes in this repo come from assuming a conventional Express + database app. These are the conventions the code actually follows.
+
+**Storage**
+- All state is JSON on disk: `accounts/{type}:{identifier}.json`, `servers/{id}/server.json`, `assets/data.json` (server states, `tempToken`), `assets/schedules.json`, `logs/*.json`. Read and write through `utils.readJSON`/`utils.writeJSON`. There is no locking, so keep each read-modify-write synchronous — don't `await` between the read and the write.
+- `readJSON` never throws: a missing or corrupt file returns `{}`. In auth code, `token === account.token` is therefore true when both the header and the account are missing. Check that the token is a non-empty string, or use `utils.hasAccess`.
+- Several routers read `assets/data.json` once at require time. That object is a boot-time snapshot — re-read the file inside the handler, and never write the snapshot back.
+- `account.servers` holds ids as strings and may include `"{id}:freed"` markers. `server.allowedAccounts` is a **comma-separated string**, not an array. Compare normalized ids; `JSON.stringify(list).includes(id)` matches `5` inside `15`.
+- `accounts.tsv`/`servers.tsv` are legacy mirrors still written by `writeAccount`/`writeServer`. JSON is the source of truth.
+
+**Process and config**
+- The working directory must be `quartz/`; every path is relative.
+- `node run.js` is a supervisor that forks itself as the worker (`QUARTZ_WORKER=1`). A worker exiting with code **75** is respawned and reattaches to the still-running containers (`scripts/refreshCode.js`); this is how `refreshCode` and the `node.refreshCode` action hot-reload code. Startup code must work both on a cold boot and on a reattach.
+- Requiring a module has side effects: `utils.js` constructs Stripe from `config.txt`, `mc.js` starts intervals, `security/rce.js` generates keys, routers read `assets/data.json`. Circular requires (`utils` ↔ `accountLinking`, `utils` ↔ `ftp`) are broken with lazy `require()` inside functions — don't hoist them.
+- `config.txt` values are all **strings** (`config.mode === "provider"`, `JSON.parse(config.dockerMode)`, `parseInt(config.idOffset)`). It is rebuilt from `assets/template/config.txt` on every boot, keeping only template keys, so a new key must be added to the template.
+- `unhandledRejection`/`uncaughtException` are logged and swallowed, so a thrown promise looks like a hang rather than a crash.
+
+**Servers**
+- `mc.getState(id)` returns strings: `"false"`, `"starting"`, `"installing"`, `"true"`, `"stopping"`, and `"disconnected"` after a failed reattach. Compare explicitly; `if (mc.getState(id))` is always truthy.
+- `mc.run()` takes positional arguments and treats an undefined `isNew` as `true`, which overwrites `server.properties` from templates. Restarts must pass `false` as the 7th argument: `run(id, undefined, undefined, undefined, undefined, undefined, false)`. `run()` silently returns unless the state is `"false"`.
+- The game port is `10000 + id`, recomputed and restamped into `server.properties` and plugin configs on every start (`+66` map web port, `+33` voice chat UDP). Never persist a port or hand-edit one in a file.
+- The console is an in-memory string per server; a server is online once that buffer contains `Done (`. The online player list is parsed inside `readTerminal()`, which shares one read cursor — read-only consumers should use `getTerminalTail()`.
+
+**Security**
+- Auth is the `username` header (the account file stem, e.g. `email:a@b.com` or `discord:name`) plus the `token` header. Solo mode (`mode=solo`) skips auth. Admin routes additionally require `adminAccess: true`.
+- File-route paths use `*` as the directory separator (`/server/5/files/read/world*level.dat`). Resolve them with `security/pathtraversal.js` `resolveInServer()`; `sanitizePath` alone is not a boundary.
+- Never build shell strings from user input. Use `security/rce.js` (`execFileAsync`, `curl`, `assertNumericId`, `isSafeStartupFlags`, `isAllowedURL`).
+
+**Modes** (`config.txt` `mode`): `solo` (no accounts or payments), `user` (accounts, no payments), `provider` (accounts + Stripe, with subscription enforcement that stops and bins unpaid servers).
 
 ### Key Features
 
@@ -248,9 +305,9 @@ A CurseForge author can switch off third-party downloading for their mod, and th
 - Frontend: `ManualModsModal.svelte` (opened from the window event, with a 10s poll of the endpoint as a tab-independent backstop) lists each mod with its CurseForge download link and matches staged files back to the expected `fileName`.
 
 #### Multi-Node Support (Ocelot)
-- Distribute servers across multiple backend instances
-- Node registry and routing
-- Load balancing
+Each node is a fully independent Quartz instance with its own `accounts/`, `servers/` and `config.txt` — no shared state, no central registry and no load balancing. Nodes differ by `nodeName`, `address` and a non-overlapping `idOffset`/`maxServers` id range; `/server/reserve` hands out ids from that range. The public panel host is `{nodeName}.{apex}` (`utils.panelNodeHost`).
+- Observer pins a user to one node by storing `localStorage.userNode`, which becomes its `apiurl`. The per-server `usingOcelot`/`getServerNode()` routing in `req.ts` is effectively dead: `PUBLIC_USING_OCELOT` sets `usingOcelot = false`.
+- Support tooling (Vega/Resolve, the Arth Hosting MCP connectors) talks to each node's `/agent` and `/mcp` separately.
 
 #### Panel Console Logging
 The console wrapper at the top of `run.js` prints `[timestamp] [tag] message`, where the tag is derived from the **call site** by `scripts/logPrefix.js` — `[mc]`, `[info]`, `[server/files]`, `[quartz]` for run.js, package name for node_modules. Nothing needs to opt in, so new scripts and routes are tagged automatically.
@@ -300,6 +357,7 @@ The console wrapper at the top of `run.js` prints `[timestamp] [tag] message`, w
     - `GET /agent/account/resetState?email=|accountId=|account=` — "Account > Get Reset State". `accounts/{type}:{identifier}.json` + Stripe API (`getCustomerCreationDate`).
     - `GET /agent/account/servers?email=|accountId=|account=` — "Account > Get Owned Servers". `accounts/{type}:{identifier}.json` joined against `servers/{id}/server.json`, falling back to `trashbin/{id}-{owner}/server.json` when the live folder is gone (see Trashbin fallback above) — `missing: true` alone no longer means the data is gone, check `trashed`/`archivedAt`.
     - Account lookups (all four above + Stripe subscriptions) resolve a caller-supplied identifier in this order: the account **file stem** `{provider}:{identifier}` (e.g. `discord:6iq_`) passed as `account=` — or as `accountId=` when it has the `x:y` shape — then a raw `data.accountId` UUID, then an exact `data.email`. The stem path exists because external callers (the Resolve support app, the "god" tool) hold an id that decodes to `{node}*{provider}:{username}`, never the internal UUID. **Caveat:** for `email`/`google` accounts the decoded `username` is a lossy prefix of the real identifier (`wrennuin@gmail.com` → `…email:wrennui`), so the stem won't match — those callers must pass the full `acc_…` string (it often equals `data.accountId` verbatim) or the billing `email=`. A missed lookup returns `404 { error, reason: "account_not_found" }` — distinct from an unrouted path so a caller can tell "wrong identifier" from "endpoint missing".
+    - `GET /agent/account/impersonateLink?email=|accountId=|account=` — "Account > Get Admin Impersonate Link". The Observer `/admin-impersonate` URL for the account. Unlike every other route it **returns the account's live session token**, so treat the URL as a credential: hand it only to the admin who asked. Returns `no_token` if the account has never signed in.
     - `GET /agent/account/byServer?serverId=` — "Account > Get Account By Server". `servers/:id/server.json` `accountId`, falling back first to `trashbin/{id}-{owner}/server.json` (Trashbin fallback above) then to a scan of `accounts/*.json` `servers` arrays. For a ticket that only names a server, live or freed.
   - Server
     - `GET /agent/server/:id/state` — "Server > Get State". In-memory `scripts/mc.js` state.
@@ -312,6 +370,12 @@ The console wrapper at the top of `run.js` prints `[timestamp] [tag] message`, w
     - `GET /agent/server/:id/listDir?path=` — "Server > List Directory". Non-recursive listing (name/type/size/mtime, ≤500 entries) of one dir under `servers/:id/...`, path-traversal-checked. `path` defaults to the server root. Trashbin fallback applies; response carries `trashed`.
     - `GET /agent/server/:id/fileText?path=&maxBytes=` — "Server > Read Text File". Bounded read (default 20KB, cap 200KB, returns the **last** `maxBytes` so a log tail is the default) of one text-shaped file (`.log .txt .properties .yml .yaml .json .mcmeta .toml .cfg .conf .ini .sh .bat`) under `servers/:id/...`, path-traversal-checked. Any other extension is refused. Also reads rotated `.log.gz` logs (`logs/2026-09-20-3.log.gz`): they are gunzipped in memory and sliced like a plain file, so `totalBytes`/`returnedBytes`/`truncatedStart` describe the decompressed text and the response adds `compressed: true` and `compressedBytes`. Only `.log.gz` is accepted, not arbitrary `.gz`, and an archive over 8MB compressed or inflating past 32MB is refused (413) rather than read; a corrupt one is a 422. Trashbin fallback applies; response carries `trashed`.
     - `GET /agent/server/:id/logScan?lines=` — "Server > Scan Latest Log". Tail of `logs/latest.log` (default 80 lines, cap 400) + error/fatal/stacktrace/"can't proceed" lines from its last ~1MB (≤120) + newest `crash-reports/*.txt` name+mtime. For "why won't this server start". Trashbin fallback applies; response carries `trashed`.
+    - `GET /agent/server/:id/backups?limit=&offset=` — "Server > Get Backups". World-only ZIP inventory under `backups/{id}/`, newest first, with sizes, dates and in-memory job progress (`scripts/backupInspection.js`). Keyed by reusable slot id, not customer — confirm ownership separately.
+    - `GET /agent/server/:id/backups/:timestamp/contents?limit=&offset=` — "Server > List Backup Contents". ZIP directory listing of one backup; never extracts or restores. Refuses an in-progress backup, unsafe identifiers and symlinks.
+    - `GET /agent/server/:id/backups/progress` — "Server > Get Backup Progress". In-memory backup job state; lost on restart, and `null` doesn't mean no backup ran.
+    - `GET /agent/server/:id/bootCheck/progress` — "Server > Get Boot Check Progress". Outcome of a `server.verifyBoot` watch job (`online`, `crashed`, `never_started`, `timed_out`), kept for 15 minutes.
+    - `GET /agent/server/:id/restore/plan?email=|accountId=|account=` — "Server > Get Restore Plan". The same `buildRestorePlan()` the customer's Restore button uses (see [Restoring an Expired Server](#restoring-an-expired-server)). Reserves nothing.
+    - `GET /agent/server/:id/restore/progress` — "Server > Get Restore Job Progress". The nine-step status of a restore job, whichever side started it; kept for 15 minutes.
     - `GET /agent/server/:id/trashInfo` — "Server > Get Trashed Server Diagnostics". World size, player count, last-modified date (`getLastModified`) and integrity warnings (`getWarnings`: `missing_world`, `missing_jar`, `missing_server_json`) for a server, live or trashed — same logic as `routes/server/restore.js`'s restore-plan helpers, duplicated locally since that file is a router built around an authenticated customer session, not a library. Source: `servers/:id/...` or `trashbin/{id}-{owner}/...`, resolved via `resolveServerRoot()`.
   - Modpack
     - `GET /agent/server/:id/modpack/status` — "Modpack > Get Download Status". In-memory `scripts/mc.js` download state.
@@ -337,7 +401,7 @@ The console wrapper at the top of `run.js` prints `[timestamp] [tag] message`, w
 
 #### Agent Actions (`/agent/actions`)
 The only routes under `/agent` that change anything. Defined in `scripts/agentActions.js` as a **closed verb list, not a write proxy** — each verb is a named, reviewed operation with a fixed blast radius, and adding one is a code change someone reads.
-- Current verbs: `server.restart`, `server.start`, `server.stop`, `server.clearLoaderArtifacts` (deletes the `libraries/`, `.fabric/`, `versions/` caches that make a half-finished software switch report a bogus install failure), `server.remountFtp` (the "my files are empty over FTP" stale-mount case), `account.resetPasswordAttempts`, `account.grantFreeServer` (adds one to `freeServers` - only that JSON field changes, no server is created/restored).
+- Current verbs: `server.restart`, `server.start`, `server.stop`, `server.verifyBoot` (starts a stopped server and watches it as a background job — read the outcome with `/agent/server/:id/bootCheck/progress`), `server.restore` (runs the customer restore flow's own `buildRestorePlan()`/`runRestore()`; refuses `live`, `conflict` and `not_owned`), `server.changeVersion` (see [Mycelium version changes through Vega](#mycelium-version-changes-through-vega)), `server.clearLoaderArtifacts` (deletes the `libraries/`, `.fabric/`, `versions/` caches that make a half-finished software switch report a bogus install failure), `server.remountFtp` (the "my files are empty over FTP" stale-mount case), `account.resetPasswordAttempts`, `account.grantFreeServer` (adds one to `freeServers` - only that JSON field changes, no server is created/restored), and `node.refreshCode` (`scripts/nodeRefreshAction.js`: `git pull --ff-only` then the supervised hot reload; refuses unless Docker mode, a clean tracked tree with no local commits ahead, no installs/backups/modpack checks running, and every server settled at `"true"` or `"false"`).
 - **Nothing that destroys customer data is here, and nothing that does should be added.** Deleting a server, deleting a backup, or anything unrecoverable on one HTTP call stays in the panel behind a human looking at the screen.
 - `GET /agent/actions` lists the verbs. `POST /agent/actions/:verb/preflight` reports what the verb would do to that exact target right now — current state, the effect in plain language, and whether it refuses outright — and changes nothing; a refusal is a 200 with `ok: false`, since the caller asked a question and got an answer. `POST /agent/actions/:verb/run` preflights again itself and refuses on the same terms with a 409, so a target that moved between approval and execution stops rather than being acted on from a stale picture.
 - Writes are logged for **every** caller including loopback (`[agent] ACTION <verb> by <who> args=…`), unlike the read audit line which skips local traffic.
@@ -356,61 +420,65 @@ The only routes under `/agent` that change anything. Defined in `scripts/agentAc
 
 #### Configuration
 
-The `config.txt` file contains:
-```
-MYSQL_HOST=
-MYSQL_PORT=
-MYSQL_USERNAME=
-MYSQL_PASSWORD=
-MYSQL_DATABASE=
-DISCORD_OAUTH_ID=
-DISCORD_OAUTH_SECRET=
-STRIPE_API_KEY=
-STRIPE_WEBHOOK_SECRET=
-SERVER_PORT=5000
-PROVIDER_MODE=false
-DOCKER_MODE=true
-```
+`config.txt` is plain `key=value` text, parsed by `utils.getConfig()` into an object of **strings**. `assets/template/config.txt` is the authoritative key list, with a comment on each key; `run.js` rebuilds `config.txt` from it on every boot and drops keys the template doesn't have. Main keys: `nodeName`, `address`, `idOffset`, `maxServers`, `mode` (`solo`/`user`/`provider`), `dockerMode`, `serverStorageLimit`, `curseforgeKey`, `stripeKey`, `googleOAuthId`/`googleOAuthSecret`, the plan product ids `basic`/`plus`/`premium`/`max`, `testingMode` (caps containers at 1GB), `deeplKey`, `pepper`, `cloudflare*`, `enableVirusScan`, `enableFreeTrial`, `setup`. Optional keys read elsewhere (for example `modpackCheckServerId`) fall back to a default when absent.
+
+The HTTP port is not a config key: Quartz listens on `process.env.PORT`, default **4000**. Each module reads the config at require time, so changes need a restart or a `refreshCode`.
 
 ### API Patterns
 
-Most endpoints require authentication via:
-- `Authorization: Bearer [token]` header, or
-- `X-User-Token` and `X-User-Email` headers
+Routers are mounted at the root (`/server`, `/info`, `/accounts`, `/checkout`, `/admin`, `/agent`, `/mcp`, `/node`, `/referrals`, `/curseforge`, `/translate`, `/modpack-checks`, and `extensions/*.js` at `/x/<name>`). There is no `/api` prefix.
 
-Example route structure:
+Authenticated requests send two headers: `username` (the account file stem, e.g. `email:a@b.com`) and `token`. Some OAuth and password-reset flows use query parameters instead.
+
 ```javascript
-// routes/accounts.js
-app.post('/api/auth/login', async (req, res) => {
-  const { email, password } = req.body;
-  // Validate credentials
-  // Generate token
-  // Return token and accountId
+// routes/server/*.js — typical shape
+router.post("/:id/something", function (req, res) {
+  const email = req.headers.username;
+  const token = req.headers.token;
+  const account = readJSON("accounts/" + email + ".json");
+  if (!utils.hasAccess(token, account, req.params.id)) {
+    return res.status(401).json({ msg: "Invalid credentials." });
+  }
+  // …
+  res.status(200).json({ msg: "Success." });
 });
 ```
+
+Errors are `res.status(4xx).json({ msg })`. `routes/info.js` uses numeric `error.code`s (100–106) that Observer keys on — don't renumber them. Route order matters: `/server/restore` is mounted before `/server`, and literal paths in `routes/server/index.js` (`/reserve`, `/claim/:id`, `/new/:id`) must stay ahead of `/:id` patterns.
 
 ### Common Tasks
 
 #### Adding a New API Endpoint
 
-1. Create function in appropriate route file (`routes/`)
-2. Use Express request/response pattern
-3. Include authentication check if needed
-4. Return JSON response
-5. Document in wiki
+1. Add it to the matching router in `routes/` and match the surrounding style (callbacks/sync fs, `readJSON`/`writeJSON`, `res.status(...).json({ msg })`).
+2. Check access with `utils.hasAccess(token, account, id)` rather than comparing tokens by hand.
+3. Resolve any user-supplied path with `resolveInServer()` and run any subprocess through `security/rce.js` helpers.
+4. If Observer consumes it, add a function to `observer/src/lib/scripts/req.ts`.
+5. Agent-facing endpoints follow the checklist under [Agent Routes](#agent-routes-agent).
 
 #### Working with Servers
 
-1. Server instances stored in `servers/` directory
-2. Use `scripts/mc.js` for Minecraft server control
-3. Use `scripts/files.js` for file operations
-4. WebSocket events for real-time updates via Socket.io
+1. Each server lives in `servers/{id}/` (the literal Minecraft directory) with its record in `servers/{id}/server.json`.
+2. Control servers through `scripts/mc.js` (`run`, `stop`/`stopAsync`, `kill`/`killAsync`, `writeTerminal`, `getState`).
+3. Use `scripts/files.js` for file operations and `routes/server/files.js` for the file manager.
+4. Before reporting on or changing a server, check `server.json`'s `accountId` against the caller's email group — a freed id can be reassigned, so a folder doesn't prove ownership.
 
-#### Database Operations
+#### Working with Stored Data
 
-1. Use MySQL XDevAPI from `@mysql/xdevapi` package
-2. Connection typically established in `run.js`
-3. Queries should be parameterized for security
+1. Use `readJSON`/`writeJSON` from `scripts/utils.js`; there is no database.
+2. Keep each read-modify-write synchronous to avoid lost updates.
+3. One-off data changes go in `scripts/migrations.js`, tracked by a flag in `assets/migrations.json` so each runs once.
+
+### Testing
+
+Tests are `node:test` suites in `quartz/tests/*.node.cjs`. Install dependencies first (`cd quartz && npm i`), then run from the repository root:
+
+```bash
+node --test quartz/tests/<name>.node.cjs
+node --check quartz/path/to/file.js   # quick syntax check
+```
+
+`refreshCode.docker.node.cjs` needs Docker and `QUARTZ_DOCKER_TEST=1`. Because requiring most modules touches `config.txt`, Stripe and the disk, tests either slice a function out of the source with `vm` or use a `create*(deps)` factory with stubbed dependencies (`createRefreshAction`, `createVersionAction`), inside a temporary working directory. Write new logic so it can be tested the same way.
 
 ---
 
@@ -420,17 +488,17 @@ app.post('/api/auth/login', async (req, res) => {
 
 Observer is the user-facing web interface built with SvelteKit. It:
 - Provides dashboard for server management
-- Handles real-time server monitoring
+- Shows server status, console and players (polled over HTTP)
 - Manages authentication and account settings
 - Integrates with Stripe for payments
 - Allows mod/plugin browsing and installation
 
 ### Tech Stack
 
-- **Framework**: SvelteKit with Svelte 3
-- **Styling**: TailwindCSS + DaisyUI + SCSS
-- **Icons**: Lucide Icons (svelte-lucide)
-- **Build**: Vite
+- **Framework**: SvelteKit 1 with **Svelte 3** — use `export let`, `$:` and `on:click`, not runes
+- **Styling**: TailwindCSS 3 + DaisyUI 4 + SCSS
+- **Icons**: `lucide-svelte`
+- **Build**: Vite, `adapter-node`
 - **Type Checking**: TypeScript
 
 ### Development Commands
@@ -449,10 +517,10 @@ npm run build
 npm run preview
 
 # Type-check Svelte components
-npm check
+npm run check
 
 # Type-check in watch mode
-npm check:watch
+npm run check:watch
 ```
 
 ### Project Structure
@@ -461,25 +529,30 @@ npm check:watch
 observer/
 ├── src/
 │   ├── routes/               # SvelteKit file-based routing
-│   │   ├── (login)/          # Protected routes (require auth)
-│   │   ├── (nologin)/        # Public routes (auth pages)
-│   │   └── (redirects)/      # Utility redirects
+│   │   ├── (login)/          # Protected routes (dashboard, server, newserver, billing, expired, admin, …)
+│   │   ├── (nologin)/        # Public routes (login, signup, OAuth callbacks)
+│   │   ├── (redirects)/      # Utility redirects
+│   │   └── admin-impersonate/, dev-login/, reset-password/, api/nodeInfo/
 │   ├── lib/
 │   │   ├── components/       # Reusable Svelte components
 │   │   │   ├── ui/           # Generic UI components (Modal, Alert, etc.)
 │   │   │   ├── buttons/      # Button variants
-│   │   │   ├── pages/        # Page-specific components
-│   │   │   └── layout/       # Layout wrapper components
+│   │   │   ├── pages/        # Page-specific components (PlayerList, ManualModsModal, RestoreAccessModal, …)
+│   │   │   ├── layout/       # Layout wrapper components
+│   │   │   └── util/
 │   │   ├── stores/           # Svelte writable stores (localStorage persisted)
 │   │   │   ├── token.ts      # Auth token
-│   │   │   ├── accountEmail.ts
-│   │   │   └── darkMode.ts   # Theme preference
+│   │   │   ├── accountEmail.ts # Account file stem (e.g. email:a@b.com), sent as the username header
+│   │   │   ├── darkMode.ts   # Theme preference
+│   │   │   └── terminalPrefs.ts
 │   │   └── scripts/
-│   │       ├── req.ts        # Main API client (21KB - handles all backend communication)
+│   │       ├── req.ts        # Main API client (~43KB - handles all backend communication)
+│   │       ├── fileMoves.ts  # File-manager paths with * separators
 │   │       ├── i18n.ts       # Internationalization
 │   │       ├── utils.ts      # Helper functions
 │   │       └── translations.ts
-│   └── app.svelte            # Root component
+│   ├── hooks.server.ts       # Node monitoring when PUBLIC_MULTINODE is set
+│   └── app.html
 ├── static/                    # Static assets
 ├── .env                       # Environment variables (local development)
 └── svelte.config.js           # SvelteKit configuration
@@ -490,28 +563,32 @@ observer/
 Configure via `.env` file (development) or Docker environment variables:
 
 ```env
-PUBLIC_API_URL=http://localhost:5000/    # Quartz backend address
+PUBLIC_API_URL=http://localhost:4000/    # Quartz backend address (default when unset)
+PUBLIC_MODE=provider                     # solo / user / provider, matching Quartz
+PUBLIC_MULTINODE=false                   # Enable multi-node node monitoring
+PUBLIC_ALL_NODES=https://a/,https://b/   # Comma-separated node URLs
 PUBLIC_STRIPE_KEY=pk_...                 # Stripe public key
-PUBLIC_STRIPE_PAYMENT_LINK=https://...   # Stripe customer portal
 PUBLIC_USING_CURSEFORGE=false            # Enable CurseForge support
-PUBLIC_USING_OCELOT=false                # Enable multi-node routing
 PUBLIC_LR_URL=https://api.modrinth.com   # Labrinth instance URL
 PUBLIC_CUSTOMER_PORTAL_LINK=https://...  # Stripe customer portal link
+PUBLIC_GOOGLE_OAUTH_ID=...               # Google sign-in client id
+PUBLIC_SITE_URL=https://arthmc.xyz       # Public site URL
 ```
+
+`PUBLIC_USING_OCELOT` is still read but does nothing useful: setting it sets `usingOcelot = false`.
 
 ### Key Architecture
 
 #### API Communication (`req.ts`)
 
 Central hub for all backend API calls:
-- Reads `PUBLIC_API_URL` environment variable
-- Manages authentication headers (token, email/username)
-- Handles Ocelot multi-node routing
-- Provides typed functions for all endpoints
+- Base URL precedence: `localStorage.userNode` (the user's pinned node), then `PUBLIC_API_URL`, then `http://localhost:4000/`. The `redrict` window event re-reads `userNode`.
+- The shared `GET`/`POST`/`DELETE` request templates send `token` and `username` headers from `localStorage` (`token`, `accountEmail`).
+- One hand-written function per endpoint, building URLs like `apiurl + "server/" + id + "/..."` — no `/api` prefix.
 
 Pattern:
 ```javascript
-export function getServers(email: string) {
+export function getServers(em: string) {
   let url = apiurl + "info/servers?accountId=" + localStorage.getItem("accountId");
   return fetch(url, GET).then(res => res.text()).then(...)
 }
@@ -519,10 +596,10 @@ export function getServers(email: string) {
 
 #### Authentication Flow
 
-1. User logs in via email or Discord OAuth
+1. User logs in via email, Discord or Google OAuth (`/accounts/email/signin/`, `/accounts/discord/`, `/accounts/google/`)
 2. Backend returns `token` and `accountId`
-3. Both stored in localStorage
-4. All subsequent requests include token/email in headers
+3. Both are stored in localStorage, along with `accountEmail` (the account file stem) and `userNode` (the node the account lives on)
+4. All subsequent requests send the `token` and `username` headers
 5. Stores hydrated from localStorage on app load
 
 #### Component Pattern
@@ -560,7 +637,7 @@ Uses SvelteKit's file-based routing with group folders:
 
 - **TailwindCSS**: Utility-first CSS framework
 - **DaisyUI**: Component library built on Tailwind
-- **SCSS**: Custom component styles in `components.scss`
+- **SCSS**: Custom component styles in `src/lib/styles/components.scss`
 - **Dark/Light Mode**: Handled by `theme-change` library
 
 ### Common Tasks
@@ -568,9 +645,10 @@ Uses SvelteKit's file-based routing with group folders:
 #### Adding a New API Endpoint
 
 1. Add function to `req.ts` following existing pattern
-2. Use `apiurl` or `getServerNode(id)` for base URL
-3. Include token/email in headers
+2. Use `apiurl` for the base URL (`getServerNode(id)` is legacy; per-server routing is disabled)
+3. Use the shared `GET`/`POST`/`DELETE` templates so the `token`/`username` headers are included
 4. Return parsed JSON response
+5. Before renaming a Quartz response field, grep `observer/src` for it
 
 #### Creating a New Page
 
@@ -594,7 +672,9 @@ Uses SvelteKit's file-based routing with group folders:
 3. **Request Templates**: GET, POST, DELETE objects contain headers for consistency
 4. **Event Dispatching**: Uses `window.dispatchEvent()` for cross-component communication
 5. **Localization**: Translation strings exist but i18n may not be fully implemented
-6. **Icons**: Lucide Icons (svelte-lucide) for all UI icons
+6. **Icons**: `lucide-svelte` for all UI icons
+7. **String contracts with Quartz**: `Terminal.svelte` matches the manual-mods console line verbatim, the dashboard and `/expired/{id}` key on `routes/info.js` error codes 100–106, and file-manager paths use `*` separators (`fileMoves.ts`)
+8. Ignore `vite.config.js.timestamp-*.mjs` files — they are leftover build artifacts
 
 ---
 
@@ -607,25 +687,24 @@ Observer communicates with Quartz via HTTP/REST API:
 ```
 Observer (http://localhost:5173)
     ↓
-Quartz API (http://localhost:5000/api/...)
+Quartz (http://localhost:4000/..., or the user's pinned node)
     ↓
 Returns JSON responses
 ```
 
 **Key API Endpoints** (from Observer's `req.ts`):
-- `/api/auth/login` - Authentication
-- `/api/info/servers` - List user's servers
-- `/api/server/start`, `/api/server/stop` - Server control
-- `/api/mods/search` - Mod search (Modrinth/CurseForge)
-- `/api/checkout` - Payment processing
+- `/accounts/email/signin/`, `/accounts/discord/`, `/accounts/google/` - Authentication
+- `/info/servers` - List user's servers (with error cards 100–106)
+- `/server/reserve`, `/server/claim/:id`, `/server/new/:id` - Server creation
+- `/server/:id/...` - Server control, files, settings, terminal, access
+- `/checkout/...` - Payment processing
 
 ### Real-time Updates
 
-Uses WebSockets (Socket.io) for real-time communication:
-- Server status changes
-- Player online/offline events
-- Terminal output streaming
-- Console command responses
+There are no WebSockets. Observer polls Quartz over HTTP:
+- `GET /server/:id/terminal` for console output (and the player list, which Quartz parses from the console)
+- `POST /server/:id/terminal?cmd=` to send a console command
+- Per-feature progress endpoints for modpack downloads, backups and restores
 
 ---
 
@@ -633,29 +712,32 @@ Uses WebSockets (Socket.io) for real-time communication:
 
 ### Docker
 
-Both projects include Dockerfiles for containerized deployment:
+Both projects include Dockerfiles. Production Quartz nodes don't use the Quartz image: each Minecraft server is itself a Docker container started by Quartz, so Quartz runs on the host (below).
 
-**Quartz**:
+**Quartz** (image `WORKDIR` is `/usr/src/observer`, despite the name):
 ```bash
 docker build -t quartz .
-docker run -p 5000:5000 -v ./servers:/app/servers quartz
+docker run -p 4000:4000 -v ./servers:/usr/src/observer/servers quartz
 ```
 
 **Observer**:
 ```bash
 docker pull arthmc/observer:latest
-docker run -p 3000:3000 -e PUBLIC_API_URL=http://quartz:5000/ arthmc/observer:latest
+docker run -p 3000:3000 -e PUBLIC_API_URL=http://quartz:4000/ arthmc/observer:latest
 ```
 
 ### Non-Docker
 
 Both can run standalone with Node.js:
 
-**Quartz**:
+**Quartz**: `quartz.sh` (repo root, run as root) prepares a host. `quartz/start.sh` is the production launcher: it runs `scripts/autorestart.sh` (`node run` in a loop) inside a `screen` session and keeps an hourly `chown` of `servers/` so the container UID and SFTP can write. Requires Linux, Docker, and `curl`/`zip`/`unzip` on PATH.
 ```bash
+cd quartz
 npm i
 node run
 ```
+
+Deployed nodes are updated with the `node.refreshCode` agent action (via Vega approval), which pulls the configured upstream and hot-reloads without stopping customer servers.
 
 **Observer**:
 ```bash
@@ -671,18 +753,19 @@ node build
 ### Making Changes
 
 1. **Backend Changes**:
-   - Modify files in `quartz/` (restart server automatically with nodemon)
-   - Test endpoints with tools like Postman or curl
+   - Modify files in `quartz/` and restart `node run` (there is no auto-reload; on a running node, the `refreshCode` stdin command hot-reloads)
+   - Test endpoints with curl, sending the `username` and `token` headers
+   - Run `node --check` on changed files and the relevant `quartz/tests/*.node.cjs` suites
    - Check `config.txt` for required settings
 
 2. **Frontend Changes**:
    - Modify files in `observer/` (hot reload in dev mode)
    - Verify `PUBLIC_API_URL` points to running Quartz instance
-   - Run type checking: `npm check`
+   - Run type checking: `npm run check`
 
 ### Testing the Integration
 
-1. Start Quartz backend: `cd quartz && npm run server`
+1. Start Quartz backend: `cd quartz && node run`
 2. Start Observer frontend: `cd observer && npm run dev`
 3. Navigate to http://localhost:5173
 4. Create account and test server creation
@@ -691,18 +774,18 @@ node build
 
 ## Important Notes
 
-- **Modes**: Quartz supports "Non-provider mode" (single user) and "Provider mode" (multi-tenant with payments)
-- **Configuration**: Most settings require restart of Quartz server
-- **Database**: Both modes use MySQL; provider mode uses additional features
-- **Security**: Use Docker for security if port-forwarding
-- **Dependencies**: Requires `zip` and `curl` commands on host system
+- **Modes**: `solo` (single user, no auth), `user` (accounts, no payments) and `provider` (accounts + Stripe)
+- **Configuration**: Settings are read at require time, so changes need a restart or `refreshCode`
+- **Storage**: All modes store everything as JSON files; there is no database
+- **Security**: Use Docker mode for security if port-forwarding (it is also required for SFTP)
+- **Dependencies**: Requires Docker plus `zip`, `unzip` and `curl` on the host
 
 ---
 
 ## Useful Resources
 
-- Main Wiki: Check GitHub wiki for API documentation
-- Next Branch: Development happens on `next` branch, not `main`
+- Branches: `main` is the only long-lived branch; feature work goes on `claude/*` branches and merges by PR
+- `mycelium.md`: lessons from agent-driven customer support investigations
 - Contributing: See README files in each project for contribution guidelines
 
 ### Mycelium version changes through Vega
