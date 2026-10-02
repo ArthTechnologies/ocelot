@@ -80,3 +80,32 @@ containers. It verifies unchanged workload identity, restored console commands,
 and file transfers over the same SFTP session across three application workers;
 it does not launch a full Minecraft server. It requires Docker, `ssh-keygen`, and
 `sftp`, and removes its test containers afterward.
+
+### Read-only backup tools
+
+The node's `/mcp` and `/agent/catalog` expose `get_server_backups`,
+`list_backup_contents`, and `get_backup_progress`. Corresponding REST reads:
+
+- `GET /agent/server/:id/backups?limit=50&offset=0`
+- `GET /agent/server/:id/backups/:timestamp/contents?limit=100&offset=0`
+- `GET /agent/server/:id/backups/progress`
+
+These inherit existing agent admin authentication and non-local request auditing;
+this change does not introduce customer-scoped credentials. They never return
+file-access keys, download links, or file payloads, and cannot trigger backups,
+restore, delete, or extract. Importing diagnostics does not start the scheduler.
+Only regular timestamp-named ZIPs under a real `backups/:id` directory are listed;
+symlinked directories are refused and symlinked archives are omitted from inventory
+and refused by content inspection. Contents are paginated
+ZIP-directory metadata, not an integrity/CRC test.
+
+Backups contain only `world`, not the whole server. Slot ids can be reused and
+backup archives record no customer identity, so confirm ownership separately
+before attributing old backups to a customer. Inventory labels untracked files
+`unverified`; ZIP presence or a readable directory does not establish restorability.
+Retention depends on free space, with no fixed expiry recorded. Progress is
+in-memory, clears shortly after success, and resets on restart; historical job
+logs are not available through these tools. Deploy the reviewed code to each
+relevant node and refresh the client's MCP tool discovery to expose the tools.
+
+Validation: `node --test tests/backupInspection.node.cjs` from `quartz`.

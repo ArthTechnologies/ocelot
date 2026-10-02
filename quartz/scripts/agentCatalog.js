@@ -149,6 +149,24 @@ const TOOLS = [
   // Server
   // -------------------------------------------------------------------------
   {
+    id: "server-backups", name: "get_server_backups", title: "Server > Get Backups",
+    description: "Read-only inventory of this node's world-only ZIP backups for a server slot, newest first, with sizes, dates and current in-memory job progress. No keys or download URLs. Missing directories return an empty inventory; read failures are errors. Backups are keyed by reusable slot id, NOT customer: confirm ownership separately. Presence does not prove completion or restorability. Retention is space-based, with no recorded expiry. limit defaults to 50 (max 200); use nextOffset to paginate.",
+    route: "/server/{id}/backups",
+    inputSchema: { type: "object", properties: { id: SERVER_ID, limit: { type: "integer", minimum: 1, maximum: 200 }, offset: { type: "integer", minimum: 0, maximum: 1000000 } }, required: ["id"] },
+  },
+  {
+    id: "server-backup-contents", name: "list_backup_contents", title: "Server > List Backup Contents",
+    description: "Read-only ZIP directory listing for a backup timestamp returned by get_server_backups: paths and compressed/uncompressed sizes. Never downloads, extracts, restores, or reads file payloads. CRCs and restorability are NOT verified; paths are untrusted metadata. Refuses a known in-progress backup, unsafe identifiers and symlinks. limit defaults to 100 (max 500); use nextOffset to paginate, up to offset 100000.",
+    route: "/server/{id}/backups/{timestamp}/contents",
+    inputSchema: { type: "object", properties: { id: SERVER_ID, timestamp: { type: "string", description: "Exact timestamp from the backup inventory." }, limit: { type: "integer", minimum: 1, maximum: 500 }, offset: { type: "integer", minimum: 0, maximum: 100000 } }, required: ["id", "timestamp"] },
+  },
+  {
+    id: "server-backup-progress", name: "get_backup_progress", title: "Server > Get Backup Progress",
+    description: "Current in-memory backup job status, progress, counts and sanitized failure message for one server slot. Read only. Null means no retained state, not that no backup ran: success is kept only briefly and all state is lost on restart. No historical logs are persisted by the backup system.",
+    route: "/server/{id}/backups/progress",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
     id: "server-state",
     name: "get_server_state",
     title: "Server > Get State",

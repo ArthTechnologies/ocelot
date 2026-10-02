@@ -238,7 +238,7 @@ function buildServer(sourceReq) {
       instructions:
         "Read-only access to this Arth Panel (Quartz) node: customer accounts and their Stripe subscriptions, " +
         "Minecraft server state, console output, config, on-disk files and logs, modpack install progress, node " +
-        "capacity and FTP status. Built for answering support questions - why a server won't start, whether a " +
+        "capacity, world backup inventory/contents/progress and FTP status. Built for answering support questions - why a server won't start, whether a " +
         "customer is paying, what is actually on disk. Nothing here can change the panel except start_server, " +
         "which starts a stopped server and refuses if it is already running. Account lookups accept " +
         "an email, an internal account id, or an account file stem; note that subscriptions and server ownership " +
