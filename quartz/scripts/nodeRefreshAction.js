@@ -41,8 +41,9 @@ function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh
     if (refresh.load()) throw new Error('An existing refresh handoff needs recovery first.');
     const backups = current.backups.getProgressSummary();
     if (current.modpackChecker.isRunning() || current.scraper.isRunning() || backups.cycle.running ||
-        backups.servers.some(server => server.status === 'in_progress')) {
-      throw new Error('Wait for modpack checks, downloads, and backups to finish before refreshing.');
+        backups.servers.some(server => server.status === 'in_progress') ||
+        (current.staffClone && current.staffClone.hasActiveJobs())) {
+      throw new Error('Wait for modpack checks, downloads, backups and staff clone jobs to finish before refreshing.');
     }
     return current;
   }

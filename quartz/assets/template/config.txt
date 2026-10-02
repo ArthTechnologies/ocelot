@@ -45,6 +45,14 @@ cloudflareEmail=
 cloudflareZone=
 
 
+# Staff server clones (the clone_server MCP tool copies a customer server into one of these reserved slots so staff can experiment on it).
+# First slot id (default 51000). The range must stay clear of the customer ids and the modpack checker's slots:
+staffCloneServerId=
+# How many slots (default 16, at most 32):
+staffCloneSlots=
+# Largest source, in gigabytes, a clone may copy (default 16 - the storage limit run() applies to a server with no plan):
+staffCloneMaxGB=
+
 # Security Settings:
 
 # Virus scans run whenever someone uploads a world file. Read clamav.net's documentation for setup 

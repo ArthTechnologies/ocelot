@@ -154,6 +154,7 @@ test('node refresh is discovered as an approval-only action and uses shared audi
     if (name === './serverVersionAction.js') return { createVersionAction: () => ({}) };
     if (name === './serverStopAction.js') return { createStopAction: () => ({}) };
     if (name === './voiceChatPortAction.js') return { createVoicePortAction: () => ({}) };
+    if (name === './staffCloneAction.js') return { createCloneAction: () => ({}) };
     return {};
   } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../scripts/agentActions.js'), 'utf8'), sandbox);

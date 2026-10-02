@@ -7,6 +7,7 @@ const servers = [];
 
 // Backup progress tracking
 const backupState = require("./backupState.js");
+const { isIsolatedSlot } = require("./staffCloneSlots.js");
 const backupProgress = backupState.progress;
 
 // Whole-cycle state, so `backupsProgress` in the console can report where the
@@ -27,11 +28,13 @@ async function getServerIds() {
 
   // The modpack checker boots throwaway servers in a reserved slot. Backing
   // one of those up would burn disk on a world that's deleted minutes later.
+  // Staff clones are copies of a customer server that backups already cover at
+  // its own id - a second full copy of every clone every six hours is waste.
   const ids = [];
   for (const item of numeric) {
     try {
       const raw = await fs.readFile(`./servers/${item}/server.json`, "utf8");
-      if (JSON.parse(raw).modpackCheck === true) continue;
+      if (isIsolatedSlot(JSON.parse(raw))) continue;
     } catch (err) {
       // No/unreadable server.json — treat it as a normal server, as before.
     }

@@ -79,6 +79,7 @@ const scraper = require("./scripts/scraper.js");
 const schedules = require("./scripts/schedules.js");
 const autoupdate = require("./scripts/autoupdate.js");
 const modpackChecker = require("./scripts/modpackChecker.js");
+const { isIsolatedSlot } = require("./scripts/staffCloneSlots.js");
 
 
 if (!fs.existsSync("config.txt")) {
@@ -281,7 +282,7 @@ const s = require("./scripts/stripe.js");
 let modVersions = [{ c: "modded", s: "forge", v: "1.19.4" }];
 
 const config = require("./scripts/utils.js").getConfig();
-require('./scripts/nodeRefreshAction').configure({ mc: f, ftp, config, backups, modpackChecker, scraper });
+require('./scripts/nodeRefreshAction').configure({ mc: f, ftp, config, backups, modpackChecker, scraper, staffClone: require('./scripts/staffClone.js').getDefault() });
 const stripe = require("stripe")(config.stripeKey);
 
 if (!fs.existsSync("assets/jars")) {
@@ -471,8 +472,9 @@ process.stdin.on("data", (data) => {
       try {
         const backupStatus = backups.getProgressSummary();
         if (modpackChecker.isRunning() || scraper.isRunning() || backupStatus.cycle.running ||
-            backupStatus.servers.some(server => server.status === 'in_progress')) {
-          throw new Error("Wait for modpack checks, downloads, and backups to finish before refreshing.");
+            backupStatus.servers.some(server => server.status === 'in_progress') ||
+            require("./scripts/staffClone.js").getDefault().hasActiveJobs()) {
+          throw new Error("Wait for modpack checks, downloads, backups and staff clone jobs to finish before refreshing.");
         }
         refreshCode.prepare(f, ftp, config);
         console.log("Refreshing Quartz code; Minecraft and FTP containers remain running.");
@@ -504,6 +506,8 @@ process.stdin.on("data", (data) => {
 
   numServersOnline            - Print number of servers currently online and percentage.
   getServerOwner              - Prompt for a server id and print the owning account.
+  staffClones                 - List staff clone slots (copies made by the clone_server MCP tool).
+  removeStaffClone            - Prompt for a staff clone id and delete that clone (stopped staff clones only; the only way to free a slot).
   getDashboardToken           - Print the current dashboard temporary token.
 
   broadcast                   - Prompt for a message and broadcast it to all servers.
@@ -571,6 +575,32 @@ Type a command and press Enter. For commands that prompt (e.g. getServerOwner, b
         } catch {
           console.log("error getting server owner");
         }
+      });
+      break;
+    case "staffClones": {
+      const clones = require("./scripts/staffClone.js").getDefault().list();
+      console.log(`Staff clone slots ${clones.range.first}..${clones.range.last} (${clones.free} free, ${clones.running} copying)`);
+      for (const clone of clones.clones) {
+        console.log(
+          `  ${clone.cloneId}: ${clone.status}` +
+            (clone.clone ? ` - from server ${clone.clone.sourceId}${clone.clone.label ? ` (${clone.clone.label})` : ""}, ${clone.clone.createdAt}, ${clone.state}` : "") +
+            (clone.reason ? ` - ${clone.reason}` : "")
+        );
+      }
+      break;
+    }
+    case "removeStaffClone":
+      // Operator-only on purpose: deleting a clone is not reachable from MCP or /agent.
+      userInput = true;
+      console.log("Enter the staff clone id to delete (it must be stopped):");
+      process.stdin.once("data", (data) => {
+        try {
+          const result = require("./scripts/staffClone.js").getDefault().removeClone(data.trim());
+          console.log(result.ok ? result.detail : "Not removed: " + result.reason);
+        } catch (error) {
+          console.log("Could not remove the clone: " + error.message);
+        }
+        userInput = false;
       });
       break;
     case "getDashboardToken":
@@ -834,8 +864,12 @@ function getServerStates() {
     // gets wiped and rewritten between packs, so treating it like a customer
     // server races this watchdog's delayed restart against that rewrite and
     // can catch the folder with a missing/partial server.json.
+    //
+    // Staff clones (scripts/staffClone.js) are skipped for a different reason:
+    // staff start and stop them by hand, and a clone must never be restarted on
+    // the strength of a "should be running" record, its own or an id's earlier one.
     const serverJson = readJSON("servers/" + file + "/server.json");
-    if (serverJson.modpackCheck === true) return;
+    if (isIsolatedSlot(serverJson)) return;
 
     const currentState = f.getState(file);
     data.serverStates.push(file + ":" + currentState);
@@ -927,6 +961,10 @@ for (let i in data.serverStates) {
   if (data.serverStates[i] != null) {
     let id = parseInt(data.serverStates[i].split(":")[0]);
     let state = data.serverStates[i].split(":")[1];
+
+    // Test slots (modpack checker, staff clones) are never auto-started, whatever
+    // an old record says - see staffCloneSlots.isIsolatedSlot.
+    if (isIsolatedSlot(readJSON("servers/" + id + "/server.json"))) continue;
     
     // Initialize state details for this server if needed
     if (!data.serverStateDetails[id]) {
@@ -966,6 +1004,7 @@ for (let i in data.serverStates) {
 if (refreshHandoff) {
   data.serverStates = [];
   for (const id of fs.readdirSync('servers')) {
+    if (isIsolatedSlot(readJSON(`servers/${id}/server.json`))) continue;
     const state = f.getState(id);
     data.serverStates.push(`${id}:${state}`);
     data.serverStateDetails[id] = {

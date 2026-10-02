@@ -10,6 +10,8 @@ const http = require('node:http');
 const inspection = require('../scripts/backupInspection.js');
 const state = require('../scripts/backupState.js');
 const catalog = require('../scripts/agentCatalog.js');
+// Node 18 has no global Web Crypto, which the MCP SDK needs; routes/mcp.js polyfills it at load, but here it loads in a vm.
+if (typeof globalThis.crypto === 'undefined') globalThis.crypto = require('node:crypto').webcrypto;
 
 function loadAgent(logs) {
   const file = path.join(__dirname, '../routes/agent.js');
