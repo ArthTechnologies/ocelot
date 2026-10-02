@@ -25,7 +25,7 @@ function validateServer(container, id) {
     throw new Error(`Server ${id} needs one normal restart with the updated code before refreshCode can safely detach it.`);
   }
 }
-function prepare(mc, ftp, config) {
+function preflight(mc, ftp, config) {
   if (String(config.dockerMode) !== 'true') throw new Error('refreshCode requires Docker mode.');
   if (!process.send) throw new Error('Start Quartz with node run.js to enable supervised refreshCode.');
   const savedAt = new Date().toISOString();
@@ -50,6 +50,10 @@ function prepare(mc, ftp, config) {
   const sftp = containers.find(c => c.Name === '/sftp_server');
   if (!sftp || !sftp.State.Running) throw new Error('FTP container is not running; refreshCode cancelled.');
   const saved = { version: 1, root: process.cwd(), savedAt, servers, ftp: { ...ftpState, containerId: sftp.Id } };
+  return saved;
+}
+function prepare(mc, ftp, config) {
+  const saved = preflight(mc, ftp, config);
   fs.writeFileSync(handoffPath + '.tmp', JSON.stringify(saved), { mode: 0o600 });
   fs.renameSync(handoffPath + '.tmp', handoffPath);
   return saved;
@@ -67,4 +71,4 @@ function restore(saved, mc, ftp) {
   }
 }
 function complete() { fs.unlinkSync(handoffPath); }
-module.exports = { load, prepare, restore, complete, validateServer };
+module.exports = { load, preflight, prepare, restore, complete, validateServer };

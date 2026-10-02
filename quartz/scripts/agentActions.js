@@ -103,6 +103,7 @@ function resolveAccount(accountSelector) {
 }
 
 const ACTIONS = {
+  "node.refreshCode": require("./nodeRefreshAction.js").createRefreshAction(),
   "server.changeVersion": require("./serverVersionAction.js").createVersionAction(mc),
   // ---------------------------------------------------------------------
   // Server lifecycle
@@ -481,7 +482,7 @@ function lowRiskActions() {
  * the two paths can't disagree about what gets refused or recorded.
  * Resolves to { status, body } - an HTTP status and a JSON body.
  */
-async function runAction(verb, args, who) {
+async function runAction(verb, args, who, context) {
   const action = get(verb);
   if (!action) {
     return { status: 404, body: { error: `No such action "${verb}".`, reason: "unknown_action" } };
@@ -510,7 +511,7 @@ async function runAction(verb, args, who) {
   console.log(`[agent] ACTION ${verb} by ${who || "local"} args=${JSON.stringify(args)}`);
 
   try {
-    const result = await action.execute(args);
+    const result = await action.execute(args, context);
     return { status: 200, body: { verb, title: action.title, ran: true, preflight, ...result } };
   } catch (err) {
     console.error(`[agent] action ${verb} threw:`, err);

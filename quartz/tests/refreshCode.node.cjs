@@ -53,6 +53,17 @@ test('refresh hands off exact container IDs and FTP credentials without stopping
   } finally { f.cleanup(); }
 });
 
+test('refresh proposal validation does not create a recovery checkpoint', () => {
+  const f = fixture();
+  try {
+    const saved = f.api.preflight(f.mc, f.ftp, { dockerMode: true });
+    assert.equal(saved.servers[0].containerId, 'mc-id');
+    assert.equal(f.api.load(), null);
+    assert.equal(fs.existsSync(path.join(f.root, 'assets/refresh-code.json.tmp')), false);
+    assert.equal(f.calls.some(call => call[0].startsWith('restore')), false);
+  } finally { f.cleanup(); }
+});
+
 test('unsafe preflight refuses non-Docker mode, transitional servers, and stdin that closes on detach', () => {
   const f = fixture();
   try {
