@@ -159,25 +159,7 @@ const ACTIONS = {
     },
   },
 
-  "server.stop": {
-    title: "Stop a server",
-    description: "Stop a running server gracefully, giving it the chance to save its world.",
-    params: { serverId: "The numeric server id." },
-    preflight({ serverId }) {
-      if (!serverExists(serverId)) return refuse(`No server ${serverId} exists on this node.`);
-      if (isStopped(serverId)) return refuse(`Server ${serverId} is already stopped.`);
-      return {
-        ok: true,
-        currentState: "running",
-        effect: `Server ${serverId} will stop. Anyone online is disconnected.`,
-        reversible: true,
-      };
-    },
-    execute({ serverId }) {
-      mc.stop(serverId);
-      return { done: true, detail: `Server ${serverId} was asked to stop.` };
-    },
-  },
+  "server.stop": require("./serverStopAction.js").createStopAction(mc),
 
   "server.verifyBoot": {
     title: "Start a server and verify it boots successfully",
@@ -334,6 +316,8 @@ const ACTIONS = {
   // ---------------------------------------------------------------------
   // Repairs
   // ---------------------------------------------------------------------
+  "server.setVoiceChatPort": require("./voiceChatPortAction.js").createVoicePortAction(mc),
+
   "server.clearLoaderArtifacts": {
     title: "Clear stale mod-loader install files",
     description:

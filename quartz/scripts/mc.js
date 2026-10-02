@@ -2,6 +2,9 @@ var events = require("events");
 var eventEmitter = new events.EventEmitter();
 fs = require("fs");
 let states = [];
+// Approval-only graceful stops must not inherit the modded launcher's
+// force-kill fallback. The panel's existing Stop button keeps its behavior.
+const gracefulOnlyStops = new Set();
 const files = require("./files.js");
 const config = require("./utils.js").getConfig();
 const utils = require("./utils.js");
@@ -29,7 +32,10 @@ let players = [];
 // succeeded.
 let pendingUuids = [];
 
-const portOffset = 10000;
+const voiceChat = require("./voiceChat.js");
+// Shared with voiceChat.js, which configures Simple Voice Chat for the UDP
+// port the docker run line below publishes for it.
+const portOffset = voiceChat.GAME_PORT_BASE;
 const idOffset = parseInt(config.idOffset);
 
 // Default JVM startup flags (Aikar's flags with -Xmx placeholder)
@@ -354,6 +360,7 @@ function run(
     }
 
     let server = readJSON("servers/" + id + "/server.json");
+    gracefulOnlyStops.delete(String(id));
     states[id] = "starting";
     players[id] = [];
     terminalOutput[id] = "";
@@ -576,7 +583,7 @@ function run(
 
 
     //the .1 is to let java have some extra room to prevent crashes
-    let prefix = `docker run -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + 33}:${port + 33}/udp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
+    let prefix = `docker run -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + voiceChat.VOICE_PORT_OFFSET}:${port + voiceChat.VOICE_PORT_OFFSET}/udp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
     console.log("prefix: " + prefix);
 
     let doneInstallingServer = false;
@@ -909,51 +916,8 @@ function run(
         }
         }
 
-        if (plugins[i].includes("Simple-Voice-Chat")) {
-          let interval1 = setInterval(() => {
-            if (
-              fs.existsSync(
-                folder + "/plugins/voicechat/voicechat-server.properties"
-              )
-            ) {
-              let data = fs.readFileSync(
-                folder + "/plugins/voicechat/voicechat-server.properties",
-                "utf8"
-              );
-
-              let lines = data.split("\n");
-
-              let a = lines.findIndex((line) => {
-                return line.includes("port=");
-              });
-
-              lines[a] = "port=" + (port + 33);
-
-              fs.writeFileSync(
-                folder + "/plugins/voicechat/voicechat-server.properties",
-                lines.join("\n"),
-
-                "utf8"
-              );
-              if (!server.specialPlugins.includes("voicechat")) {
-                server.specialPlugins.push("voicechat");
-              }
-              utils.writeJSON("servers/" + id + "/server.json", server);
-
-              clearInterval(interval1);
-            }
-          }, 10);
-        } else {
-          if (server.specialPlugins != undefined) {
-          if (server.specialPlugins.includes("voicechat")) {
-            server.specialPlugins.splice(
-              server.specialPlugins.indexOf("voicechat"),
-              1
-            );
-            utils.writeJSON("servers/" + id + "/server.json", server);
-          }
-        }
-        }
+        // Simple Voice Chat is handled once after this loop, for both its
+        // plugin and its mod build - see configureVoiceChat below.
 
         if (plugins[i].includes("DiscordSRV")) {
           if (!server.specialPlugins.includes("discordsrv")) {
@@ -990,6 +954,13 @@ function run(
         }
       }
     }
+
+    // A modpack being installed right now only puts its mods on disk after
+    // this point, so a voice chat mod inside it can't be seen yet - watch for
+    // its config anyway, since the first boot is when the mod generates it.
+    configureVoiceChat(id, folder, software, port, server, {
+      awaitingModpack: c == "modded" && isNew && modpackURL != undefined,
+    });
     //copy /assets/template/Geyser-Spigot.jar to folder/plugins
 
     let ls;
@@ -1235,7 +1206,7 @@ function run(
               if (count2 < 5 * 24) {
                 ls.stdin.write("stop\n");
                 count2++;
-              } else {
+              } else if (!gracefulOnlyStops.has(String(id))) {
                 states[id] = "false";
                 console.log("setting status of " + id + " to false on line #5");
 
@@ -1483,13 +1454,58 @@ ls.stderr.on("data", data => {
     states[id] = "false";
   }
 }
+// Points Simple Voice Chat (plugin or mod build) at the UDP port the docker run
+// line publishes for it. Runs before launch, so an existing config is correct
+// before the JVM reads it; on the first boot after installing voice chat the
+// mod only writes its config mid-startup, so that case is watched for and the
+// customer is told a restart picks it up. Runs in run()'s try block, but a
+// voice chat problem must never stop a server from starting, hence the catch.
+function configureVoiceChat(id, folder, software, port, server, options) {
+  if (server.adminServer) {
+    voiceChat.stopWatching(id);
+    return;
+  }
+  const voicePort = port + voiceChat.VOICE_PORT_OFFSET;
+  try {
+    const result = voiceChat.syncVoicePort(folder, software, voicePort);
+    if (result.skipped) {
+      console.log(`Server ${id}: left voice chat config alone - ${result.skipped}`);
+    }
+
+    if (Array.isArray(server.specialPlugins)) {
+      const listed = server.specialPlugins.includes("voicechat");
+      if (result.installed && !listed) server.specialPlugins.push("voicechat");
+      if (!result.installed && listed) server.specialPlugins.splice(server.specialPlugins.indexOf("voicechat"), 1);
+      if (result.installed !== listed) utils.writeJSON("servers/" + id + "/server.json", server);
+    }
+
+    if (result.pending || (!result.installed && options && options.awaitingModpack)) {
+      voiceChat.watchForGeneratedConfig(id, folder, software, voicePort, {
+        getState: () => getState(id),
+        timeoutMs: result.pending ? 15 * 60 * 1000 : 45 * 60 * 1000,
+        onConfigured: (configured) => {
+          if (!configured.changed) return;
+          terminalOutput[id] +=
+            `\n[Arth]: Simple Voice Chat has been set up on port ${voicePort}. Restart the server to start using it.`;
+        },
+      });
+    } else {
+      voiceChat.stopWatching(id);
+    }
+  } catch (e) {
+    console.log(`Server ${id}: could not configure voice chat - ${e.message}`);
+  }
+}
+
 // A server held for manual mods has no process to send `stop` to, so its state
 // would never settle back to "false" on its own. Dropping the hold is the stop.
 function isHeldForManualMods(id) {
   return getPendingManualMods(id).length > 0;
 }
 
-function stop(id) {
+function stop(id, options) {
+  if (options && options.gracefulOnly) gracefulOnlyStops.add(String(id));
+  else gracefulOnlyStops.delete(String(id));
   if (isHeldForManualMods(id)) {
     releaseManualModsHold(id);
     states[id] = "false";
@@ -1499,6 +1515,7 @@ function stop(id) {
 }
 
 function stopAsync(id, callback) {
+  gracefulOnlyStops.delete(String(id));
   if (states[id] == "false") {
     callback();
   } else if (isHeldForManualMods(id)) {
@@ -1517,6 +1534,7 @@ function stopAsync(id, callback) {
 }
 
 function killAsync(id, callback) {
+  gracefulOnlyStops.delete(String(id));
   if (states[id] == "false") {
     callback();
   } else {
@@ -1528,6 +1546,7 @@ function killAsync(id, callback) {
 }
 
 function kill(id) {
+  gracefulOnlyStops.delete(String(id));
   releaseManualModsHold(id);
   killObstructingProcess(parseInt(id));
   states[id] = "false";
