@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { pipeline } = require("stream/promises");
+const { Transform } = require("stream");
 const slots = require("./staffCloneSlots.js");
 
 // Staff server clones: a copy of one customer server's on-disk data in a
@@ -39,8 +40,16 @@ const MAX_RECORDS = 50;
 
 const MAX_CONCURRENT_JOBS = 2;
 const MAX_SLOTS = 32; // beyond this a slot's +33 voice port would land on another slot's game port
-const DEFAULT_MAX_GB = 16; // the storage limit mc.js applies to a server with no plan (productID)
-const MIN_FREE_HEADROOM_BYTES = 5 * 1024 ** 3;
+const DEFAULT_MAX_GB = 16; // decimal GB, the same unit run() compares against; also the limit it applies to a server with no plan
+// A clone starts under server.json storageLimitGB = the copy limit + this, so a clone the
+// feature accepted is not called oversized by run() after its first boot adds a few files.
+const RUNTIME_HEADROOM_GB = 1;
+const GB = 1e9;
+const MIN_FREE_HEADROOM_BYTES = 5 * GB;
+// A live source may legitimately grow while it is copied; the copy is reserved this much
+// above what the scan saw (and never above the clone limit) and stops if it goes past it.
+const GROWTH_SLACK_MIN_BYTES = 64 * 1024 ** 2;
+const GROWTH_SLACK_FRACTION = 0.05;
 const MAX_CLONE_RAM_GB = 8;
 const CLONE_CPU_CORES = 2;
 const MAX_ENTRIES = 500000;
@@ -81,6 +90,13 @@ function createStaffClone(deps = {}) {
   // Test seam: called after each file is copied, before it is re-checked
   // against the source, so a test can change a file "mid-copy" deterministically.
   const afterCopyFile = deps.afterCopyFile || null;
+  // Test seam: called with the file opened but not yet read, so a test can make a source grow
+  // (or swap its parent) at the exact moment the stream starts.
+  const beforeStream = deps.beforeStream || null;
+  // Test seam: called after a directory was listed and before its entries are processed.
+  const afterListDir = deps.afterListDir || null;
+  const growthSlack = Number.isFinite(deps.growthSlackBytes) ? deps.growthSlackBytes : null;
+  const procFd = deps.procFd || "/proc/self/fd";
 
   // slot id -> job, for jobs that are running in THIS process. Persisted
   // records (logs/staffClones.json) cover everything else.
@@ -130,7 +146,7 @@ function createStaffClone(deps = {}) {
     if (ids.some((id) => checker.some((other) => portsOf(id).some((a) => portsOf(other).includes(a))))) {
       problems.push("slots overlap the modpack checker's reserved slots or their derived ports");
     }
-    return { base, count, ids, maxGb, maxBytes: Math.floor(maxGb * 1024 ** 3), problems, checker };
+    return { base, count, ids, maxGb, maxBytes: Math.floor(maxGb * GB), problems, checker };
   }
 
   function isSlotId(id) {
@@ -305,6 +321,7 @@ function createStaffClone(deps = {}) {
       finishedAt: null,
       sourceStateAtStart: getState(source.id),
       progress: { filesTotal: 0, filesCopied: 0, bytesTotal: 0, bytesCopied: 0 },
+      reserved: 0, // bytes of disk this job holds while it is active (see reserveSpace)
       result: null,
       error: null,
     };
@@ -373,125 +390,191 @@ function createStaffClone(deps = {}) {
     }
   }
 
+  // ---------------------------------------------------------------------
+  // Source traversal. Descriptor-anchored: the source folder is opened once
+  // (O_NOFOLLOW | O_DIRECTORY) and every directory below it is opened relative
+  // to its parent's descriptor via /proc/self/fd/N, so what is listed and read
+  // is always the directory that was actually opened - a path component swapped
+  // for a symlink after it was enumerated cannot redirect a later open, because
+  // no later open starts from a path string. Every component is opened
+  // O_NOFOLLOW, so a link in any position fails (ELOOP) instead of being
+  // followed. This needs Linux's /proc, which the panel already requires
+  // (Docker, quartz.sh); without it a clone is refused rather than copied less
+  // safely.
+  const O_DIR = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+  const O_FILE = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;
+
+  const anchoredPath = (handle, name) => (name === undefined ? `${procFd}/${handle.fd}` : `${procFd}/${handle.fd}/${name}`);
+
+  async function openDirAt(parent, name) {
+    return fs.promises.open(anchoredPath(parent, name), O_DIR);
+  }
+
+  function procAvailable() {
+    try {
+      return fs.statSync(procFd).isDirectory();
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function whyOpenFailed(e) {
+    if (e && (e.code === "ELOOP" || e.code === "ENOTDIR")) return "was replaced by a link or another type while copying";
+    if (e && e.code === "ENOENT") return "vanished while copying";
+    return `could not be opened (${(e && e.code) || "error"})`;
+  }
+
   // Walks the source without following links. Returns what to copy and what
   // was deliberately left out (always with a reason) so the report can say so.
-  async function scanTree(root, job, plan) {
-    const dirs = [];
-    const filesToCopy = [];
-    const skipped = [];
-    let bytes = 0;
-    let entries = 0;
-    const stack = [{ rel: "", depth: 0 }];
+  // Bounded by entry count, depth and bytes; each recursion level holds one open
+  // directory descriptor, so at most MAX_DEPTH + 1 are open at once.
+  async function scanTree(rootHandle, plan) {
+    const acc = { dirs: [], filesToCopy: [], skipped: [], bytes: 0, entries: 0 };
 
-    while (stack.length) {
-      const { rel, depth } = stack.pop();
-      if (depth > MAX_DEPTH) {
-        skipped.push({ path: rel, reason: "nested deeper than 64 folders" });
-        continue;
-      }
+    async function scanDir(dirHandle, rel, depth) {
       let list;
       try {
-        list = await fs.promises.readdir(path.join(root, rel), { withFileTypes: true });
+        list = await fs.promises.readdir(anchoredPath(dirHandle), { withFileTypes: true });
       } catch (e) {
         if (rel === "") throw new CloneAbort(`Could not read the source folder: ${e.code || e.message}`, "source_unreadable");
-        skipped.push({ path: rel, reason: `unreadable folder (${e.code || "error"})` });
-        continue;
+        acc.skipped.push({ path: rel, reason: `unreadable folder (${e.code || "error"})` });
+        return;
       }
+      if (afterListDir) await afterListDir(rel);
       for (const entry of list) {
-        entries++;
-        if (entries > MAX_ENTRIES) throw new CloneAbort(`The source has more than ${MAX_ENTRIES} files and folders.`, "too_many_files");
+        acc.entries++;
+        if (acc.entries > MAX_ENTRIES) throw new CloneAbort(`The source has more than ${MAX_ENTRIES} files and folders.`, "too_many_files");
         const childRel = rel ? `${rel}/${entry.name}` : entry.name;
         const why = excludedReason(childRel, entry.name, depth);
         if (why) {
-          skipped.push({ path: childRel, reason: `excluded: ${why}` });
+          acc.skipped.push({ path: childRel, reason: `excluded: ${why}` });
           continue;
         }
         if (entry.isSymbolicLink()) {
-          skipped.push({ path: childRel, reason: "symbolic link (links are never followed or copied)" });
+          acc.skipped.push({ path: childRel, reason: "symbolic link (links are never followed or copied)" });
           continue;
         }
         if (entry.isDirectory()) {
-          dirs.push(childRel);
-          stack.push({ rel: childRel, depth: depth + 1 });
+          if (depth + 1 > MAX_DEPTH) {
+            acc.skipped.push({ path: childRel, reason: "nested deeper than 64 folders" });
+            continue;
+          }
+          let child;
+          try {
+            child = await openDirAt(dirHandle, entry.name);
+          } catch (e) {
+            acc.skipped.push({ path: childRel, reason: `folder ${whyOpenFailed(e)}` });
+            continue;
+          }
+          try {
+            acc.dirs.push(childRel);
+            await scanDir(child, childRel, depth + 1);
+          } finally {
+            await child.close().catch(() => {});
+          }
           continue;
         }
         if (!entry.isFile()) {
-          skipped.push({ path: childRel, reason: "not a regular file" });
+          acc.skipped.push({ path: childRel, reason: "not a regular file" });
           continue;
         }
         let st;
         try {
-          st = await fs.promises.lstat(path.join(root, childRel));
+          st = await fs.promises.lstat(anchoredPath(dirHandle, entry.name));
         } catch (e) {
-          skipped.push({ path: childRel, reason: `vanished while scanning (${e.code || "error"})` });
+          acc.skipped.push({ path: childRel, reason: `vanished while scanning (${e.code || "error"})` });
           continue;
         }
         if (!st.isFile()) {
-          skipped.push({ path: childRel, reason: "changed type while scanning" });
+          acc.skipped.push({ path: childRel, reason: "changed type while scanning" });
           continue;
         }
-        bytes += st.size;
-        if (bytes > plan.maxBytes) {
+        acc.bytes += st.size;
+        if (acc.bytes > plan.maxBytes) {
           throw new CloneAbort(
             `The source holds more than the ${plan.maxGb} GB clone limit, so nothing was copied.`,
             "too_large"
           );
         }
-        filesToCopy.push({ rel: childRel, size: st.size, mtimeMs: st.mtimeMs, mode: st.mode & 0o777 });
+        acc.filesToCopy.push({ rel: childRel, name: entry.name, size: st.size, mode: st.mode & 0o777 });
       }
     }
-    dirs.sort();
-    return { dirs, filesToCopy, skipped, bytes };
+
+    await scanDir(rootHandle, "", 0);
+    acc.dirs.sort();
+    return acc;
   }
 
-  function checkSpace(bytes) {
-    if (!statfs) return null;
-    try {
-      const stats = statfs(".");
-      const free = Number(stats.bavail) * Number(stats.bsize);
-      if (Number.isFinite(free) && free < bytes + MIN_FREE_HEADROOM_BYTES) {
-        return `Not enough free disk: the copy needs about ${(bytes / 1024 ** 3).toFixed(1)} GB plus a ${MIN_FREE_HEADROOM_BYTES / 1024 ** 3} GB safety margin, and ${(free / 1024 ** 3).toFixed(1)} GB is free.`;
+  // Reserves disk for a job, or says why it can't have it. The check and the
+  // reservation are one synchronous step, so two jobs finishing their scans at
+  // the same time can't both be told the same free space is theirs: each job
+  // holds `reserved` bytes until it leaves `active` (release() on every path),
+  // and what a job still has to write (reserved - already written) is deducted
+  // from the free space the next job is shown.
+  function reserveSpace(job, scanBytes, plan) {
+    const slack = growthSlack !== null ? growthSlack : Math.ceil(scanBytes * GROWTH_SLACK_FRACTION) + GROWTH_SLACK_MIN_BYTES;
+    const reserve = Math.min(plan.maxBytes, scanBytes + slack);
+    if (statfs) {
+      try {
+        const stats = statfs(".");
+        const free = Number(stats.bavail) * Number(stats.bsize);
+        let pendingOthers = 0;
+        for (const other of active.values()) {
+          if (other === job) continue;
+          pendingOthers += Math.max(0, (other.reserved || 0) - other.progress.bytesCopied);
+        }
+        if (Number.isFinite(free) && free < reserve + pendingOthers + MIN_FREE_HEADROOM_BYTES) {
+          return (
+            `Not enough free disk: this copy is reserved at ${(reserve / GB).toFixed(1)} GB` +
+            (pendingOthers ? `, other clone jobs still need ${(pendingOthers / GB).toFixed(1)} GB` : "") +
+            `, plus a ${(MIN_FREE_HEADROOM_BYTES / GB).toFixed(0)} GB safety margin, and ${(free / GB).toFixed(1)} GB is free.`
+          );
+        }
+      } catch (e) {
+        // An unreadable statfs must not block a clone the OS would have allowed.
       }
-    } catch (e) {
-      // An unreadable statfs must not block a clone the OS would have allowed.
     }
+    job.reserved = reserve;
     return null;
   }
 
-  // One file, copied without following a link at any point: the parent folder
-  // must still be the real folder the scan found (no swapped-in symlink), and
-  // the file itself is opened with O_NOFOLLOW and fstat'ed as a regular file.
-  async function copyOne(sourceRoot, realSourceRoot, stagingRoot, file, verifiedDirs, outcome) {
-    const srcPath = path.join(sourceRoot, file.rel);
-    const dstPath = path.join(stagingRoot, file.rel);
-    if (!dstPath.startsWith(stagingRoot + path.sep)) {
-      outcome.skipped.push({ path: file.rel, reason: "resolved outside the clone folder" });
-      return;
-    }
-
-    const parentRel = path.dirname(file.rel);
-    if (!verifiedDirs.has(parentRel)) {
-      let real;
-      try {
-        real = await fs.promises.realpath(path.join(sourceRoot, parentRel));
-      } catch (e) {
-        outcome.vanished.push(file.rel);
-        return;
+  // Closes a directory descriptor once its files are done, first checking that the
+  // folder it was opened from is still what the source path names. A folder replaced
+  // mid-copy was read correctly (the descriptor kept pointing at the original), but the
+  // source is not what it was when the copy began, so the result must not call it quiet.
+  async function retireDir(entry, rootHandle, outcome) {
+    try {
+      if (outcome) {
+        const held = await entry.handle.stat();
+        let now;
+        try {
+          now = await fs.promises.lstat(anchoredPath(rootHandle, entry.rel));
+        } catch (e) {
+          now = null;
+        }
+        if (!now || !now.isDirectory() || now.ino !== held.ino || now.dev !== held.dev) {
+          outcome.changed.push(`${entry.rel}/ (folder was replaced or removed while copying)`);
+        }
       }
-      const expected = parentRel === "." ? realSourceRoot : path.join(realSourceRoot, parentRel);
-      if (real !== expected) {
-        outcome.skipped.push({ path: file.rel, reason: "parent folder is now a link (changed while copying)" });
-        return;
-      }
-      verifiedDirs.add(parentRel);
+    } catch (e) {
+      // A descriptor that cannot be inspected is simply closed.
+    } finally {
+      await entry.handle.close().catch(() => {});
     }
+  }
 
+  // One file, copied through descriptors only: opened relative to its parent's
+  // descriptor with O_NOFOLLOW, confirmed to be a regular file by fstat, and
+  // streamed through a counter that stops the copy when the job's reservation
+  // (and so the clone limit) is exceeded - a source file that keeps growing
+  // after the scan can't write past it.
+  async function copyOne(parentHandle, dstPath, file, job, outcome) {
     let handle;
     try {
-      handle = await fs.promises.open(srcPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      handle = await fs.promises.open(anchoredPath(parentHandle, file.name), O_FILE);
     } catch (e) {
       if (e.code === "ENOENT") outcome.vanished.push(file.rel);
-      else outcome.skipped.push({ path: file.rel, reason: `could not be opened (${e.code || "error"})` });
+      else outcome.skipped.push({ path: file.rel, reason: `file ${whyOpenFailed(e)}` });
       return;
     }
     try {
@@ -500,16 +583,30 @@ function createStaffClone(deps = {}) {
         outcome.skipped.push({ path: file.rel, reason: "not a regular file when opened" });
         return;
       }
+      if (beforeStream) await beforeStream(file.rel);
+      const counter = new Transform({
+        transform(chunk, encoding, callback) {
+          job.progress.bytesCopied += chunk.length;
+          if (job.progress.bytesCopied > job.reserved) {
+            callback(new CloneAbort(
+              `The source grew while it was being copied (more than the ${(job.reserved / GB).toFixed(2)} GB reserved for this clone), so the copy was stopped.`,
+              "source_grew"
+            ));
+            return;
+          }
+          callback(null, chunk);
+        },
+      });
       await pipeline(
         handle.createReadStream({ autoClose: false }),
+        counter,
         fs.createWriteStream(dstPath, { flags: "wx", mode: file.mode || 0o644 })
       );
-      outcome.bytesCopied += before.size;
       outcome.filesCopied++;
       if (afterCopyFile) await afterCopyFile(file.rel);
       let after;
       try {
-        after = await fs.promises.lstat(srcPath);
+        after = await fs.promises.lstat(anchoredPath(parentHandle, file.name));
       } catch (e) {
         outcome.vanished.push(file.rel);
         return;
@@ -554,6 +651,9 @@ function createStaffClone(deps = {}) {
       allowedAccounts: "",
       ramOverrideGB: ram,
       cpuCoresOverride: CLONE_CPU_CORES,
+      // What run() lets this clone grow to (mc.js serverStorageLimitGB): the copy limit plus
+      // headroom for the files a first boot adds, so an accepted clone can start.
+      storageLimitGB: slotPlan().maxGb + RUNTIME_HEADROOM_GB,
       dataVersion: 1,
       // Keeps the clone out of billing, free-slot accounting and the capacity
       // count, same as the modpack checker's slots (see staffCloneSlots.js).
@@ -593,40 +693,74 @@ function createStaffClone(deps = {}) {
     try {
       const plan = slotPlan();
       const stagingRoot = path.resolve(STAGING_DIR, String(job.slotId));
-      const sourceRoot = path.resolve(source.root);
-      const realSourceRoot = await fs.promises.realpath(sourceRoot);
-      // servers/ itself being a link is an operator's choice; the server
-      // folder having been swapped for a link since inspectSource() is not.
-      const expectedRoot = path.join(await fs.promises.realpath(path.dirname(sourceRoot)), path.basename(sourceRoot));
-      if (realSourceRoot !== expectedRoot) {
-        throw new CloneAbort("The source folder is reached through a link, so it will not be copied.", "source_linked");
+      if (!procAvailable()) {
+        throw new CloneAbort("Cloning needs Linux's /proc/self/fd to copy without following links, and it is not available here.", "no_proc");
       }
 
-      job.phase = "scanning";
-      saveRecord(job);
-      const scan = await scanTree(sourceRoot, job, plan);
-      job.progress.filesTotal = scan.filesToCopy.length;
-      job.progress.bytesTotal = scan.bytes;
-
-      const space = checkSpace(scan.bytes);
-      if (space) throw new CloneAbort(space, "insufficient_disk");
-
-      job.phase = "copying";
-      saveRecord(job);
-      for (const rel of scan.dirs) {
-        const dst = path.join(stagingRoot, rel);
-        if (!dst.startsWith(stagingRoot + path.sep)) continue;
-        fs.mkdirSync(dst, { recursive: true });
+      let rootHandle;
+      try {
+        // The last component is opened O_NOFOLLOW: a server folder swapped for a
+        // link since the preflight is refused. (servers/ itself being a link is
+        // an operator's choice.)
+        rootHandle = await fs.promises.open(path.resolve(source.root), O_DIR);
+      } catch (e) {
+        throw new CloneAbort(`The source folder ${whyOpenFailed(e)}, so it will not be copied.`, "source_linked");
       }
+      const dirChain = [{ rel: "", handle: rootHandle }];
+      let outcome;
+      try {
+        job.phase = "scanning";
+        saveRecord(job);
+        const scan = await scanTree(rootHandle, plan);
+        job.progress.filesTotal = scan.filesToCopy.length;
+        job.progress.bytesTotal = scan.bytes;
 
-      const outcome = { bytesCopied: 0, filesCopied: 0, changed: [], vanished: [], skipped: scan.skipped.slice() };
-      const verifiedDirs = new Set(["."]);
-      let tick = 0;
-      for (const file of scan.filesToCopy) {
-        await copyOne(sourceRoot, realSourceRoot, stagingRoot, file, verifiedDirs, outcome);
-        job.progress.filesCopied = outcome.filesCopied;
-        job.progress.bytesCopied = outcome.bytesCopied;
-        if (++tick % 200 === 0) await new Promise((resolve) => setImmediate(resolve));
+        const space = reserveSpace(job, scan.bytes, plan);
+        if (space) throw new CloneAbort(space, "insufficient_disk");
+
+        job.phase = "copying";
+        saveRecord(job);
+        for (const rel of scan.dirs) {
+          const dst = path.join(stagingRoot, rel);
+          if (!dst.startsWith(stagingRoot + path.sep)) continue;
+          fs.mkdirSync(dst, { recursive: true });
+        }
+
+        outcome = { filesCopied: 0, changed: [], vanished: [], skipped: scan.skipped.slice() };
+        scan.filesToCopy.sort((x, y) => (x.rel < y.rel ? -1 : x.rel > y.rel ? 1 : 0));
+        let tick = 0;
+        for (const file of scan.filesToCopy) {
+          const segments = file.rel.split("/");
+          segments.pop();
+          // Keep only the open ancestors this file shares, then open the rest.
+          // Each directory is opened from its parent's descriptor.
+          let keep = 1;
+          while (keep < dirChain.length && keep <= segments.length && dirChain[keep].rel === segments.slice(0, keep).join("/")) keep++;
+          while (dirChain.length > keep) await retireDir(dirChain.pop(), rootHandle, outcome);
+          let parentHandle = dirChain[dirChain.length - 1].handle;
+          let opened = dirChain.length - 1 === segments.length;
+          while (!opened) {
+            const depth = dirChain.length - 1;
+            let next;
+            try {
+              next = await openDirAt(parentHandle, segments[depth]);
+            } catch (e) {
+              outcome.skipped.push({ path: file.rel, reason: `parent folder ${whyOpenFailed(e)}` });
+              parentHandle = null;
+              break;
+            }
+            dirChain.push({ rel: segments.slice(0, depth + 1).join("/"), handle: next });
+            parentHandle = next;
+            opened = dirChain.length - 1 === segments.length;
+          }
+          if (parentHandle) await copyOne(parentHandle, path.join(stagingRoot, file.rel), file, job, outcome);
+          job.progress.filesCopied = outcome.filesCopied;
+          if (++tick % 200 === 0) await new Promise((resolve) => setImmediate(resolve));
+        }
+        outcome.bytesCopied = job.progress.bytesCopied;
+      } finally {
+        while (dirChain.length > 1) await retireDir(dirChain.pop(), rootHandle, outcome);
+        await rootHandle.close().catch(() => {});
       }
 
       job.phase = "finalizing";

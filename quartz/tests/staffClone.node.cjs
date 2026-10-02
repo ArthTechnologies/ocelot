@@ -502,6 +502,333 @@ test('a node refresh is refused while a clone is copying', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// Review round 2: traversal, storage limits, disk reservation, refresh, capacity.
+
+function outsideFixture(tmp) {
+  const outside = path.join(tmp, 'OUTSIDE-FIXTURE');
+  fs.mkdirSync(outside, { recursive: true });
+  for (const name of ['a.jar', 'b.jar', 'c.jar']) fs.writeFileSync(path.join(outside, name), `OUTSIDE-SECRET-${name}`);
+  fs.mkdirSync(path.join(outside, 'sub'));
+  fs.writeFileSync(path.join(outside, 'sub', 'x.txt'), 'OUTSIDE-SECRET-sub');
+  return outside;
+}
+
+// Every byte under the clone, as text, so a leak of fixture content is a one-line check.
+function cloneText(root) {
+  let all = '';
+  const walk = (dir) => {
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      const st = fs.lstatSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (st.isFile()) all += `\n${full}:${fs.readFileSync(full, 'latin1')}`;
+    }
+  };
+  walk(root);
+  return all;
+}
+
+test('a source directory swapped for a link after its first file was copied is never followed (rename and delete variants)', inTemp(async (tmp) => {
+  for (const variant of ['rename-away', 'delete']) {
+    const sourceRoot = makeCustomerServer('5');
+    fs.mkdirSync(`${sourceRoot}/plugins`);
+    for (const name of ['a.jar', 'b.jar', 'c.jar']) fs.writeFileSync(`${sourceRoot}/plugins/${name}`, `INSIDE-${name}`);
+    const outside = outsideFixture(tmp);
+    let swapped = false;
+    const { engine } = makeEngine({
+      deps: {
+        afterCopyFile: async (rel) => {
+          if (rel !== 'plugins/a.jar' || swapped) return;
+          swapped = true;
+          if (variant === 'rename-away') fs.renameSync(`${sourceRoot}/plugins`, `${sourceRoot}/plugins.moved`);
+          else fs.rmSync(`${sourceRoot}/plugins`, { recursive: true });
+          fs.symlinkSync(outside, `${sourceRoot}/plugins`);
+        },
+      },
+    });
+    const started = engine.start({ serverId: '5' }, 't');
+    assert.equal(started.ok, true);
+    const job = await waitFor(engine, String(started.job.slotId));
+    assert.equal(swapped, true, 'the swap happened mid-copy');
+    assert.equal(job.status, 'done', JSON.stringify(job));
+    const text = cloneText(`servers/${started.job.slotId}`);
+    assert.ok(!text.includes('OUTSIDE-SECRET'), `${variant}: nothing from outside the source was copied`);
+    assert.ok(text.includes('INSIDE-a.jar'), 'the file copied before the swap is there');
+    if (variant === 'rename-away') {
+      // The anchored descriptor still names the original folder, so its remaining files are the real ones.
+      assert.ok(text.includes('INSIDE-b.jar') && text.includes('INSIDE-c.jar'));
+    } else {
+      assert.equal(fs.existsSync(`servers/${started.job.slotId}/plugins/b.jar`), false);
+      assert.ok(['plugins/b.jar', 'plugins/c.jar'].every((f) => job.result.vanishedDuringCopy.files.includes(f)), JSON.stringify(job.result.vanishedDuringCopy));
+    }
+    assert.equal(job.result.consistency, 'live-copy-not-a-consistent-snapshot');
+    assert.ok(job.result.changedDuringCopy.files.some((f) => f.startsWith('plugins/') && f.includes('folder was replaced')), JSON.stringify(job.result.changedDuringCopy));
+    // The fixture was never opened for write and is intact.
+    assert.equal(fs.readFileSync(path.join(outside, 'b.jar'), 'utf8'), 'OUTSIDE-SECRET-b.jar');
+    fs.rmSync(`servers/${started.job.slotId}`, { recursive: true });
+    fs.rmSync('servers/5', { recursive: true });
+    fs.rmSync(outside, { recursive: true });
+    fs.rmSync('logs/staffClones.json', { force: true });
+  }
+}));
+
+test('a directory swapped for a link between listing and descent, or a file for a link, is skipped during the scan', inTemp(async (tmp) => {
+  const sourceRoot = makeCustomerServer('5');
+  fs.mkdirSync(`${sourceRoot}/data`);
+  fs.writeFileSync(`${sourceRoot}/data/real.txt`, 'INSIDE-real');
+  fs.writeFileSync(`${sourceRoot}/swapme.txt`, 'INSIDE-file');
+  const outside = outsideFixture(tmp);
+  const { engine } = makeEngine({
+    deps: {
+      afterListDir: async (rel) => {
+        if (rel !== '') return;
+        fs.rmSync(`${sourceRoot}/data`, { recursive: true });
+        fs.symlinkSync(outside, `${sourceRoot}/data`);
+        fs.rmSync(`${sourceRoot}/swapme.txt`);
+        fs.symlinkSync(path.join(outside, 'a.jar'), `${sourceRoot}/swapme.txt`);
+      },
+    },
+  });
+  engine.start({ serverId: '5' }, 't');
+  const job = await waitFor(engine, '51000');
+  assert.equal(job.status, 'done', JSON.stringify(job));
+  assert.ok(!cloneText('servers/51000').includes('OUTSIDE-SECRET'));
+  assert.equal(fs.existsSync('servers/51000/data'), false);
+  assert.equal(fs.existsSync('servers/51000/swapme.txt'), false);
+  const reasons = Object.fromEntries(job.result.skipped.entries.map((e) => [e.path, e.reason]));
+  assert.match(reasons.data, /replaced by a link/);
+  assert.match(reasons['swapme.txt'], /changed type/);
+}));
+
+test('the source folder itself swapped for a link before the copy starts is refused', inTemp(async (tmp) => {
+  makeCustomerServer('5');
+  const outside = outsideFixture(tmp);
+  let swapped = false;
+  const { engine } = makeEngine({ deps: { afterListDir: async () => {} } });
+  const originalPreflight = engine.preflight;
+  assert.equal(originalPreflight({ serverId: '5' }).ok, true);
+  // Swap between the preflight inside start() and the root open in runJob(): done from the claim step's own fs call.
+  const realMkdir = fs.mkdirSync;
+  fs.mkdirSync = (...args) => {
+    const result = realMkdir(...args);
+    if (!swapped && String(args[0]).startsWith('clone-staging/') && !String(args[0]).endsWith('clone-staging')) {
+      swapped = true;
+      fs.renameSync('servers/5', 'servers/5.moved');
+      fs.symlinkSync(path.resolve(outside), 'servers/5');
+    }
+    return result;
+  };
+  try {
+    engine.start({ serverId: '5' }, 't');
+  } finally {
+    fs.mkdirSync = realMkdir;
+  }
+  const job = await waitFor(engine, '51000');
+  assert.equal(job.status, 'failed');
+  assert.equal(job.error.code, 'source_linked');
+  assert.equal(fs.existsSync('servers/51000'), false);
+  assert.equal(fs.existsSync('clone-staging/51000'), false);
+}));
+
+test('traversal is bounded: depth, and entry count', inTemp(async () => {
+  makeCustomerServer('5');
+  let deep = 'servers/5/deep';
+  for (let i = 0; i < 70; i++) deep += '/d';
+  fs.mkdirSync(deep, { recursive: true });
+  fs.writeFileSync(`${deep}/leaf.txt`, 'leaf');
+  const { engine } = makeEngine();
+  engine.start({ serverId: '5' }, 't');
+  const job = await waitFor(engine, '51000');
+  assert.equal(job.status, 'done');
+  assert.ok(job.result.skipped.entries.some((e) => /deeper than 64/.test(e.reason)));
+  assert.equal(fs.existsSync(`servers/51000/${'deep' + '/d'.repeat(70)}/leaf.txt`), false);
+}));
+
+// The decision run() actually makes, sliced out of mc.js (never a re-implementation).
+function loadStorageRule(config) {
+  const source = fs.readFileSync(path.join(__dirname, '../scripts/mc.js'), 'utf8');
+  const start = source.indexOf('function serverStorageLimitGB(');
+  const end = source.indexOf('function run(', start);
+  const sandbox = { config };
+  vm.runInNewContext(`${source.slice(start, end)}\nthis.limit = serverStorageLimitGB; this.over = isOverStorageLimit;`, sandbox);
+  return sandbox;
+}
+
+test('a clone the feature accepts is a clone run() lets start: copy limit and runtime storage limit agree, customers unchanged', inTemp(async () => {
+  const runSource = fs.readFileSync(path.join(__dirname, '../scripts/mc.js'), 'utf8');
+  assert.match(runSource, /const serverStorageLimit = serverStorageLimitGB\(server\);/);
+  assert.match(runSource, /if \(isOverStorageLimit\(size \* 1000000000, server\)\) \{/, 'run() decides oversize with the same function');
+
+  for (const configured of [undefined, '16', '40']) {
+    makeCustomerServer('5', { productID: undefined });
+    const config = configured ? { staffCloneMaxGB: configured } : {};
+    const { engine } = makeEngine({ config });
+    const plan = engine.slotPlan();
+    assert.equal(plan.maxBytes, plan.maxGb * 1e9, 'decimal gigabytes - the unit run() compares in');
+    engine.start({ serverId: '5' }, 't');
+    assert.equal((await waitFor(engine, '51000')).status, 'done');
+    const clone = readJSON('servers/51000/server.json');
+    assert.equal(clone.storageLimitGB, plan.maxGb + 1);
+
+    const rule = loadStorageRule({ plus: 'prod_plus', premium: 'prod_premium' });
+    // Largest copy the feature accepts, plus what a first boot adds: still startable.
+    assert.equal(rule.over(plan.maxBytes + 0.5e9, clone), false, `limit ${plan.maxGb}`);
+    assert.equal(rule.over(plan.maxBytes + 1e9, clone), false, 'exactly at the runtime limit');
+    assert.equal(rule.over(plan.maxBytes + 1e9 + 1e6, clone), true, 'past it, run() refuses');
+    fs.rmSync('servers/51000', { recursive: true });
+    fs.rmSync('servers/5', { recursive: true });
+    fs.rmSync('logs/staffClones.json', { force: true });
+  }
+
+  // Customer limits are exactly what they were, and the clone field is ignored without the clone marker.
+  const rule = loadStorageRule({ plus: 'prod_plus', premium: 'prod_premium' });
+  assert.equal(rule.limit({}), 16);
+  assert.equal(rule.limit({ productID: 'prod_plus' }), 24);
+  assert.equal(rule.limit({ productID: 'prod_premium' }), 32);
+  assert.equal(rule.limit({ storageLimitGB: 500 }), 16, 'a customer server.json cannot raise its own limit');
+  assert.equal(rule.limit({ staffClone: true, storageLimitGB: 41 }), 41);
+  assert.equal(rule.limit({ staffClone: true }), 16, 'a clone without a recorded limit falls back to the plan-less limit');
+  assert.equal(rule.over(16.01e9, {}), true);
+  // The old mismatch: the previous default copy cap of 16 GiB (17.18e9 bytes) exceeds the 16 GB a planless server may use.
+  assert.ok(16 * 1024 ** 3 / 1e9 > 16);
+}));
+
+test('disk is reserved across concurrent jobs: two scans that each fit alone cannot both take the margin; the reservation is released', inTemp(async () => {
+  makeCustomerServer('5');
+  makeCustomerServer('6');
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const reserve = 64 * 1024 ** 2 + 1; // what a ~tiny source reserves: scan + 64 MiB minimum slack (+5% of the scan)
+  // Room for the 5 GB margin plus roughly one and a half reservations.
+  const free = 5e9 + reserve * 1.5;
+  const { engine } = makeEngine({ deps: { statfs: () => ({ bavail: Math.floor(free / 4096), bsize: 4096 }), beforeStream: () => gate } });
+  const a = engine.start({ serverId: '5' }, 't');
+  const b = engine.start({ serverId: '6' }, 't');
+  assert.equal(a.ok && b.ok, true);
+  const slotsStarted = [a.job.slotId, b.job.slotId];
+  // Wait until one job is parked at the gate and the other has been decided.
+  const decided = async () => {
+    for (let i = 0; i < 400; i++) {
+      const jobs = slotsStarted.map((id) => engine.getJob(id));
+      if (jobs.some((j) => j.status === 'failed') && jobs.some((j) => j.status === 'running' && j.phase === 'copying')) return jobs;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('jobs never reached a decision: ' + JSON.stringify(slotsStarted.map((id) => engine.getJob(id))));
+  };
+  const jobs = await decided();
+  const failed = jobs.find((j) => j.status === 'failed');
+  assert.equal(failed.error.code, 'insufficient_disk');
+  assert.match(failed.error.reason, /other clone jobs still need/);
+  assert.equal(fs.existsSync(`clone-staging/${failed.cloneId}`), false, 'its staging is gone');
+  release();
+  const winner = jobs.find((j) => j.status === 'running');
+  assert.equal((await waitFor(engine, winner.cloneId)).status, 'done');
+  assert.equal(engine.hasActiveJobs(), false);
+  // Reservation released on both paths: the same two sources now clone one after the other.
+  const retry = engine.start({ serverId: failed.sourceId }, 't');
+  assert.equal(retry.ok, true, JSON.stringify(retry));
+  assert.equal((await waitFor(engine, String(retry.job.slotId))).status, 'done');
+  assert.ok(fs.existsSync('servers/5/server.json') && fs.existsSync('servers/6/server.json'), 'sources untouched');
+}));
+
+test('a source file that grows after the scan stops the copy at its reservation; only feature staging is removed', inTemp(async () => {
+  const sourceRoot = makeCustomerServer('5');
+  const big = `${sourceRoot}/world/region/r.0.0.mca`;
+  const sizeBefore = fs.statSync(big).size;
+  const growBy = 50000;
+  let grew = false;
+  const { engine } = makeEngine({
+    deps: {
+      growthSlackBytes: 1000,
+      beforeStream: (rel) => { if (rel === 'world/region/r.0.0.mca' && !grew) { grew = true; fs.appendFileSync(big, Buffer.alloc(growBy, 7)); } },
+    },
+  });
+  engine.start({ serverId: '5' }, 't');
+  const job = await waitFor(engine, '51000');
+  assert.equal(grew, true);
+  assert.equal(job.status, 'failed');
+  assert.equal(job.error.code, 'source_grew');
+  assert.match(job.error.reason, /grew while it was being copied/);
+  assert.ok(job.progress.bytesCopied <= job.progress.bytesTotal + 1000 + 65536, 'stopped near the reservation, not at the grown size');
+  assert.equal(fs.existsSync('servers/51000'), false);
+  assert.equal(fs.existsSync('clone-staging/51000'), false);
+  assert.equal(fs.statSync(big).size, sizeBefore + growBy, 'the source file is exactly as the writer left it');
+  assert.equal(engine.hasActiveJobs(), false, 'reservation released');
+  assert.equal(engine.start({ serverId: '5' }, 't').ok, true, 'the slot is reusable');
+  await waitFor(engine, '51000').catch(() => {});
+
+  // The clone limit is a hard cap even when the default slack would allow more.
+  fs.rmSync('servers/51000', { recursive: true, force: true });
+  fs.rmSync('logs/staffClones.json', { force: true });
+  let grewAgain = false;
+  const capped = makeEngine({
+    config: { staffCloneMaxGB: '0.0003' }, // 300 000 bytes; the world is ~200 KB
+    deps: { beforeStream: (rel) => { if (rel === 'world/region/r.0.0.mca' && !grewAgain) { grewAgain = true; fs.appendFileSync(big, Buffer.alloc(300000, 9)); } } },
+  });
+  capped.engine.start({ serverId: '5' }, 't');
+  const second = await waitFor(capped.engine, '51000');
+  assert.equal(second.error.code, 'source_grew');
+  assert.ok(second.progress.bytesCopied <= 300000 + 65536);
+  assert.equal(fs.existsSync('servers/51000'), false);
+}));
+
+test('refresh keeps a manually running clone attached; the persisted auto-start list never records it', inTemp(async () => {
+  const mcSource = fs.readFileSync(path.join(__dirname, '../scripts/mc.js'), 'utf8');
+  const snapStart = mcSource.indexOf('function snapshotForRefresh()');
+  const snapBody = mcSource.slice(snapStart, mcSource.indexOf('function restoreAfterRefresh', snapStart));
+  fs.mkdirSync('servers/5'); fs.mkdirSync('servers/51000');
+  const sandbox = {
+    fs, archiveDownloadProgress: {}, downloadProgress: {}, readTerminal() {}, getTerminalTail: () => 'out',
+    players: {}, pendingUuids: {}, serversOnThreads: [{ id: '51000', threads: '0,1' }],
+    getState: (id) => (id === '51000' || id === '5' ? 'true' : 'false'),
+  };
+  vm.runInNewContext(`${snapBody}\nthis.snapshot = snapshotForRefresh;`, sandbox);
+  const snapshot = sandbox.snapshot();
+  assert.equal(JSON.stringify(snapshot.map((e) => e.id).sort()), JSON.stringify(['5', '51000']), 'an online clone IS snapshotted, so refresh reattaches it');
+  assert.equal(snapshot.find((e) => e.id === '51000').threads, '0,1');
+
+  // run.js, after a refresh: the persisted list of "servers to start on a cold boot" skips the clone.
+  const runSource = fs.readFileSync(path.join(__dirname, '../run.js'), 'utf8');
+  const from = runSource.indexOf('// A deliberately stopped server must not be restarted by stale retry metadata.');
+  const block = runSource.slice(from, runSource.indexOf('// Save the updated state', from));
+  fs.writeFileSync('servers/5/server.json', JSON.stringify({ name: 'customer' }));
+  fs.writeFileSync('servers/51000/server.json', JSON.stringify({ staffClone: true, adminServer: true }));
+  const data = { serverStates: [], serverStateDetails: {} };
+  const rs = { refreshHandoff: true, data, fs, readJSON, isIsolatedSlot: slots.isIsolatedSlot, f: { getState: () => 'true' } };
+  vm.runInNewContext(block, rs);
+  assert.equal(JSON.stringify(data.serverStates), JSON.stringify(['5:true']));
+  assert.equal(JSON.stringify(Object.keys(data.serverStateDetails)), JSON.stringify(['5']));
+}));
+
+test('staff clones are not customer capacity in /node or /agent/node/capacity; checker slots and customers still count', inTemp(async () => {
+  makeCustomerServer('5');
+  makeCustomerServer('6');
+  fs.mkdirSync('servers/50000'); fs.writeFileSync('servers/50000/server.json', JSON.stringify({ modpackCheck: true, adminServer: true }));
+  fs.mkdirSync('servers/7'); // reserved-but-empty folder: counted exactly as before
+  const { engine } = makeEngine();
+  engine.start({ serverId: '5' }, 't');
+  await waitFor(engine, '51000');
+  assert.equal(fs.readdirSync('servers').length, 5);
+  assert.equal(slots.countCapacityServers(fs), 4);
+
+  const logs = [];
+  const registry = loadRegistry(engine, { getState: () => 'false' }, logs);
+  const agent = loadAgent(engine, registry, logs, { getState: () => 'false' });
+  const app = express();
+  app.use('/agent', agent);
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const body = await (await fetch(`http://127.0.0.1:${server.address().port}/agent/node/capacity`)).json();
+    assert.equal(body.numServers, 4);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  assert.match(fs.readFileSync(path.join(__dirname, '../routes/node.js'), 'utf8'), /data\.numServers = countCapacityServers\(fs\);/);
+}));
+
+// ---------------------------------------------------------------------------
 // Catalog + dispatch: the real agentActions.js registry, the real agent router
 // (routes/agent.js) and the real MCP router (routes/mcp.js + the MCP SDK),
 // exercised over HTTP the way a connector calls them - with no approval step.
@@ -536,6 +863,7 @@ function loadAgent(engine, registry, logs, mc) {
       if (name.endsWith('/agentCatalog.js')) return catalog;
       if (name.endsWith('/agentActions.js')) return registry;
       if (name.endsWith('/staffClone.js')) return { getDefault: () => engine };
+      if (name.endsWith('/staffCloneSlots.js')) return slots;
       if (name.endsWith('/mc.js')) return mc;
       if (name.endsWith('/pathtraversal.js')) return require('../scripts/security/pathtraversal.js');
       if (name.endsWith('/package.json')) return { version: 'test' };

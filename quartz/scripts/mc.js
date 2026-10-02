@@ -332,6 +332,28 @@ function attachLaunch(command) {
   return `container=$(${command}) && exec docker attach --sig-proxy=false "$container"`;
 }
 
+// The storage a server may use, in decimal gigabytes (run() compares the
+// folder size / 1e9 against it). Customer tiers are decided by plan product id;
+// a staff clone (scripts/staffClone.js) carries the limit it was copied under in
+// server.json's storageLimitGB, so a clone the feature accepts is never one
+// that startup then calls oversized. Customer limits are unchanged.
+function serverStorageLimitGB(server) {
+  if (server && server.staffClone === true && Number.isFinite(server.storageLimitGB) && server.storageLimitGB > 0) {
+    return server.storageLimitGB;
+  }
+  let limit = 16;
+  if (config.plus == server.productID) {
+    limit = 24;
+  } else if (config.premium == server.productID) {
+    limit = 32;
+  }
+  return limit;
+}
+
+function isOverStorageLimit(bytes, server) {
+  return bytes / 1000000000 > serverStorageLimitGB(server);
+}
+
 function run(
   id,
   software,
@@ -408,12 +430,7 @@ function run(
 
         let count = 0;
     //check if server is over storage limit
-    let serverStorageLimit = 16;
-    if (config.plus == server.productID) {
-      serverStorageLimit = 24;
-    } else if (config.premium == server.productID) {
-      serverStorageLimit = 32;
-    }
+    const serverStorageLimit = serverStorageLimitGB(server);
 
     // Skip storage check for modpackChecker throwaway servers to avoid race conditions
     // during startup that cause false "server crashed" detections
@@ -425,7 +442,7 @@ function run(
           //convert size to gb
           size = size / 1000000000;
           console.log("storage: " + size.toFixed(2)+ "/" + serverStorageLimit + "GB");
-          if (size > serverStorageLimit) {
+          if (isOverStorageLimit(size * 1000000000, server)) {
             states[id] = "false";
             console.log("setting status of " + id + " to false on line #12");
             // Stop the server if over limit

@@ -19,6 +19,7 @@ const stripeScripts = require("../scripts/stripe.js");
 const agentCatalog = require("../scripts/agentCatalog.js");
 const agentActions = require("../scripts/agentActions.js");
 const pkg = require("../package.json");
+const { countCapacityServers } = require("../scripts/staffCloneSlots.js");
 
 // Routes under here were originally local-automation-only (e.g. Claude Code
 // running on the same host). They're now also reachable over the network by
@@ -1549,7 +1550,8 @@ router.get("/modpack/checkOne/progress", (req, res) => {
 router.get("/node/capacity", (req, res) => {
   res.json({
     maxServers: config.maxServers,
-    numServers: fs.readdirSync("servers").length,
+    // Staff clones are not customer capacity (see staffCloneSlots.countCapacityServers).
+    numServers: countCapacityServers(fs),
   });
 });
 

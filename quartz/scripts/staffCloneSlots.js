@@ -50,7 +50,35 @@ function keepsOwnPorts(server) {
   return !!server && server.adminServer === true && server.staffClone !== true;
 }
 
+/**
+ * Number of entries under `dir` that count toward a node's server capacity:
+ * everything the old `readdirSync(dir).length` counted, minus staff clones
+ * (they live in their own reserved slots and aren't customer capacity). The
+ * modpack checker's slots are deliberately still counted, as before.
+ * `fsModule` is injected so this stays free of requires with side effects.
+ */
+function countCapacityServers(fsModule, dir = "servers") {
+  let names;
+  try {
+    names = fsModule.readdirSync(dir);
+  } catch (e) {
+    return 0;
+  }
+  let count = 0;
+  for (const name of names) {
+    let server = null;
+    try {
+      server = JSON.parse(fsModule.readFileSync(`${dir}/${name}/server.json`, "utf8"));
+    } catch (e) {
+      server = null;
+    }
+    if (!isStaffClone(server)) count++;
+  }
+  return count;
+}
+
 module.exports = {
+  countCapacityServers,
   DEFAULT_SLOT_BASE,
   DEFAULT_SLOT_COUNT,
   MAX_SLOT_ID,
