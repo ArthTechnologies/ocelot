@@ -80,6 +80,7 @@ test('approval-only version change preserves the world and rejects unsafe or sta
       if (name === './mc.js') return mc;
       if (name === './serverVersionAction.js') return { createVersionAction };
       if (name === './nodeRefreshAction.js') return require('../scripts/nodeRefreshAction.js');
+      if (name === './geyserPin.js') return require('../scripts/geyserPin.js');
       return {};
     }};
     vm.runInNewContext(fs.readFileSync(registryFile, 'utf8'), sandbox);

@@ -105,6 +105,8 @@ function resolveAccount(accountSelector) {
 const ACTIONS = {
   "node.refreshCode": require("./nodeRefreshAction.js").createRefreshAction(),
   "server.changeVersion": require("./serverVersionAction.js").createVersionAction(mc),
+  "server.pinGeyser": require("./geyserPin.js").createPinAction(mc),
+  "server.unpinGeyser": require("./geyserPin.js").createUnpinAction(mc),
   // ---------------------------------------------------------------------
   // Server lifecycle
   // ---------------------------------------------------------------------

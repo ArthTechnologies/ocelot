@@ -18,6 +18,7 @@ const { time, Console } = require("console");
 const { randomBytes } = require("crypto");
 const { stat } = require("fs");
 const writeJSON = require("./utils.js").writeJSON;
+const geyserPin = require("./geyserPin.js");
 let terminalOutput = [];
 let terminalInput = "";
 
@@ -1376,8 +1377,27 @@ ls.stderr.on("data", data => {
     }
 
     const geyserStampedJar = fs.readdirSync("assets/jars").find(f => f.startsWith("geyser-spigot-") && f.endsWith(".jar"));
+    //a pinned server (geyserPin in server.json) gets its pinned jars and
+    //never the node's latest or the template copies - see geyserPin.js
+    const geyserPinned = geyserPin.resolvePin(server);
 
-    if (software == "paper" || software == "spigot") {
+    if ((software == "paper" || software == "spigot") && geyserPinned.pinned) {
+      const pinMessage = geyserPin.applyPin(folder, geyserPinned, isNew);
+      if (pinMessage) {
+        setTimeout(() => {
+          terminalOutput[id] += "\n" + pinMessage;
+        }, 2000);
+      }
+      if (!fs.existsSync(folder + "/plugins/Geyser-Spigot")) {
+        fs.mkdirSync(folder + "/plugins/Geyser-Spigot", { recursive: true });
+      }
+      if (!server.adminServer) {
+        fs.writeFileSync(
+          folder + "/plugins/Geyser-Spigot/config.yml",
+          buildGeyserConfig(folder + "/plugins/Geyser-Spigot/config.yml")
+        );
+      }
+    } else if (software == "paper" || software == "spigot") {
       if (
         geyserStampedJar &&
         (fs.existsSync(folder + "/plugins/cx_geyser-spigot_Geyser.jar") ||
