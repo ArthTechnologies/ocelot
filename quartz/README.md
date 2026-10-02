@@ -53,6 +53,22 @@ existing SFTP container and its authenticated sessions running. Stopped servers
 stay stopped. The panel/API is briefly unavailable while the application reloads.
 This command reloads installed code; it does not pull Git changes or install dependencies.
 
+To request a pull and reload through Vega's MCP connection, use
+`list_hosting_actions` for the target node, then `propose_hosting_action` with
+`node`, `verb: "node.refreshCode"`, `args: {}`, and a `reasoning` explaining the
+update. It queues a request for human approval in Vega. Approval runs
+`git pull --ff-only` against the node's configured branch/upstream, then uses
+the same container-preserving refresh handoff. The action refuses tracked local
+changes, local commits ahead of upstream, unsafe containers and active work.
+Git authentication must already work without an interactive prompt.
+
+The approval response acknowledges a queued reload after the pull; it does not
+prove the replacement started successfully. Check node availability afterwards
+and inspect the node logs if reload is cancelled or startup fails. This action
+does not install dependencies or build Observer. Nodes must first have this
+action installed and be launched with the supervised `node run.js` entry point
+before it appears in MCP action discovery.
+
 Launch Quartz normally with `node run.js` or the existing start scripts. The
 launcher now supervises the application so repeated refreshes retain the same
 terminal. Installing this feature initially requires restarting Quartz. Older
@@ -71,7 +87,7 @@ and is removed when the replacement reaches HTTP readiness.
 Validation (from the `quartz` directory):
 
 ```sh
-node --test tests/refreshCode.node.cjs tests/serverVersionAction.node.cjs
+node --test tests/refreshCode.node.cjs tests/nodeRefreshAction.node.cjs tests/serverVersionAction.node.cjs
 QUARTZ_DOCKER_TEST=1 node --test tests/refreshCode.docker.node.cjs
 ```
 

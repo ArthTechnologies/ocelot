@@ -281,6 +281,7 @@ const s = require("./scripts/stripe.js");
 let modVersions = [{ c: "modded", s: "forge", v: "1.19.4" }];
 
 const config = require("./scripts/utils.js").getConfig();
+require('./scripts/nodeRefreshAction').configure({ mc: f, ftp, config, backups, modpackChecker, scraper });
 const stripe = require("stripe")(config.stripeKey);
 
 if (!fs.existsSync("assets/jars")) {

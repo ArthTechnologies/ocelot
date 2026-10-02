@@ -1797,7 +1797,8 @@ router.post("/actions/:verb/preflight", async (req, res) => {
 // account already reset) stops here rather than acting on a stale picture.
 router.post("/actions/:verb/run", async (req, res) => {
   const who = req.agentCaller && req.agentCaller.accountFile ? req.agentCaller.accountFile : "local";
-  const { status, body } = await agentActions.runAction(req.params.verb, req.body, who);
+  const context = require("../scripts/nodeRefreshAction.js").responseContext(res);
+  const { status, body } = await agentActions.runAction(req.params.verb, req.body, who, context);
   return res.status(status).json(body);
 });
 
