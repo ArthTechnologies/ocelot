@@ -19,6 +19,7 @@ const stripeScripts = require("../scripts/stripe.js");
 const agentCatalog = require("../scripts/agentCatalog.js");
 const agentActions = require("../scripts/agentActions.js");
 const pkg = require("../package.json");
+const { countCapacityServers } = require("../scripts/staffCloneSlots.js");
 
 // Routes under here were originally local-automation-only (e.g. Claude Code
 // running on the same host). They're now also reachable over the network by
@@ -1155,6 +1156,43 @@ router.get("/server/:id/bootCheck/progress", (req, res) => {
   res.json(bootCheck.publicJob(job));
 });
 
+// The panel's staff-clone engine (scripts/staffClone.js), required lazily: the
+// engine reaches mc.js and the modpack checker, and this router is loaded early.
+function staffClones() {
+  return require("../scripts/staffClone.js").getDefault();
+}
+
+// GET /agent/clones
+// UI: "Clone > List Staff Clones" - every staff clone slot on this node: free,
+// copying, ready (with where it came from and its current run state) or
+// unavailable, plus the slot range, the size/RAM/concurrency limits and any
+// configuration problem that stops clones being made. A "ready" clone is a
+// normal server for every other read tool (use its cloneId as the server id).
+// Source: scripts/staffClone.js - servers/{id}/server.json for the clone's own
+// `clone` block, the in-memory job map, and logs/staffClones.json for jobs that
+// finished (or were cut off by a restart).
+router.get("/clones", (req, res) => {
+  res.json(staffClones().list());
+});
+
+// GET /agent/server/:id/clone/progress
+// UI: "Clone > Get Clone Progress" - the clone job for this staff slot: status
+// (running, done, failed, interrupted), phase (scanning, copying, finalizing),
+// byte/file progress, and once finished the result: how consistent the copy is
+// (a copy of a running source is NOT a consistent snapshot), files that changed
+// while being copied, everything skipped and why. :id is the cloneId that
+// clone_server returned. 404 when no job was ever recorded for this id.
+// Source: scripts/staffClone.js (in-memory job, else logs/staffClones.json).
+router.get("/server/:id/clone/progress", (req, res) => {
+  const rawId = String(req.params.id);
+  if (!/^\d{1,9}$/.test(rawId)) return res.status(400).json({ error: "id must be a numeric clone id.", reason: "bad_id" });
+  const job = staffClones().getJob(rawId);
+  if (!job) {
+    return res.status(404).json({ error: "No clone job is recorded for this id.", reason: "no_clone_job" });
+  }
+  res.json(job);
+});
+
 router.get("/server/:id/trashInfo", async (req, res) => {
   const id = req.params.id;
   const resolved = resolveServerRoot(id);
@@ -1512,7 +1550,8 @@ router.get("/modpack/checkOne/progress", (req, res) => {
 router.get("/node/capacity", (req, res) => {
   res.json({
     maxServers: config.maxServers,
-    numServers: fs.readdirSync("servers").length,
+    // Staff clones are not customer capacity (see staffCloneSlots.countCapacityServers).
+    numServers: countCapacityServers(fs),
   });
 });
 

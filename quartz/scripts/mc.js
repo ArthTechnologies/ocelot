@@ -33,6 +33,7 @@ let players = [];
 let pendingUuids = [];
 
 const voiceChat = require("./voiceChat.js");
+const { keepsOwnPorts } = require("./staffCloneSlots.js");
 // Shared with voiceChat.js, which configures Simple Voice Chat for the UDP
 // port the docker run line below publishes for it.
 const portOffset = voiceChat.GAME_PORT_BASE;
@@ -331,6 +332,28 @@ function attachLaunch(command) {
   return `container=$(${command}) && exec docker attach --sig-proxy=false "$container"`;
 }
 
+// The storage a server may use, in decimal gigabytes (run() compares the
+// folder size / 1e9 against it). Customer tiers are decided by plan product id;
+// a staff clone (scripts/staffClone.js) carries the limit it was copied under in
+// server.json's storageLimitGB, so a clone the feature accepts is never one
+// that startup then calls oversized. Customer limits are unchanged.
+function serverStorageLimitGB(server) {
+  if (server && server.staffClone === true && Number.isFinite(server.storageLimitGB) && server.storageLimitGB > 0) {
+    return server.storageLimitGB;
+  }
+  let limit = 16;
+  if (config.plus == server.productID) {
+    limit = 24;
+  } else if (config.premium == server.productID) {
+    limit = 32;
+  }
+  return limit;
+}
+
+function isOverStorageLimit(bytes, server) {
+  return bytes / 1000000000 > serverStorageLimitGB(server);
+}
+
 function run(
   id,
   software,
@@ -407,12 +430,7 @@ function run(
 
         let count = 0;
     //check if server is over storage limit
-    let serverStorageLimit = 16;
-    if (config.plus == server.productID) {
-      serverStorageLimit = 24;
-    } else if (config.premium == server.productID) {
-      serverStorageLimit = 32;
-    }
+    const serverStorageLimit = serverStorageLimitGB(server);
 
     // Skip storage check for modpackChecker throwaway servers to avoid race conditions
     // during startup that cause false "server crashed" detections
@@ -424,7 +442,7 @@ function run(
           //convert size to gb
           size = size / 1000000000;
           console.log("storage: " + size.toFixed(2)+ "/" + serverStorageLimit + "GB");
-          if (size > serverStorageLimit) {
+          if (isOverStorageLimit(size * 1000000000, server)) {
             states[id] = "false";
             console.log("setting status of " + id + " to false on line #12");
             // Stop the server if over limit
@@ -706,7 +724,7 @@ function run(
         data = fs.readFileSync("servers/" + id + "/velocity.toml", "utf8");
       }
       let result;
-      if (server.adminServer) {
+      if (keepsOwnPorts(server)) {
         result = data.replace(
           /player-info-forwarding-mode = "NONE"/g,
           `player-info-forwarding-mode = "modern"`
@@ -748,7 +766,9 @@ function run(
         data = fs.readFileSync(folder + "/server.properties", "utf8");
       }
       let result = data;
-      if (!server.adminServer) {
+      // A staff clone is flagged adminServer only to stay out of billing; its
+      // ports are still restamped from its own id (see staffCloneSlots.js).
+      if (!keepsOwnPorts(server)) {
         //find every server-port line (exact key match, so "management-server-port" etc are left alone)
         let lines = result.split("\n");
         let serverPortIndices = [];
@@ -1379,7 +1399,7 @@ ls.stderr.on("data", data => {
       if (!fs.existsSync(folder + "/plugins/Geyser-Spigot")) {
         fs.mkdirSync(folder + "/plugins/Geyser-Spigot");
       }
-      if (!server.adminServer) {
+      if (!keepsOwnPorts(server)) {
         fs.writeFileSync(
           folder + "/plugins/Geyser-Spigot/config.yml",
           buildGeyserConfig(folder + "/plugins/Geyser-Spigot/config.yml")
@@ -1422,7 +1442,7 @@ ls.stderr.on("data", data => {
       if (!fs.existsSync(folder + "/plugins/Geyser-Velocity")) {
         fs.mkdirSync(folder + "/plugins/Geyser-Velocity");
       }
-      if (!server.adminServer) {
+      if (!keepsOwnPorts(server)) {
         fs.writeFileSync(
           folder + "/plugins/Geyser-Velocity/config.yml",
           buildGeyserConfig(folder + "/plugins/Geyser-Velocity/config.yml")
@@ -1461,7 +1481,7 @@ ls.stderr.on("data", data => {
 // customer is told a restart picks it up. Runs in run()'s try block, but a
 // voice chat problem must never stop a server from starting, hence the catch.
 function configureVoiceChat(id, folder, software, port, server, options) {
-  if (server.adminServer) {
+  if (keepsOwnPorts(server)) {
     voiceChat.stopWatching(id);
     return;
   }

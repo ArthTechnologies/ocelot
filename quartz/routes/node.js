@@ -7,9 +7,11 @@ const data = readJSON("assets/data.json");
 const files = require("../scripts/files.js");
 const writeJSON = require("../scripts/utils.js").writeJSON;
 const config = require("../scripts/utils.js").getConfig();
+const { countCapacityServers } = require("../scripts/staffCloneSlots.js");
 
 Router.get("/", (req, res) => {
-  data.numServers = fs.readdirSync("servers").length;
+  // Staff clones are not customer capacity (see staffCloneSlots.countCapacityServers).
+  data.numServers = countCapacityServers(fs);
   writeJSON("assets/data.json", data);
   res.status(200).json({
     maxServers: config.maxServers,

@@ -20,6 +20,7 @@ private.pem
 /assets/uploads
 /backups
 /voice-config-changes
+/clone-staging
 config.json
 accounts.tsv
 servers.tsv

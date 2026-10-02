@@ -327,6 +327,28 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
   },
   {
+    id: "clone-list",
+    name: "list_server_clones",
+    title: "Clone > List Staff Clones",
+    description:
+      "Every staff clone slot on this node - the experiment copies made by clone_server. Each slot is free, copying (with its job), ready (stopped or running, with a `clone` block saying which server it was copied from, when, by whom, and how consistent the copy is), unavailable, or foreign. Also reports the slot range, how many are free, the size/RAM/concurrency limits and any configuration problem. A ready clone is an ordinary server for every other read tool and for start_server: pass its cloneId as the server id. Clones are never deleted by agents or automatically - when no slot is free an operator has to free one.",
+    route: "/clones",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
+  {
+    id: "clone-progress",
+    name: "get_clone_progress",
+    title: "Clone > Get Clone Progress",
+    description:
+      "Progress and outcome of a clone_server job, by the cloneId it returned: status (running, done, failed, interrupted), phase (scanning, copying, finalizing), files/bytes copied of the total, and once finished the result - `consistency` (source-stopped-no-change-observed, or live-copy-not-a-consistent-snapshot when the source was running or files changed during the copy), changedDuringCopy, vanishedDuringCopy, skipped (links, excluded logs/scratch files, with reasons), notes and a plain caveat. A finished clone is stopped. A failed job lists its reason and leaves no partial clone behind; a restart mid-copy shows as interrupted. 404 when no job was ever recorded for that id.",
+    route: "/server/{id}/clone/progress",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string", description: "The cloneId returned by clone_server (the staff slot id)." } },
+      required: ["id"],
+    },
+  },
+  {
     id: "server-restore-plan",
     name: "get_restore_plan",
     title: "Server > Get Restore Plan",

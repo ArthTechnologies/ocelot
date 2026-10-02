@@ -185,7 +185,7 @@ test('mc.js configureVoiceChat tracks specialPlugins, watches first boots and ne
   const fn = source.slice(start, source.indexOf('// A server held for manual mods', start));
   const writes = [];
   const sandbox = {
-    voiceChat, console: { log() {} }, terminalOutput: { 40: '' }, state: 'starting',
+    voiceChat, keepsOwnPorts: require('../scripts/staffCloneSlots.js').keepsOwnPorts, console: { log() {} }, terminalOutput: { 40: '' }, state: 'starting',
     utils: { writeJSON: (file, data) => writes.push([file, JSON.parse(JSON.stringify(data))]) },
   };
   sandbox.getState = () => sandbox.state;
@@ -342,6 +342,7 @@ test('stop and voice-port verbs are approval-only: listed for Vega, never direct
     if (['./serverStopAction.js', './voiceChatPortAction.js', './serverVersionAction.js', './nodeRefreshAction.js'].includes(name)) {
       return require(path.join(__dirname, '../scripts', name));
     }
+    if (name === './staffCloneAction.js') return { createCloneAction: () => ({}) };
     return {};
   } };
   vm.runInNewContext(fs.readFileSync(registryFile, 'utf8'), sandbox);
@@ -411,7 +412,7 @@ test('admin servers retain their voice config and have no generated-config watch
   const start = source.indexOf('function configureVoiceChat(');
   const fn = source.slice(start, source.indexOf('// A server held for manual mods', start));
   const root = makeServer('62', 'fabric', { jarDir: 'mods', jar: 'voicechat-fabric.jar', configRel: MOD_CONFIG });
-  const sandbox = { voiceChat, console, utils: { writeJSON: () => { throw new Error('unexpected config write'); } } };
+  const sandbox = { voiceChat, keepsOwnPorts: require('../scripts/staffCloneSlots.js').keepsOwnPorts, console, utils: { writeJSON: () => { throw new Error('unexpected config write'); } } };
   vm.runInNewContext(`${fn}\nthis.configureVoiceChat = configureVoiceChat;`, sandbox);
   sandbox.configureVoiceChat('62', root, 'fabric', 10062, { adminServer: true, specialPlugins: [] });
   assert.equal(fs.readFileSync(`${root}/${MOD_CONFIG}`, 'utf8'), CONFIG);

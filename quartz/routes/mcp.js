@@ -35,8 +35,8 @@ const pkg = require("../package.json");
 // and the tools stay read-only for the same reason /agent's do - admin
 // credentials prove who is asking, not that writes are safe to grant remotely.
 //
-// The one exception is a verb scripts/agentActions.js marks lowRisk (currently
-// only server.start, as start_server). Those become tools that call
+// The exception is a verb scripts/agentActions.js marks lowRisk (currently
+// server.start as start_server and server.clone as clone_server). Those become tools that call
 // agentActions.runAction() - the same preflight, refusal and ACTION audit line
 // POST /agent/actions/:verb/run goes through - with no vega approval in front.
 
@@ -53,13 +53,21 @@ const agentActions = require("../scripts/agentActions.js");
 const ACTION_TOOLS = agentActions.lowRiskActions().map(({ verb, action }) => ({
   verb,
   name: action.mcpName,
+  // A second identical call to start_server is a refusal; a second clone_server
+  // makes another clone, so it must not advertise itself as idempotent.
+  idempotent: action.idempotent !== false,
   title: action.title,
   description: `${action.description}\n\nThis is a write: it changes the panel. It is preflighted first and refuses (as a tool error) rather than acting on a target in the wrong state.`,
   inputSchema: {
     type: "object",
     properties: Object.fromEntries(
-      Object.entries(action.params || {}).map(([key, description]) => [key, { type: "string", description }])
+      Object.entries({ ...(action.params || {}), ...(action.optionalParams || {}) }).map(([key, description]) => [
+        key,
+        { type: "string", description },
+      ])
     ),
+    // Only the verb's required params; optionalParams are declared above but
+    // may be omitted.
     required: Object.keys(action.params || {}),
   },
 }));
@@ -240,7 +248,9 @@ function buildServer(sourceReq) {
         "Minecraft server state, console output, config, on-disk files and logs, modpack install progress, node " +
         "capacity, world backup inventory/contents/progress and FTP status. Built for answering support questions - why a server won't start, whether a " +
         "customer is paying, what is actually on disk. Nothing here can change the panel except start_server, " +
-        "which starts a stopped server and refuses if it is already running. Account lookups accept " +
+        "which starts a stopped server and refuses if it is already running, and clone_server, which copies a " +
+        "customer server's data into an isolated staff slot (read-only on the source; the clone stays stopped - " +
+        "poll get_clone_progress, list them with list_server_clones). Account lookups accept " +
         "an email, an internal account id, or an account file stem; note that subscriptions and server ownership " +
         "resolve across every account sharing a billing email, so check get_linked_accounts before concluding a " +
         "customer doesn't own or pay for something.",
@@ -260,7 +270,7 @@ function buildServer(sourceReq) {
         title: tool.title,
         description: tool.description,
         inputSchema: tool.inputSchema,
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: tool.idempotent, openWorldHint: false },
       }))
     ),
   }));

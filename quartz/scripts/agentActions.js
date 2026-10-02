@@ -31,6 +31,9 @@ const bootCheck = require("./bootCheck.js");
 //      That flag is for operations whose worst case is trivially undone and
 //      touches no customer data - starting a stopped server qualifies,
 //      stopping or restarting one (players get disconnected) does not.
+//      server.clone is the second such verb, by the panel owner's explicit
+//      decision: it only reads the source and writes only into a reserved
+//      staff slot nothing else can occupy.
 //
 // Verbs are deliberately narrow and reversible-ish. Deleting a server,
 // deleting a backup, or anything that destroys customer data on one HTTP call
@@ -160,6 +163,11 @@ const ACTIONS = {
   },
 
   "server.stop": require("./serverStopAction.js").createStopAction(mc),
+
+  // Copies a customer server into an isolated staff slot. lowRisk by the panel
+  // owner's explicit decision - see the header of staffCloneAction.js for why
+  // that holds (read-only on the source, writes only to a reserved id range).
+  "server.clone": require("./staffCloneAction.js").createCloneAction(() => require("./staffClone.js").getDefault()),
 
   "server.verifyBoot": {
     title: "Start a server and verify it boots successfully",
@@ -437,7 +445,9 @@ function descriptors() {
     title: action.title,
     description: action.description,
     lowRisk: !!action.lowRisk,
-    params: Object.entries(action.params || {}).map(([key, description]) => ({ key, description, required: true })),
+    params: Object.entries(action.params || {})
+      .map(([key, description]) => ({ key, description, required: true }))
+      .concat(Object.entries(action.optionalParams || {}).map(([key, description]) => ({ key, description, required: false }))),
   }));
 }
 
@@ -495,7 +505,9 @@ async function runAction(verb, args, who, context) {
   console.log(`[agent] ACTION ${verb} by ${who || "local"} args=${JSON.stringify(args)}`);
 
   try {
-    const result = await action.execute(args, context);
+    // `who` is the audit label ("<account> via mcp"); verbs that record their
+    // own provenance (server.clone) take it as the third argument.
+    const result = await action.execute(args, context, who);
     return { status: 200, body: { verb, title: action.title, ran: true, preflight, ...result } };
   } catch (err) {
     console.error(`[agent] action ${verb} threw:`, err);
