@@ -6,7 +6,8 @@ const commands = require("./commands.js");
 const servers = [];
 
 // Backup progress tracking
-const backupProgress = {};
+const backupState = require("./backupState.js");
+const backupProgress = backupState.progress;
 
 // Whole-cycle state, so `backupsProgress` in the console can report where the
 // run is up to and not just the server currently being zipped.

@@ -701,6 +701,25 @@ router.get("/account/byServer", (req, res) => {
 // Server
 // ---------------------------------------------------------------------------
 
+// Backups use the same admin authentication and audit trail as other agent reads.
+// Do not reuse getBackupSlots(): it returns a live file-access credential.
+const backupInspection = require("../scripts/backupInspection.js");
+function backupRead(read) {
+  return async (req, res) => {
+    try {
+      res.json(await read(req));
+    } catch (error) {
+      if (error.status) return res.status(error.status).json({ error: error.message });
+      console.error("[agent] backup inspection failed:", error.code || "unknown");
+      res.status(500).json({ error: "Unable to inspect backups on this node" });
+    }
+  };
+}
+router.get("/server/:id/backups", backupRead(req => backupInspection.inventory(req.params.id, req.query)));
+router.get("/server/:id/backups/:timestamp/contents", backupRead(req => backupInspection.contents(req.params.id, req.params.timestamp, req.query)));
+router.get("/server/:id/backups/progress", backupRead(req => ({ id: req.params.id, progress: backupInspection.progress(req.params.id),
+  history: "In-memory only; cleared on restart and shortly after success. Null does not prove no backup ran." })));
+
 // GET /agent/server/:id/state
 // UI: "Server > Get State" - current run state (e.g. running/stopped).
 // Source: in-memory state in scripts/mc.js, set at runtime rather than
