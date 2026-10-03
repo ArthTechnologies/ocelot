@@ -7,8 +7,22 @@ if docker info >/dev/null 2>&1; then
 
   CI= npm run build
 
+  # Building arm64 on an x86 host (or the reverse) needs QEMU emulation registered
+  # with the kernel; without it the foreign-arch stage fails with "exec format error".
+  # Registration is idempotent and lasts until reboot.
+  echo "Registering QEMU emulation for linux/arm64 and linux/amd64..."
+  if ! docker run --privileged --rm tonistiigi/binfmt --install arm64,amd64 >/dev/null; then
+    echo "Could not register QEMU emulation (needs network access to pull tonistiigi/binfmt)."
+    exit 1
+  fi
+
+  # Multi-platform images need a docker-container builder, not the default docker driver.
+  if ! docker buildx inspect observer-multiarch >/dev/null 2>&1; then
+    docker buildx create --name observer-multiarch --driver docker-container >/dev/null || exit 1
+  fi
+
   echo "Building and pushing docker image (linux/amd64, linux/arm64)..."
-  if ! docker buildx build --platform linux/amd64,linux/arm64 -t arthmc/observer:latest --push .; then
+  if ! docker buildx build --builder observer-multiarch --platform linux/amd64,linux/arm64 -t arthmc/observer:latest --push .; then
     echo "Build/push failed. Run 'sudo docker login' and try again."
     exit 1
   fi
