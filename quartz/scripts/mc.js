@@ -389,6 +389,18 @@ function run(
     terminalOutput[id] = "";
     
 
+    // A server that was created but never started still owes its new-server
+    // setup. Creating it only saved the create-page choices; apply them now,
+    // as the new install they were always meant to be, and clear the marker so
+    // every later start is an ordinary one.
+    if (server.pendingFirstRun && isNew !== true) {
+      ({ software, version, addons, cmd, modpackURL, modpackID, modpackVersionID } =
+        server.pendingFirstRun);
+      isNew = true;
+      delete server.pendingFirstRun;
+      writeJSON("servers/" + id + "/server.json", server);
+    }
+
     // i isNew is undefined, set it to true
     if (isNew == undefined) {
       isNew = true;

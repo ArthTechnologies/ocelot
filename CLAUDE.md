@@ -181,6 +181,7 @@ Most mistakes in this repo come from assuming a conventional Express + database 
 **Servers**
 - `mc.getState(id)` returns strings: `"false"`, `"starting"`, `"installing"`, `"true"`, `"stopping"`, and `"disconnected"` after a failed reattach. Compare explicitly; `if (mc.getState(id))` is always truthy.
 - `mc.run()` takes positional arguments and treats an undefined `isNew` as `true`, which overwrites `server.properties` from templates. Restarts must pass `false` as the 7th argument: `run(id, undefined, undefined, undefined, undefined, undefined, false)`. `run()` silently returns unless the state is `"false"`.
+- Creating a server (`POST /server/new/:id`) does **not** start it. The create-page choices (software, version, addons, modpack) are saved in `server.json` as `pendingFirstRun`; the first `run()` of that server (the Start button, or any other start) applies them as a brand-new install (`isNew` true) and clears the marker. Anything that reads a freshly created server before its first start must tolerate a missing `server.properties`.
 - The game port is `10000 + id`, recomputed and restamped into `server.properties` and plugin configs on every start (`+66` map web port, `+33` voice chat UDP). Never persist a port or hand-edit one in a file.
 - The console is an in-memory string per server; a server is online once that buffer contains `Done (`. The online player list is parsed inside `readTerminal()`, which shares one read cursor — read-only consumers should use `getTerminalTail()`.
 

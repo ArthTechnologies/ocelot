@@ -37,7 +37,7 @@ router.post(`/`, function (req, res) {
       writeJSON("servers/" + id + "/server.json", server);
     }
     //setting description
-    if (f.checkServer(id).software == "velocity") {
+    if (f.checkServer(id).software == "velocity" && fs.existsSync(`servers/${id}/velocity.toml`)) {
       var text = fs.readFileSync(`servers/${id}/velocity.toml`).toString();
       var textByLine = text.split("\n");
       let index = textByLine.findIndex((line) => {
@@ -139,12 +139,16 @@ router.get(`/`, function (req, res) {
       //cut off the quotes
       desc = desc.substring(2, desc.length - 1);
     } else {
-      var text = fs.readFileSync(`servers/${id}/server.properties`).toString();
+      // A server that was created but never started has no server.properties
+      // yet (the first Start writes it from the template).
+      var text = fs.existsSync(`servers/${id}/server.properties`)
+        ? fs.readFileSync(`servers/${id}/server.properties`).toString()
+        : "";
       var textByLine = text.split("\n");
       let index = textByLine.findIndex((line) => {
         return line.includes("motd");
       });
-      desc = textByLine[index].split("=")[1];
+      desc = index === -1 ? "" : textByLine[index].split("=")[1];
       try {
         if (f.checkServer(id).software == "paper") {
           secret = fs.readFileSync(
