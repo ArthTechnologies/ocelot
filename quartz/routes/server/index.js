@@ -31,6 +31,24 @@ const checkSubscriptions = require("../../scripts/utils.js").checkSubscriptions;
 
 const { detectJavaVersion } = require("../../scripts/serverJavaVersion.js");
 
+// Creating a server only prepares it; it is not booted. The choices made on the
+// create page are kept in server.json and mc.run() applies them as a brand-new
+// install the first time the server is started (see pendingFirstRun there).
+function deferFirstRun(id, body) {
+  const file = `servers/${id}/server.json`;
+  const server = readJSON(file);
+  server.pendingFirstRun = {
+    software: body.software,
+    version: body.version,
+    addons: body.addons,
+    cmd: body.cmd,
+    modpackURL: body.modpackURL,
+    modpackID: body.modpackID,
+    modpackVersionID: body.modpackVersionID,
+  };
+  writeJSON(file, server);
+}
+
 // Loader-specific runtime caches that must not survive a software/version
 // switch — leaving them in place makes mc.js think the new loader is
 // already installed (or resolves the wrong loader version) and the
@@ -912,18 +930,7 @@ router.post(`/new/:id`, function (req, res) {
                           } catch (e) {
                             console.log("error restarting ftp container " + e);
                           }
-            f.run(
-              id,
-              req.body.software,
-              req.body.version,
-              req.body.addons,
-              req.body.cmd,
-              undefined,
-              true,
-              req.body.modpackURL,
-              req.body.modpackID,
-              req.body.modpackVersionID
-            );
+            deferFirstRun(id, req.body);
             res
               .status(202)
               .json({ success: true, msg: `Success. Server created.` });
@@ -1058,21 +1065,10 @@ router.post(`/new/:id`, function (req, res) {
                           } catch (e) {
                             console.log("error restarting ftp container " + e);
                           }
-                          f.run(
-                            id,
-                            req.body.software,
-                            req.body.version,
-                            req.body.addons,
-                            req.body.cmd,
-                            undefined,
-                            true,
-                            req.body.modpackURL,
-                            req.body.modpackID,
-                            req.body.modpackVersionID
-                          );
+                          deferFirstRun(id, req.body);
                           res.status(202).json({
                             success: true,
-                            msg: `Success: Starting Server`,
+                            msg: `Success: Server created. Press Start to boot it.`,
                             subscriptions: subs,
                             isCustomer: true,
                             cmds: req.body.cmd,
