@@ -16,6 +16,7 @@ const accountLinking = require("../scripts/accountLinking.js");
 const pathTraversal = require("../scripts/security/pathtraversal.js");
 const security = require("../scripts/security/rce.js");
 const stripeScripts = require("../scripts/stripe.js");
+const { createStripeHistory } = require("../scripts/stripeHistory.js");
 const agentCatalog = require("../scripts/agentCatalog.js");
 const agentActions = require("../scripts/agentActions.js");
 const pkg = require("../package.json");
@@ -339,11 +340,14 @@ function getPlayerCount(dir) {
 }
 
 // GET /agent/stripe/subscriptions?email=... or ?accountId=... or ?customerId=...
-// UI: "Billing > Get Stripe Subscriptions" - a customer's Stripe subscription
-// history/status (active, cancelled, past_due, etc). Source: the Stripe API
-// (stripe.subscriptions.list), resolved via the account's stripeCustomerId in
-// accounts/{type}:{identifier}.json when no customerId is given directly.
-// Read-only lookup of a customer's Stripe subscriptions.
+// UI: "Billing > Get Stripe Subscriptions" - a person's complete Stripe
+// subscription history (active, cancelled, past_due, etc) across EVERY Stripe
+// customer that shares their billing email, plus any customer id cached on the
+// account or passed directly. Stripe creates a new customer per new checkout,
+// so one person commonly has several; each is returned under `customers` with
+// all its subscriptions (status=all, paged). Source: the Stripe API via
+// scripts/stripeHistory.js; the email comes from the query or the account file.
+// Read-only lookup.
 router.get("/stripe/subscriptions", async (req, res) => {
   try {
     const { email, accountId, customerId, account: accountStem } = req.query;
@@ -352,63 +356,41 @@ router.get("/stripe/subscriptions", async (req, res) => {
       return res.status(400).json({ error: "Provide one of: email, accountId, customerId, account" });
     }
 
-    let stripeCustomerId = customerId || null;
     let account = null;
+    let searchEmail = email || null;
+    const customerIds = customerId ? [customerId] : [];
 
-    if (!stripeCustomerId) {
+    if (!customerId) {
       const found = findAccount({ email, accountId, account: accountStem });
       if (!found) {
         return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
       }
       account = found;
-      stripeCustomerId = found.data.stripeCustomerId || null;
+      if (found.data.stripeCustomerId) customerIds.push(found.data.stripeCustomerId);
+      if (!searchEmail) searchEmail = found.data.email || null;
     }
 
-    if (!stripeCustomerId && email) {
-      const customers = await stripe.customers.list({ email, limit: 1 });
-      if (customers.data.length > 0) stripeCustomerId = customers.data[0].id;
+    const history = await createStripeHistory(stripe).collect({ email: searchEmail, customerIds });
+
+    if (history.customers.length === 0) {
+      return res.status(404).json({ error: "No Stripe customer found for this account", emailSearched: searchEmail });
     }
 
-    if (!stripeCustomerId) {
-      return res.status(404).json({ error: "No Stripe customer found for this account" });
-    }
-
-    const customer = await stripe.customers.retrieve(stripeCustomerId);
-    const subscriptions = await stripe.subscriptions.list({
-      customer: stripeCustomerId,
-      status: "all",
-      limit: 100,
-    });
-
-    const subs = subscriptions.data.map((sub) => ({
-      id: sub.id,
-      status: sub.status,
-      created: sub.created,
-      currentPeriodStart: sub.current_period_start,
-      currentPeriodEnd: sub.current_period_end,
-      cancelAtPeriodEnd: sub.cancel_at_period_end,
-      cancelAt: sub.cancel_at,
-      canceledAt: sub.canceled_at,
-      endedAt: sub.ended_at,
-      cancellationReason:
-        sub.cancellation_details?.comment || sub.cancellation_details?.feedback || null,
-      items: sub.items.data.map((item) => ({
-        priceId: item.price?.id || null,
-        productId: item.price?.product || null,
-        quantity: item.quantity,
-        interval: item.price?.recurring?.interval || null,
-        intervalCount: item.price?.recurring?.interval_count || null,
-        unitAmount: item.price?.unit_amount ?? null,
-        currency: item.price?.currency || null,
-      })),
-    }));
-
+    const subscriptions = history.customers.flatMap((c) => c.subscriptions);
+    const primary = customerId || history.customers[history.customers.length - 1].customerId;
     res.json({
-      customerId: stripeCustomerId,
-      customerEmail: customer.deleted ? null : customer.email,
+      // Kept for older callers: the newest customer (or the one asked for) and
+      // every subscription of every customer in one list.
+      customerId: primary,
+      customerEmail: (history.customers.find((c) => c.customerId === primary) || {}).email || null,
       accountId: account ? account.data.accountId || null : null,
       account: account ? account.file.replace(/\.json$/, "") : null,
-      subscriptions: subs,
+      subscriptions,
+      emailSearched: searchEmail,
+      customerCount: history.customers.length,
+      customers: history.customers,
+      incomplete: history.truncated,
+      notes: history.notes,
     });
   } catch (err) {
     console.error("Error in /agent/stripe/subscriptions:", err);

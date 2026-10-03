@@ -73,7 +73,7 @@ const TOOLS = [
     name: "get_stripe_subscriptions",
     title: "Billing > Get Stripe Subscriptions",
     description:
-      "A customer's Stripe subscription history and status (active, cancelled, past_due, trialing), with billing period, cancellation reason and per-item price/interval. Use this to answer whether a customer is actually paying, when they cancelled, or why a server expired. " +
+      "A person's complete Stripe subscription history and status (active, cancelled, past_due, trialing), with billing period, cancellation reason and per-item price/interval. Stripe makes a new customer for every new checkout, so one billing email can have several customers: this returns ALL of them under `customers` (oldest first, each with every subscription, status=all) and flattens the subscriptions too; check `customerCount`, `emailSearched` and `incomplete` before saying how many subscriptions someone has. Use this to answer whether a customer is actually paying, when they cancelled, or why a server expired. " +
       ACCOUNT_LOOKUP_NOTE +
       " A Stripe customerId can be passed directly to skip the account lookup.",
     route: "/stripe/subscriptions",
