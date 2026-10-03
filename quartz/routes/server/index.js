@@ -87,6 +87,10 @@ function writeServer(
   fs.writeFileSync("servers.tsv", tsv.join("\n"));
 }
 
+const cloneAccess = require("../../scripts/staffCloneAccess.js").createCloneAccess(utils, f);
+router.post("/:id/clone/claim", cloneAccess.claim);
+router.use("/:id", cloneAccess.guard);
+
 router.use("/:id/files", require("./files.js"));
 router.use("/:id/proxy", require("./proxy.js"));
 router.use("/:id/terminal", require("./terminal.js"));
@@ -310,7 +314,7 @@ router.post(`/:id/state/:state`, function (req, res) {
   let account = readJSON("accounts/" + email + ".json");
   let server = readJSON("servers/" + req.params.id + "/server.json");
   console.log("attempting to start server " + req.params.id);
-  console.log(token + " " + account.token + utils.hasAccess(token, account, req.params.id));
+
   if (utils.hasAccess(token, account, req.params.id)) {
     let state = req.params.state;
     let id = req.params.id;
@@ -327,7 +331,7 @@ router.post(`/:id/state/:state`, function (req, res) {
           f.run(id, undefined, undefined, undefined, undefined, email, false);
           break;
         case "stop":
-          f.stop(id);
+          f.stop(id, server.staffClone === true ? { gracefulOnly: true } : undefined);
           break;
         case "kill":
           f.kill(id);

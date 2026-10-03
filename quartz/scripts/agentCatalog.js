@@ -61,6 +61,14 @@ const TOOLS = [
   // Billing
   // -------------------------------------------------------------------------
   {
+    id: "clone-link",
+    name: "get_clone_access_link",
+    title: "Clone > Get Observer Access Link",
+    description: "A navigation link for a human administrator to claim a staff clone in Observer and open its normal server page. Contains no credentials; the human must sign in as an administrator on this node.",
+    route: "/server/{id}/clone/link",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
+  {
     id: "stripe-subscriptions",
     name: "get_stripe_subscriptions",
     title: "Billing > Get Stripe Subscriptions",

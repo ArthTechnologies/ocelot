@@ -1171,6 +1171,11 @@ function staffClones() {
 // Source: scripts/staffClone.js - servers/{id}/server.json for the clone's own
 // `clone` block, the in-memory job map, and logs/staffClones.json for jobs that
 // finished (or were cut off by a restart).
+// UI: "Clone > Get Observer Access Link" - navigation only, no credentials.
+router.get("/server/:id/clone/link", (req, res) => {
+  require("../scripts/staffCloneAccess.js").createCloneAccess(utils, mc).link(req, res);
+});
+
 router.get("/clones", (req, res) => {
   res.json(staffClones().list());
 });

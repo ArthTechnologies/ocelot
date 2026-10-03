@@ -509,6 +509,7 @@ router.get("/key", function (req, res) {
 });
 
 router.get("/download/:path", function (req, res) {
+  if (readJSON(`servers/${req.params.id}/server.json`).staffClone === true && !guard(req, res)) return;
   if (!fileKeyMatches(req.params.id, req.query.key)) {
     return res
       .status(401)
@@ -529,12 +530,17 @@ router.get("/download/:path", function (req, res) {
   }
 
   if (fs.statSync(fullPath).isDirectory()) {
+    const isClone = readJSON(`servers/${req.params.id}/server.json`).staffClone === true;
+    if (isClone && (f.getState(req.params.id) !== "false" ||
+        !require("../../scripts/staffCloneAccess.js").safePath(req.params.id, `${relPath.split("/").join("*")}.zip`))) {
+      return res.status(409).json({ msg: "Stop the clone before packaging its files; the archive path must be a regular file." });
+    }
     //zip the folder and send it to the client
     const zipName = `${relPath.split("/").join("*")}.zip`;
     const zipPath = `servers/${req.params.id}/${zipName}`;
     console.log(`zip -r -q -X ./${zipName} "${relPath}" -x "${relPath}"`);
     exec(
-      `zip -r -q -X ./${zipName} "${relPath}" -x "${relPath}"`,
+      `zip -r -q -X ${isClone ? "-y" : ""} ./${zipName} "${relPath}" -x "${relPath}"`,
       { cwd: `servers/${req.params.id}/` },
       (err) => {
         // `zip` missing from the host, or the disk filled up mid-archive. Both
@@ -750,6 +756,7 @@ router.post("/write/:path", function (req, res) {
 
 //route to download main folder
 router.get("/mainfolder", function (req, res) {
+  if (readJSON(`servers/${req.params.id}/server.json`).staffClone === true && !guard(req, res)) return;
   // A bad key used to fall out of the handler without a response, hanging the
   // browser's download until it timed out.
   if (!fileKeyMatches(req.params.id, req.query.key)) {
@@ -764,7 +771,8 @@ router.get("/mainfolder", function (req, res) {
   const zipName = `${req.params.id}.zip`;
   const zipPath = `servers/${req.params.id}/${zipName}`;
 
-  exec(`zip -r -q -X ${zipName} .`, { cwd: `servers/${req.params.id}` }, (err) => {
+  const linkFlag = readJSON(`servers/${req.params.id}/server.json`).staffClone === true ? "-y" : "";
+  exec(`zip -r -q -X ${linkFlag} ${zipName} .`, { cwd: `servers/${req.params.id}` }, (err) => {
     if (err || !fs.existsSync(zipPath)) {
       console.error("zip error:", err);
       return res
