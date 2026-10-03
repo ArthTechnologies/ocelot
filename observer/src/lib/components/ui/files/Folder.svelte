@@ -31,7 +31,7 @@
   let folderId;
   let id;
   let accountType;
-  let downloadUrl;
+  let downloadUrl = "";
 
   if (browser) {
     id = localStorage.getItem("serverID");

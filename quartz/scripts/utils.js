@@ -58,6 +58,9 @@ function refreshPermissions() {
 
 function hasAccess(token, account, id) {
   let server = readJSON(`servers/${id}/server.json`);
+  // A clone is shared through allowedAccounts like any server, but only while
+  // that account is still an administrator (covers demotion and allowAccount).
+  if (server.staffClone === true && !(account && account.adminAccess === true)) return false;
   if (mode === "solo") return true;
   // A request with no token header used to throw on token.includes() below,
   // producing a 500 HTML page that callers then tried to parse as JSON.

@@ -48,7 +48,7 @@ function getLinkedAccountFiles(accountName, accountData) {
 }
 
 router.get(`/servers`, function (req, res) {
-  email = req.headers.username;
+  let email = req.headers.username;
   let token = req.headers.token;
   let account;
 
@@ -58,7 +58,7 @@ router.get(`/servers`, function (req, res) {
     account = readJSON(`accounts/${email}.json`);
   }
   // Printing both tokens here leaked a working session token per request.
-  if (token === account.token || mode === "solo") {
+  if ((typeof token === "string" && token.length > 0 && account && token === account.token) || mode === "solo") {
     //if req.body.email is "noemail" return 404
     if (req.query.username == ("noemail" | "undefined")) {
       //res.status(404).json({ msg: `Invalid email.` });
@@ -87,6 +87,15 @@ router.get(`/servers`, function (req, res) {
       writeJSON(`accounts/noemail.json`, account);
     }
 
+
+    // Grants are projected into the visible list, never the account's paid
+    // slots: billing/freeSlots/FTP must not start treating clones as customers.
+    const cloneAccess = require("../scripts/staffCloneAccess.js").createCloneAccess(require("../scripts/utils.js"), f);
+    account.servers = [...new Set([...(account.servers || []).map(String), ...cloneAccess.listed(account)])]
+      .filter(id => {
+        const server = readJSON(`servers/${id}/server.json`);
+        return server.staffClone !== true || require("../scripts/staffCloneAccess.js").allowed(server, account);
+      });
 
     const actualAccountId = account.accountId;
 
@@ -256,7 +265,7 @@ router.get(`/servers`, function (req, res) {
           continue;
         }
 
-        if (!hasValidSubscription && parsedSuccesfully) {
+        if (!serverData.staffClone && !hasValidSubscription && parsedSuccesfully) {
           serverObject.isStandard = false;
           serverObject.error = {
             code: 106,

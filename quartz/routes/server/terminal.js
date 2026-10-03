@@ -46,17 +46,6 @@ router.post("/", (req, res) => {
 });
 
 
-function hasAccess(token, account, id) {
-  let server = readJSON(`servers/${id}/server.json`);
-  if (mode === "solo") return true;
-  let accountOwner = token === account.token;
-  let serverOwner = server.accountId == account.accountId;
-  let allowedAccount  = false;
-  if (server.allowedAccounts !== undefined) {
-    allowedAccount = server.allowedAccounts.includes(account.accountId);
-  }
-
-  return accountOwner && (serverOwner || allowedAccount);
-}
+const hasAccess = utils.hasAccess;
 
 module.exports = router;

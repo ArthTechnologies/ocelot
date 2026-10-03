@@ -1,5 +1,7 @@
 # Node name (Useful for multiple locations)
 nodeName=quartz
+# Observer frontend URL for staff clone navigation links (default https://servers.arthmc.xyz):
+observerUrl=
 # The address that servers will be ran under:
 address=arthmc.xyz
 # ID Offset (Recommended to be in increments of 100)
