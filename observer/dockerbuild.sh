@@ -5,7 +5,11 @@ if [ $(id -u) -eq 0 ]; then
 # Check the daemon is reachable at all
 if docker info >/dev/null 2>&1; then
 
-  CI= npm run build
+  # The image just copies ./build, so never ship one that has none.
+  if ! CI= npm run build || [ ! -f build/index.js ]; then
+    echo "npm run build failed or produced no build/index.js. Fix it and try again."
+    exit 1
+  fi
 
   # Building arm64 on an x86 host (or the reverse) needs QEMU emulation registered
   # with the kernel; without it the foreign-arch stage fails with "exec format error".
