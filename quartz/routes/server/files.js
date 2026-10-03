@@ -162,7 +162,7 @@ router.post("/delete/:path", function (req, res) {
   }
 });
 
-router.post("/extract/:path", function (req, res) {
+router.post("/extract/:path", async function (req, res) {
   if (!guard(req, res)) return;
   {
     const resolved = resolveInServer(req.params.id, req.params.path);
@@ -177,7 +177,19 @@ router.post("/extract/:path", function (req, res) {
       //unzip the file and put it in /servers/id/{filename}
       const spawn = require("child_process").spawn;
       const srcPath = fullPath;
-      const destPath = `servers/${req.params.id}/${relPath.split(".zip")[0]}`;
+      const destinationRel = relPath.split(".zip")[0];
+      const destPath = `servers/${req.params.id}/${destinationRel}`;
+      const isClone = readJSON(`servers/${req.params.id}/server.json`).staffClone === true;
+      if (isClone) {
+        try {
+          if (!require("../../scripts/staffCloneAccess.js").safePath(req.params.id, destinationRel)) {
+            return res.status(400).json({ msg: "Unsafe archive destination." });
+          }
+          await require("../../scripts/staffCloneArchive.js").validateCloneArchive(srcPath, req.params.id, destinationRel);
+        } catch (error) {
+          return res.status(400).json({ msg: error.message || "Archive is unsafe or invalid." });
+        }
+      }
       console.log(`unzip -o "${srcPath}" -d "${destPath}"`);
 
       // Stream newline-delimited JSON progress events so the client can render

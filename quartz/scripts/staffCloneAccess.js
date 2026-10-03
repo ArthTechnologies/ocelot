@@ -85,9 +85,6 @@ function createCloneAccess(utils, mc) {
     if (route.startsWith('/files/') && req.method !== 'GET') {
       // File operations on stopped clones cannot race the JVM's symlink writes.
       if (mc.getState(req.params.id) !== 'false') return res.status(409).json({ msg: 'Stop the clone before changing its files.' });
-      // Legacy unzip follows archive symlinks. Do not let it overwrite clone
-      // identity/isolation metadata; staff can upload extracted files instead.
-      if (route.startsWith('/files/extract/')) return res.status(403).json({ msg: 'Upload extracted files to a clone; archive extraction is unavailable.' });
       if (targets.some(x => x.split(/[*/\\]/).includes('server.json'))) return res.status(403).json({ msg: 'Clone identity metadata is protected.' });
 
     }

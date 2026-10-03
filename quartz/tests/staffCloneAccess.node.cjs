@@ -7,6 +7,7 @@ const vm = require('vm');
 const http = require('http');
 const express = require('express');
 const crypto = require('crypto');
+const { spawnSync } = require('child_process');
 const { createCloneAccess } = require('../scripts/staffCloneAccess.js');
 const catalog = require('../scripts/agentCatalog.js');
 if (!globalThis.crypto) globalThis.crypto = crypto.webcrypto;
@@ -107,13 +108,60 @@ test('clone sharing, customer deletion, auto-start controls and metadata mutatio
   await request('/server/51000/clone/claim','POST',{});
   for(const [url,method,body] of [
     ['allowAccount?accountId=other','POST',{}],['','DELETE',{}],['settings/setAutoUpdate','POST',{autoUpdate:true}],['scheduler','POST',{}],['claimSubdomain?subdomain=clone','POST',{}],['backups','GET'],
-    ['files/write/server%2ejson','POST',{content:'{}'}],['files/delete/server.json','POST',{}],['files/rename','POST',{from:'config',to:'server.json'}],['files/move','POST',{from:'server.json',to:'config'}],['files/upload/*?filename=server.json','POST',{}],['files/extract/mods.zip','POST',{}]
+    ['files/write/server%2ejson','POST',{content:'{}'}],['files/delete/server.json','POST',{}],['files/rename','POST',{from:'config',to:'server.json'}],['files/move','POST',{from:'server.json',to:'config'}],['files/upload/*?filename=server.json','POST',{}]
   ]) assert.equal((await request('/server/51000/'+url,method,body)).status,403,url);
   fs.symlinkSync(path.resolve('servers/5'),'servers/51000/outside');
   assert.equal((await request('/server/51000/files/read/outside*server.json')).status,400);
   assert.equal((await request('/server/51000/files/write/outside*server.json','POST',{content:'{}'})).status,400);
   setState('true');assert.equal((await request('/server/51000/files/write/config*example.properties','POST',{content:'x'})).status,409);
 }));
+
+test('stopped clone extracts ordinary mod zips and blocks archive traversal, links and identity replacement',fixture(async({request})=>{
+  await request('/server/51000/clone/claim','POST',{});
+  const source=fs.readFileSync('servers/5/server.json');
+  const cloneMetadata=fs.readFileSync('servers/51000/server.json');
+  const input=path.resolve('assets/uploads/zip-fixture');fs.mkdirSync(input,{recursive:true});
+  fs.writeFileSync(path.join(input,'example.jar'),'mod bytes');
+  let zipped=spawnSync('zip',['-q','-r',path.resolve('servers/51000/mods.zip'),'.'],{cwd:input});
+  assert.equal(zipped.status,0,zipped.stderr.toString());
+  let response=await request('/server/51000/files/extract/mods.zip','POST',{});
+  const body=await response.text();assert.equal(response.status,200,body);
+  const events=body.trim().split('\n').filter(Boolean).map(JSON.parse);
+  assert.ok(events.some(event=>event.msg==='Done'));
+  assert.equal(fs.readFileSync('servers/51000/mods/example.jar','utf8'),'mod bytes');
+
+  fs.mkdirSync(path.join(input,'a','b'),{recursive:true});fs.writeFileSync(path.join(input,'a','b','cde'),'escape attempt');
+  zipped=spawnSync('zip',['-q','-r',path.resolve('servers/51000/traversal.zip'),'a'],{cwd:input});
+  assert.equal(zipped.status,0,zipped.stderr.toString());
+  const traversalArchive=path.resolve('servers/51000/traversal.zip');
+  const bytes=fs.readFileSync(traversalArchive), validName=Buffer.from('a/b/cde'), escapedName=Buffer.from('../../x');
+  let replacements=0;
+  for(let i=0;i<=bytes.length-validName.length;i++) if(bytes.subarray(i,i+validName.length).equals(validName)) { escapedName.copy(bytes,i);replacements++;i+=validName.length-1; }
+  assert.ok(replacements>=2,'patches both ZIP local and central directory names');fs.writeFileSync(traversalArchive,bytes);
+  response=await request('/server/51000/files/extract/traversal.zip','POST',{});
+  assert.equal(response.status,400);assert.match((await response.json()).msg,/path|outside the clone/);
+  assert.equal(fs.existsSync('servers/x'),false);
+
+  fs.mkdirSync(path.join(input,'linked'));
+  fs.symlinkSync('../../../../outside-secret',path.join(input,'linked','escape'));
+  zipped=spawnSync('zip',['-q','-r','-y',path.resolve('servers/51000/linked.zip'),'linked'],{cwd:input});
+  assert.equal(zipped.status,0,zipped.stderr.toString());
+  response=await request('/server/51000/files/extract/linked.zip','POST',{});
+  assert.equal(response.status,400);assert.match((await response.json()).msg,/symbolic link/);
+
+  zipped=spawnSync('zip',['-q','-r',path.resolve('servers/51000/server.json.zip'),'.'],{cwd:input});
+  assert.equal(zipped.status,0,zipped.stderr.toString());
+  response=await request('/server/51000/files/extract/server.json.zip','POST',{});
+  assert.equal(response.status,400);assert.match((await response.json()).msg,/protected/);
+  assert.deepEqual(fs.readFileSync('servers/51000/server.json'),cloneMetadata);
+  assert.deepEqual(fs.readFileSync('servers/5/server.json'),source);
+}));
+
+test('clone ZIP entry validation rejects traversal and Windows absolute paths',async()=>{
+  const {validateEntryName}=require('../scripts/staffCloneArchive.js');
+  for(const name of ['../outside','world/../../outside','C:\\outside','\\\\host\\share']) assert.throws(()=>validateEntryName(name),/outside the clone/);
+  assert.deepEqual(validateEntryName('world/region/r.0.0.mca'),['world','region','r.0.0.mca']);
+});
 
 test('MCP catalog exposes a credential-free link to the implemented Observer route and refuses customer IDs',fixture(async({utils,mc,app,base})=>{
   const registry={lowRiskActions:()=>[],get:()=>null};
