@@ -162,7 +162,7 @@ router.post("/delete/:path", function (req, res) {
   }
 });
 
-router.post("/extract/:path", async function (req, res) {
+router.post("/extract/:path", function (req, res) {
   if (!guard(req, res)) return;
   {
     const resolved = resolveInServer(req.params.id, req.params.path);
@@ -177,19 +177,7 @@ router.post("/extract/:path", async function (req, res) {
       //unzip the file and put it in /servers/id/{filename}
       const spawn = require("child_process").spawn;
       const srcPath = fullPath;
-      const destinationRel = relPath.split(".zip")[0];
-      const destPath = `servers/${req.params.id}/${destinationRel}`;
-      const isClone = readJSON(`servers/${req.params.id}/server.json`).staffClone === true;
-      if (isClone) {
-        try {
-          if (!require("../../scripts/staffCloneAccess.js").safePath(req.params.id, destinationRel)) {
-            return res.status(400).json({ msg: "Unsafe archive destination." });
-          }
-          await require("../../scripts/staffCloneArchive.js").validateCloneArchive(srcPath, req.params.id, destinationRel);
-        } catch (error) {
-          return res.status(400).json({ msg: error.message || "Archive is unsafe or invalid." });
-        }
-      }
+      const destPath = `servers/${req.params.id}/${relPath.split(".zip")[0]}`;
       console.log(`unzip -o "${srcPath}" -d "${destPath}"`);
 
       // Stream newline-delimited JSON progress events so the client can render
@@ -521,7 +509,6 @@ router.get("/key", function (req, res) {
 });
 
 router.get("/download/:path", function (req, res) {
-  if (readJSON(`servers/${req.params.id}/server.json`).staffClone === true && !guard(req, res)) return;
   if (!fileKeyMatches(req.params.id, req.query.key)) {
     return res
       .status(401)
@@ -542,17 +529,12 @@ router.get("/download/:path", function (req, res) {
   }
 
   if (fs.statSync(fullPath).isDirectory()) {
-    const isClone = readJSON(`servers/${req.params.id}/server.json`).staffClone === true;
-    if (isClone && (f.getState(req.params.id) !== "false" ||
-        !require("../../scripts/staffCloneAccess.js").safePath(req.params.id, `${relPath.split("/").join("*")}.zip`))) {
-      return res.status(409).json({ msg: "Stop the clone before packaging its files; the archive path must be a regular file." });
-    }
     //zip the folder and send it to the client
     const zipName = `${relPath.split("/").join("*")}.zip`;
     const zipPath = `servers/${req.params.id}/${zipName}`;
     console.log(`zip -r -q -X ./${zipName} "${relPath}" -x "${relPath}"`);
     exec(
-      `zip -r -q -X ${isClone ? "-y" : ""} ./${zipName} "${relPath}" -x "${relPath}"`,
+      `zip -r -q -X ./${zipName} "${relPath}" -x "${relPath}"`,
       { cwd: `servers/${req.params.id}/` },
       (err) => {
         // `zip` missing from the host, or the disk filled up mid-archive. Both
@@ -768,7 +750,6 @@ router.post("/write/:path", function (req, res) {
 
 //route to download main folder
 router.get("/mainfolder", function (req, res) {
-  if (readJSON(`servers/${req.params.id}/server.json`).staffClone === true && !guard(req, res)) return;
   // A bad key used to fall out of the handler without a response, hanging the
   // browser's download until it timed out.
   if (!fileKeyMatches(req.params.id, req.query.key)) {
@@ -783,8 +764,7 @@ router.get("/mainfolder", function (req, res) {
   const zipName = `${req.params.id}.zip`;
   const zipPath = `servers/${req.params.id}/${zipName}`;
 
-  const linkFlag = readJSON(`servers/${req.params.id}/server.json`).staffClone === true ? "-y" : "";
-  exec(`zip -r -q -X ${linkFlag} ${zipName} .`, { cwd: `servers/${req.params.id}` }, (err) => {
+  exec(`zip -r -q -X ${zipName} .`, { cwd: `servers/${req.params.id}` }, (err) => {
     if (err || !fs.existsSync(zipPath)) {
       console.error("zip error:", err);
       return res

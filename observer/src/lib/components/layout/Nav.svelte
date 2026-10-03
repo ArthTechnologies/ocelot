@@ -263,7 +263,6 @@
   function select(server) {
     console.log("server");
     
-    localStorage.setItem("serverStaffClone", server.staffClone === true ? "true" : "false");
     localStorage.setItem("serverName", server.name);
     localStorage.setItem("serverID", server.id);
     localStorage.setItem("serverSoftware", server.software);

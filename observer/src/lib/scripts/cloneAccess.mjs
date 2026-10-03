@@ -22,7 +22,6 @@ export function selectClone(storage, server) {
   storage.setItem('serverName', server.name);
   storage.setItem('serverSoftware', server.software);
   storage.setItem('serverVersion', server.version);
-  storage.setItem('serverStaffClone', 'true');
   storage.setItem('serverCardRedrict', 'true');
   storage.removeItem('serverSubdomain');
   storage.removeItem('fileAccessKey');

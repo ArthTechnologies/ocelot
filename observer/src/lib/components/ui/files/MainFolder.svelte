@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { downloadClone } from "$lib/scripts/cloneDownload";
   import { browser } from "$app/environment";
   import File from "$lib/components/ui/files/File.svelte";
   import Folder from "$lib/components/ui/files/Folder.svelte";
@@ -293,7 +292,7 @@
       </button>
     {:else}
       <div class="flex gap-1">
-        <a href={downloadUrl} on:click={(event) => downloadClone(event, downloadUrl)} download id="downloadBtn" class="btn btn-accent btn-sm"
+        <a href={downloadUrl} download id="downloadBtn" class="btn btn-accent btn-sm"
           >{$t("button.download")}</a
         >
       </div>

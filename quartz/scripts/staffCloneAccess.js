@@ -1,17 +1,14 @@
 const fs = require('fs');
-const path = require('path');
 const { accountFilePathFromKey } = require('./security/pathtraversal.js');
 
 function allowed(server, account) {
-  return server.staffClone === true && server.adminServer === true &&
-    account.adminAccess === true && typeof account.accountId === 'string' && account.accountId.length > 0 &&
+  return account.adminAccess === true && typeof account.accountId === 'string' && account.accountId.length > 0 &&
     typeof server.allowedAccounts === 'string' && server.allowedAccounts.split(',').includes(account.accountId);
 }
 
 function createCloneAccess(utils, mc) {
   function serverFor(id) {
     if (!/^\d{1,9}$/.test(String(id))) return null;
-    if (!safePath(id, 'server.json')) return null;
     const server = utils.readJSON(`servers/${id}/server.json`);
     return server.staffClone === true && server.adminServer === true ? server : null;
   }
@@ -30,7 +27,6 @@ function createCloneAccess(utils, mc) {
     if (!accounts.has(account.accountId)) {
       accounts.add(account.accountId);
       server.allowedAccounts = [...accounts].join(',');
-      // Synchronous read/write: no await between the grant's read and write.
       fs.writeFileSync(`servers/${req.params.id}/server.json`, JSON.stringify(server, null, 2));
       console.log(`[clone] admin ${req.headers.username} claimed ${req.params.id}`);
     }
@@ -59,52 +55,6 @@ function createCloneAccess(utils, mc) {
       return server && allowed(server, account);
     });
   }
-  function guard(req, res, next) {
-    const server = serverFor(req.params.id);
-    if (!server) return next();
-    const account = authenticated(req);
-    if (!account || !allowed(server, account)) return res.status(403).json({ msg: 'Staff clone access requires a current administrator grant.' });
-    let route;
-    try { route = decodeURIComponent(req.path).replace(/\/+$/, '') || '/'; }
-    catch { return res.status(400).json({ msg: 'Invalid path.' }); }
-    // These ordinary customer controls would change clone isolation/ownership,
-    // or introduce another delete mechanism. Clone cleanup stays operator-only.
-    if ((req.method === 'DELETE' && route === '/') ||
-        /^\/(allowAccount|claimSubdomain|deleteSubdomain|getFtpToken|backups?|scheduler)(\/|$)/.test(route) ||
-        route === '/settings/setAutoUpdate') {
-      return res.status(403).json({ msg: 'This customer-only operation is unavailable for staff clones. Clone deletion remains operator-only.' });
-    }
-    const fileRoute = route.match(/^\/files\/(read|download|delete|write|extract|compress|upload)\/(.+)$/);
-    const targets = [fileRoute?.[2], req.body?.from, req.body?.to, req.query.filename].filter(x => typeof x === 'string');
-    if (route.startsWith('/files/') && targets.some(raw => !safePath(req.params.id, raw))) {
-      return res.status(400).json({ msg: 'Unsafe clone file path.' });
-    }
-    if (route === '/files/mainfolder' && (!safePath(req.params.id, `${req.params.id}.zip`) || mc.getState(req.params.id) !== 'false')) {
-      return res.status(409).json({ msg: 'Stop the clone before packaging its files; the archive path must be a regular file.' });
-    }
-    if (route.startsWith('/files/') && req.method !== 'GET') {
-      // File operations on stopped clones cannot race the JVM's symlink writes.
-      if (mc.getState(req.params.id) !== 'false') return res.status(409).json({ msg: 'Stop the clone before changing its files.' });
-      if (targets.some(x => x.split(/[*/\\]/).includes('server.json'))) return res.status(403).json({ msg: 'Clone identity metadata is protected.' });
-
-    }
-    return next();
-  }
-  return { claim, link, listed, guard, serverFor };
+  return { claim, link, listed, serverFor };
 }
-
-function safePath(id, raw) {
-  const root = path.resolve(`servers/${id}`);
-  const target = path.resolve(root, raw.replace(/\*/g, '/').replace(/^\/+/, ''));
-  if (target !== root && !target.startsWith(root + path.sep)) return false;
-  let current = root;
-  for (const part of ['.', ...path.relative(root, target).split(path.sep).filter(Boolean)]) {
-    current = path.join(current, part);
-    try {
-      const stat = fs.lstatSync(current);
-      if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink > 1)) return false;
-    } catch (err) { if (err.code !== 'ENOENT') return false; }
-  }
-  return true;
-}
-module.exports = { allowed, createCloneAccess, safePath };
+module.exports = { allowed, createCloneAccess };
