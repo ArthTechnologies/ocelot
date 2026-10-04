@@ -110,6 +110,12 @@ export default {
     "button.regenerateWorld": "Regenerate World",
     "versions.title": "Change Version",
     "versions.l.pickVersion": "Pick Version",
+    "readiness.ready": "Ready",
+    "readiness.notReady": "Not Ready",
+    "readiness.unknown": "Unknown",
+    "readiness.experimental": "Experimental",
+    "readiness.updateAnyway": "Update anyway",
+    "readiness.worldFormat": "World format",
     "warning.worldFormatDowngrade":
       "Minecraft 26 and later use a newer world format that older versions cannot read. Downgrading may prevent your world from loading or cause data loss. Download a full backup first, and contact support to migrate your existing world before continuing.",
     "warning.changeVersion":
@@ -120,7 +126,7 @@ export default {
     "update.worldgenReady": "All of your worldgen mods are ready for ",
     "update.worldgenNotReady": "Not all of your worldgen mods have updated to ",
     "update.worldgenNotReady2": " yet. Check back in a few days.",
-    "changeVersion.worldgenNotReady": "Worldgen mods are not available on ",
+    "changeVersion.worldgenNotReady": "Worldgen mods are not ready on ",
     "changeVersion.worldgenNotReady2": " yet. You can reset your world to one without worldgen mods in order to change to ",
     "update.cantUpdate": "Your server can't update to ",
     "button.changeVersion": "Change Version",
@@ -458,6 +464,12 @@ export default {
     "button.regenerateWorld": "Regenerar Mundo",
     "versions.title": "Cambiar Versión",
     "versions.l.pickVersion": "Elegir Versión",
+    "readiness.ready": "Listo",
+    "readiness.notReady": "No Listo",
+    "readiness.unknown": "Desconocido",
+    "readiness.experimental": "Experimental",
+    "readiness.updateAnyway": "Actualizar de todos modos",
+    "readiness.worldFormat": "Formato del mundo",
     "warning.worldFormatDowngrade":
       "Minecraft 26 y versiones posteriores usan un formato de mundo nuevo que las versiones anteriores no pueden leer. Volver a una versión anterior puede impedir que el mundo cargue o causar pérdida de datos. Descarga primero una copia de seguridad completa y contacta con soporte para migrar tu mundo antes de continuar.",
     "warning.changeVersion":
@@ -469,7 +481,7 @@ export default {
     "update.worldgenReady": "Todos sus mods de worldgen están listos para ",
     "update.worldgenNotReady": "No todos sus mods de worldgen se han actualizado a ",
     "update.worldgenNotReady2": " todavía. Vuelve en unos días.", 
-    "changeVersion.worldgenNotReady": "Los mods de worldgen no están disponibles en ",
+    "changeVersion.worldgenNotReady": "Los mods de worldgen no están listos en ",
     "changeVersion.worldgenNotReady2": " todavía. Puede restablecer su mundo a uno sin mods de worldgen para cambiar a ",
     "button.changeVersion": "Cambiar Versión",
     "software.title": "Cambiar Software",
