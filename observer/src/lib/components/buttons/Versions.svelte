@@ -1,126 +1,97 @@
 <script lang="ts">
   import { browser } from "$app/environment";
-  import { AlertTriangle, ArrowDownCircle } from "lucide-svelte";
+  import { ArrowDownCircle } from "lucide-svelte";
   import { t } from "$lib/scripts/i18n";
-  import { apiurl, updateServer } from "../../scripts/req";
-  import AccountButton from "./AccountButton.svelte";
+  import { apiurl, getServer, updateServer } from "../../scripts/req";
   import { crossesWorldFormatBoundary } from "$lib/scripts/worldFormat";
-  let worldFormatDowngrade = false;
-  $: worldFormatDowngrade = crossesWorldFormatBoundary(serverVersion, version);
-  let latestUpdate = "";
+  import ReadinessList, {
+    buildRows,
+    geyserStatus,
+    isBlocked,
+    needsAck,
+    type Row,
+    type Status,
+  } from "../ui/ReadinessList.svelte";
+
   let version = "";
-  let serverAddons = [];
-  let areWorldgenMods = true;
-  let updateReady = true;
+  let serverAddons: string[] = [];
   let serverVersion = "";
   let serverSoftware = "";
-  let jarsList = [];
-  let availableVersions = [];
+  let jarsList: string[] = [];
+  let hasGeyser = false;
+  let geyser: Status | null = null;
+  let rows: Row[] = [];
+  let ack = false;
+  let updateReady = false;
+  // Bumped on each check so a slow Geyser answer for an earlier pick is ignored.
+  let checkId = 0;
+  if (browser) serverSoftware = localStorage.getItem("serverSoftware") || "";
 
   function update() {
     if (updateReady && browser) {
-      updateServer(localStorage.getItem("serverID"), version);
+      updateServer(Number(localStorage.getItem("serverID")), version);
     }
   }
-  if (browser) {
 
-    //this interval runs checkV in case the users has gone to a different
-    //server, where there might be a different amount of worldgen mods.
-
-    setInterval(() => {
-      let page = location.pathname;
-      if (page != "/" && serverSoftware != "Forge") {
-        checkV();
-      }
-    }, 500);
-
-    serverVersion = localStorage.getItem("serverVersion");
-    serverSoftware = localStorage.getItem("serverSoftware");
-
-    if (localStorage.getItem("serverAddons") != null) {
-      serverAddons = localStorage.getItem("serverAddons").split(",");
-    }
-
-    if (serverAddons[0] == "") {
-      areWorldgenMods = false;
-    }
-
+  function refreshRows() {
+    if (!version) return;
+    rows = buildRows({
+      software: serverSoftware,
+      version,
+      jars: jarsList,
+      addons: serverAddons,
+      geyser,
+      worldFormatDowngrade: crossesWorldFormatBoundary(serverVersion, version),
+      worldFormatLabel: $t("readiness.worldFormat"),
+    });
+    updateReady = !isBlocked(rows) && (!needsAck(rows) || ack);
   }
-  export function checkV() {
+  $: ack, refreshRows();
+
+  export async function checkV() {
     const dropdown = document.getElementById("versionDropdown") as HTMLSelectElement | null;
-    if (!dropdown) return;
+    if (!dropdown || !dropdown.value) return;
     version = dropdown.value;
     serverVersion = localStorage.getItem("serverVersion") || "";
-    if (localStorage.getItem("serverAddons") != null) {
-      serverAddons = localStorage.getItem("serverAddons").split(",");
-    }
-    areWorldgenMods = true;
-    if (serverAddons[0] == "") {
-      areWorldgenMods = false;
-    }
-    updateReady = false;
-    if (areWorldgenMods) {
-      serverAddons.forEach((item) => {
-        // Check if any variant of this mod exists for the selected version
-        const modExists = jarsList.some(jar =>
-          jar.startsWith(item.toLowerCase() + "-" + version + "-")
-        );
-
-        if (modExists) {
-          updateReady = true;
-        }
-      });
-    } else {
-      updateReady = true;
+    // serverAddons is stored as `addons.toString()`, so "" means none.
+    serverAddons = (localStorage.getItem("serverAddons") || "").split(",").filter((a) => a !== "");
+    ack = false;
+    geyser = hasGeyser ? "unknown" : null;
+    refreshRows();
+    if (hasGeyser) {
+      const mine = ++checkId;
+      const status = await geyserStatus(serverSoftware, version);
+      if (mine == checkId) {
+        geyser = status;
+        refreshRows();
+      }
     }
   }
 
-  function onclick() {
-    if (browser) {
-      let html = "";
+  async function onclick() {
+    if (!browser) return;
     serverVersion = localStorage.getItem("serverVersion") || "";
     serverSoftware = localStorage.getItem("serverSoftware") || "";
-    fetch(apiurl + "info/jars")
-      .then((x) => x.json())
-      .then((x) => {
-        jarsList = x;
-        for (let i in jarsList) {
-          const match = jarsList[i].match(/^([a-zA-Z]+)-(\d+(?:\.\d+)*)-(\w+)\.(jar|zip)$/);
-          if (!match) continue;
-
-          const software = match[1];
-          const version = match[2];
-          const variant = match[3];
-
-          if (software == serverSoftware.toLowerCase()) {
-            if (version != serverVersion) {
-              const displayText = variant === "release" ? version : `${version} ${variant.charAt(0).toUpperCase() + variant.slice(1)}`;
-              html += "<option value=" + version + ">" + displayText + "</option>";
-            }
-          }
-        }
-        document.getElementById("versionDropdown").innerHTML = html;
-        checkV();
-      });
+    const id = localStorage.getItem("serverID");
+    hasGeyser = false;
+    if (id && ["paper", "spigot"].includes(serverSoftware.toLowerCase())) {
+      const server = await getServer(Number(id));
+      hasGeyser = !!(server && server.specialPlugins && server.specialPlugins.includes("geyser"));
     }
-    /*fetch("https://api.jarsmc.xyz/jars/")
-      .then((x) => x.json())
-      .then((x) => {
-        jarsList = x;
-        
-        if (jarsList[serverSoftware.toLowerCase()] != undefined) {
-          jarsList[serverSoftware.toLowerCase()].forEach((x) => {
-            if (x.version != serverVersion) {
-              html +=
-                "<option value=" + x.version + ">" + x.version + "</option>";
-            }
-          });
-          document.getElementById("versionDropdown").innerHTML = html;
-          checkV();
-        }
-      });*/
+    const x = await fetch(apiurl + "info/jars").then((r) => r.json());
+    jarsList = x;
+    let html = "";
+    for (const jar of jarsList) {
+      const match = jar.match(/^([a-zA-Z]+)-(\d+(?:\.\d+)*)-(\w+)\.(jar|zip)$/);
+      if (!match || match[4] != "jar") continue;
+      if (match[1] == serverSoftware.toLowerCase() && match[2] != serverVersion) {
+        html += "<option value=" + match[2] + ">" + match[2] + "</option>";
+      }
     }
-  
+    const dropdown = document.getElementById("versionDropdown");
+    if (dropdown) dropdown.innerHTML = html;
+    checkV();
+  }
 </script>
 
 {#if serverSoftware != "Forge"}
@@ -150,7 +121,7 @@
       >
 
       <h3 class="text-xl font-bold mb-2">{$t("versions.title")}</h3>
-      <div class="form-control w-full max-w-xs mb-4">
+      <div class="form-control w-full max-w-xs">
         <label class="label">{$t("versions.l.pickVersion")}</label>
         <select
           class="select select-bordered"
@@ -160,67 +131,30 @@
           <option disabled selected>Loading...</option>
         </select>
       </div>
-      <div
-        class="bg-warning w-86 rounded-lg text-black p-2 py-0.5 flex items-center mb-3 space-x-2"
-      >
-        <AlertTriangle size="48" />
-        <span class="text-sm">{$t("warning.changeVersion")}</span>
-      </div>
-      {#if worldFormatDowngrade}
-        <div role="alert" class="bg-warning w-full rounded-lg text-black p-3 flex items-start mb-3 space-x-2">
-          <AlertTriangle size={24} class="flex-shrink-0" />
-          <span class="text-sm">{$t("warning.worldFormatDowngrade")}</span>
-        </div>
+      <ReadinessList {rows} />
+      {#if !isBlocked(rows) && needsAck(rows)}
+        <label class="flex items-center gap-2 cursor-pointer my-2 text-sm">
+          <input type="checkbox" class="checkbox checkbox-sm" bind:checked={ack} />
+          {$t("readiness.updateAnyway")}
+        </label>
       {/if}
-      <div class="flex my-2">
-        {#if areWorldgenMods}
-          {#each serverAddons as addon}
-            {#if updateReady}
-              <img
-                id="{addon}Versions"
-                class="mask mask-hexagon"
-                src="/images/{addon}.webp"
-                width="80ch"
-              />
-            {:else}
-              <img
-                id="{addon}Versions"
-                class="mask mask-hexagon grayscale"
-                src="/images/{addon}.webp"
-                width="80ch"
-              />
-            {/if}
-          {/each}
-        {/if}
-      </div>
-      <div class="ml-4 mb-4 mt-1">
+      <div class="flex justify-end mt-3">
         {#if updateReady}
-          {$t("changeVersion.readyToUpdate")} {version}.
+          <label
+            on:click={update}
+            for="versionsmodal"
+            style="margin:0rem;"
+            id="confirmBtn"
+            class="btn btn-neutral">{$t("versions.title")}</label
+          >
         {:else}
-          {$t("changeVersion.worldgenNotReady")}
-          {version}
-          {$t("changeVersion.worldgenNotReady2")}
-          {version}.
+          <label
+            style="margin:0rem;"
+            id="confirmBtn"
+            class="btn btn-disabled">{$t("versions.title")}</label
+          >
         {/if}
       </div>
-
-      {#if updateReady}
-        <label
-          on:click={update}
-          for="versionsmodal"
-          style="margin:0rem;"
-          id="confirmBtn"
-          class="btn btn-neutral">{$t("versions.title")}</label
-        >
-      {:else}
-        <label
-          on:click={update}
-          for="versionsmodal"
-          style="margin:0rem;"
-          id="confirmBtn"
-          class="btn btn-disabled">{$t("versions.title")}</label
-        >
-      {/if}
     </div>
   </div>
 {/if}

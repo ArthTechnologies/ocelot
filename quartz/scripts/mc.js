@@ -21,6 +21,7 @@ const { time, Console } = require("console");
 const { randomBytes } = require("crypto");
 const { stat } = require("fs");
 const writeJSON = require("./utils.js").writeJSON;
+const geyserCompat = require("./geyserCompat.js").createGeyserCompat();
 let terminalOutput = [];
 let terminalInput = "";
 
@@ -384,6 +385,7 @@ function run(
 
     let server = readJSON("servers/" + id + "/server.json");
     gracefulOnlyStops.delete(String(id));
+    geyserCompat.startBoot(id);
     states[id] = "starting";
     players[id] = [];
     terminalOutput[id] = "";
@@ -1197,6 +1199,7 @@ function run(
             count++;
             if (count >= 3) {
               terminalOutput[id] += "\n" + data.toString();
+              geyserCompat.observe(id, server, data.toString());
               if (terminalOutput[id].length > 100 * 1024 * 1024) {
                 terminalOutput[id] = "[...pruned first 50MB of logs...]\n" + terminalOutput[id].slice(50 * 1024 * 1024);
               }
@@ -1281,6 +1284,7 @@ function run(
         count++;
         if (count >= 3) {
           terminalOutput[id] += "\n" + data.toString();
+          geyserCompat.observe(id, server, data.toString());
           if (terminalOutput[id].length > 100 * 1024 * 1024) {
             terminalOutput[id] = "[...pruned first 50MB of logs...]\n" + terminalOutput[id].slice(50 * 1024 * 1024);
           }

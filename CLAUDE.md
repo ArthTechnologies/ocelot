@@ -271,6 +271,11 @@ Nuances worth keeping:
 - An archive with no `server.json` is refused **before** the move, so the files aren't left in a slot nothing points at.
 - `/server/restore/world-info/:id` and `/server/restore/:id/conflict` check that `servers/{id}` actually belongs to the account group before reporting on it. A freed id can be reassigned, and both used to report the *new* owner's world size, mod count and player count — and the conflict resolver's "keep the archived version" would have renamed that customer's live folder out from under them.
 
+#### Update Modals and Geyser Readiness
+Both version modals (`Updates.svelte`, the newest-version button, and `Versions.svelte`, Change Version) render one checklist, `ui/ReadinessList.svelte`, whose module script also builds the rows. Rows carry status only (Ready / Not Ready / Unknown, plus an Experimental badge on the server software when the target jar's variant isn't `release`); there are no explanatory sentences. A worldgen mod is Ready only if its own `<mod>-<version>-*.zip` exists, and every mod must be Ready. A Not Ready worldgen mod or missing server jar blocks the update; an experimental build, Geyser Not Ready or a world-format downgrade need the "Update anyway" checkbox. Geyser Unknown is neutral.
+
+Geyser readiness is learned from real boots, because GeyserMC publishes no supported-version list. `scripts/geyserCompat.js` reads each Paper/Spigot boot's console in `mc.js`: `Started Geyser on` is Ready, a failed enable is Not Ready, and only the first verdict per boot is kept in `logs/geyserCompat.json`, keyed by `software-version` and the Geyser build decoded from the stamped `assets/jars/geyser-spigot-*.jar`. `GET /info/geyser?software=&version=` returns `{build, status}` for the current build, `unknown` until a server of that version has booted with it. The Geyser row is shown only for servers with Geyser installed (`specialPlugins` from `GET /server/:id`).
+
 #### Payments (Provider Mode)
 - Stripe integration for server subscriptions
 - Pricing tiers (Basic, Modded)

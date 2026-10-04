@@ -1,17 +1,27 @@
 <script lang="ts">
   import { browser } from "$app/environment";
   import { onMount } from "svelte";
-  import { AlertTriangle, ArrowDownCircle } from "lucide-svelte";
-  import { apiurl } from "../../scripts/req";
+  import { ArrowDownCircle } from "lucide-svelte";
+  import { apiurl, getServer } from "../../scripts/req";
   import { updateServer } from "../../scripts/req";
   import { t } from "$lib/scripts/i18n";
+  import ReadinessList, {
+    buildRows,
+    geyserStatus,
+    isBlocked,
+    needsAck,
+    type Row,
+    type Status,
+  } from "../ui/ReadinessList.svelte";
 
   let latestUpdate = "";
-  let latestVariant = "release";
   let serverAddons: string[] = [];
-  let addonReady: Record<string, boolean> = {};
-  let areWorldgenMods = false;
   let updateReady = false;
+  let rows: Row[] = [];
+  let ack = false;
+  // null when the server has no Geyser; otherwise what the panel knows about
+  // the current Geyser build on the target version.
+  let geyser: Status | null = null;
   let serverVersion = "";
   let serverSoftware = "";
   let newerVersionAvailable = false;
@@ -55,17 +65,11 @@
     return 0;
   }
 
-  function variantLabel(variant: string) {
-    if (!variant || variant == "release") return "";
-    return " " + variant.charAt(0).toUpperCase() + variant.slice(1);
-  }
-
   function evaluate() {
     newerVersionAvailable = false;
     updateReady = false;
     latestUpdate = "";
-    latestVariant = "release";
-    addonReady = {};
+    rows = [];
 
     if (!serverSoftware || !serverVersion || jarsList.length == 0) return;
     if (NO_UPDATE_SOFTWARE.includes(serverSoftware.toLowerCase())) return;
@@ -110,23 +114,37 @@
     if (target == null) return;
 
     latestUpdate = target.version;
-    latestVariant = target.variant;
     newerVersionAvailable = true;
 
-    // Readiness is about the version we're moving *to*. This used to compare
-    // against serverVersion, so it checked the version being left behind —
-    // green-lighting updates to a version with no worldgen zip, and blocking
-    // ones where the zip only exists for the target.
-    areWorldgenMods = serverAddons.length > 0;
-    const ready: Record<string, boolean> = {};
-    serverAddons.forEach((addon: string) => {
-      ready[addon] = jarsList.some((jar: string) =>
-        jar.startsWith(addon.toLowerCase() + "-" + latestUpdate + "-")
-      );
+    // Readiness is about the version we're moving *to*.
+    refreshRows();
+  }
+
+  function refreshRows() {
+    if (!latestUpdate) return;
+    rows = buildRows({
+      software: serverSoftware,
+      version: latestUpdate,
+      jars: jarsList,
+      addons: serverAddons,
+      geyser,
     });
-    addonReady = ready;
-    updateReady =
-      !areWorldgenMods || serverAddons.every((addon: string) => ready[addon]);
+    updateReady = !isBlocked(rows) && (!needsAck(rows) || ack);
+  }
+  $: ack, refreshRows();
+
+  // Geyser only applies to Paper/Spigot servers that have it installed.
+  async function checkGeyser() {
+    const id = localStorage.getItem("serverID");
+    const software = serverSoftware.toLowerCase();
+    if (!id || !latestUpdate || !["paper", "spigot"].includes(software)) {
+      geyser = null;
+      return refreshRows();
+    }
+    const server = await getServer(Number(id));
+    const plugins = server && server.specialPlugins ? server.specialPlugins : [];
+    geyser = plugins.includes("geyser") ? await geyserStatus(software, latestUpdate) : null;
+    refreshRows();
   }
 
   let lastState = "";
@@ -151,7 +169,7 @@
     // saved as "" — and "".split(",") is [""], a length-1 array holding one
     // empty string, not []. Drop those blanks so "no addons" really is empty.
     serverAddons = addons.split(",").filter((addon) => addon !== "");
-    areWorldgenMods = serverAddons.length > 0;
+    geyser = null;
     return true;
   }
 
@@ -196,7 +214,8 @@
 
   function onclick() {
     readState();
-    fetchJars();
+    ack = false;
+    fetchJars().then(checkGeyser);
   }
 </script>
 
@@ -215,55 +234,25 @@
         class="btn btn-neutral btn-sm btn-circle absolute right-2 top-2">✕</label
       >
       <h3 class="text-xl font-bold mb-2">
-        {latestUpdate}{variantLabel(latestVariant)}
+        {latestUpdate}
         {$t("update")}
       </h3>
-      {#if ["quilt", "fabric"].includes(serverSoftware.toLowerCase())}
-        <div
-          class="bg-warning w-86 rounded-lg text-black p-2 py-0.5 flex items-center space-x-2"
-        >
-          <AlertTriangle size="48" />
-          <span class="text-sm">{$t("warning.updateModded")}</span>
-        </div>
+      <ReadinessList {rows} />
+      {#if !isBlocked(rows) && needsAck(rows)}
+        <label class="flex items-center gap-2 cursor-pointer my-2 text-sm">
+          <input type="checkbox" class="checkbox checkbox-sm" bind:checked={ack} />
+          {$t("readiness.updateAnyway")}
+        </label>
       {/if}
-      <div class="flex justify-center">
-        {#if areWorldgenMods}
-          {#each serverAddons as addon}
-            <img
-              class="mask mask-hexagon {addonReady[addon] ? '' : 'grayscale'}"
-              src="/images/{addon}.webp"
-              width="80ch"
-            />
-          {/each}
+      <div class="flex justify-end mt-3">
+        {#if updateReady}
+          <label on:click={update} for="updates" class="btn btn-neutral"
+            >{$t("button.update")}</label
+          >
+        {:else}
+          <label class="btn btn-disabled">{$t("button.update")}</label>
         {/if}
       </div>
-
-      {#if updateReady}
-        <p class="text-center my-3">
-          {#if areWorldgenMods}
-            {$t("update.worldgenReady")} {latestUpdate}.
-          {:else}
-            {$t("changeVersion.readyToUpdate")} {latestUpdate}.
-          {/if}
-        </p>
-      {:else}
-        <p class="text-center">
-          {#if areWorldgenMods}
-            {$t("update.worldgenNotReady")}
-            {latestUpdate}
-            {$t("update.worldgenNotReady2")}
-          {:else}
-            {$t("update.cantUpdate")} {latestUpdate}.
-          {/if}
-        </p>
-      {/if}
-      {#if updateReady}
-        <label on:click={update} for="updates" class="btn btn-neutral"
-          >{$t("button.update")}</label
-        >
-      {:else}
-        <label class="btn btn-disabled">{$t("button.update")}</label>
-      {/if}
     </div>
   </div>
 {/if}

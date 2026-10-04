@@ -703,6 +703,19 @@ router.get(`/`, function (req, res) {
   res.json(returnObject);
 });
 
+// Whether the panel's current Geyser build is known to start on a version,
+// learned from real boots (scripts/geyserCompat.js). status is "ready",
+// "notready" or "unknown" (no boot of that version with this build yet).
+router.get(`/geyser`, function (req, res) {
+  const software = String(req.query.software || "paper");
+  const version = String(req.query.version || "");
+  if (!/^[a-z]+$/i.test(software) || !/^[0-9][0-9a-z.*-]*$/i.test(version)) {
+    return res.status(400).json({ msg: "Provide software and version." });
+  }
+  const geyserCompat = require("../scripts/geyserCompat.js").createGeyserCompat();
+  res.status(200).json(geyserCompat.lookup(software, version));
+});
+
 router.get(`/worldgenMods`, function (req, res) {
   //for each file in worldgen, if it has req.query.version, add filename.split("-")[0] to the returj array
   let wmods = ["terralith", "incendium", "nullscape", "structory"];
