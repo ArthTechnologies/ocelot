@@ -1549,6 +1549,41 @@ router.get("/node/capacity", (req, res) => {
 // before this could be a real endpoint.
 
 // ---------------------------------------------------------------------------
+// Geyser
+// ---------------------------------------------------------------------------
+
+// GET /agent/geyser/compat?software=paper&version=1.21.1
+// UI: "Geyser > Get Compatibility Log" - the software/version/build verdict
+// matrix scripts/geyserCompat.js learns from real boots (whether a Paper or
+// Spigot server's console said Geyser started or failed to enable), node-
+// level rather than scoped to any one server. Source: logs/geyserCompat.json
+// at the panel root, read directly (missing/unreadable -> {}, same as the
+// auth-free GET /info/geyser this node already exposes to customers). With
+// no filters, returns that whole log. With both software and version given,
+// also includes `lookup` - the exact {build, status} shape GET /info/geyser
+// returns for today's installed Geyser build (build: null, status:
+// "unknown" when nothing has booted that combination with the current
+// build yet) - via scripts/geyserCompat.js's own createGeyserCompat().lookup().
+router.get("/geyser/compat", (req, res) => {
+  let log;
+  try {
+    log = fs.existsSync("logs/geyserCompat.json")
+      ? JSON.parse(fs.readFileSync("logs/geyserCompat.json", "utf8"))
+      : {};
+  } catch (err) {
+    log = {};
+  }
+
+  const result = { log };
+  const { software, version } = req.query;
+  if (software && version) {
+    const geyserCompat = require("../scripts/geyserCompat.js").createGeyserCompat();
+    result.lookup = geyserCompat.lookup(String(software), String(version));
+  }
+  res.json(result);
+});
+
+// ---------------------------------------------------------------------------
 // FTP
 // ---------------------------------------------------------------------------
 
