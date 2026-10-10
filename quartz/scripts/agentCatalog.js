@@ -491,6 +491,25 @@ const TOOLS = [
   },
 
   // -------------------------------------------------------------------------
+  // Geyser
+  // -------------------------------------------------------------------------
+  {
+    id: "geyser-compat",
+    name: "get_geyser_compat",
+    title: "Geyser > Get Compatibility Log",
+    description:
+      "The software/version/build verdict matrix this node has learned by watching real boots: whether a Paper or Spigot server's console said the installed Geyser build started cleanly or failed to enable (see scripts/geyserCompat.js). Node-level, not scoped to any one server. With no filters, returns the whole log as recorded - keyed by \"{software}-{version}\" then by Geyser build, each with its status (\"ready\" or \"notready\") and when it was recorded. Pass both software and version to also get `lookup`: the exact {build, status} shape the customer-facing GET /info/geyser returns for TODAY's installed Geyser build against that software+version (status \"unknown\" when nothing has booted that combination with the current build yet, build null if no Geyser jar is currently installed).",
+    route: "/geyser/compat",
+    inputSchema: {
+      type: "object",
+      properties: {
+        software: { type: "string", description: "Server software, e.g. \"paper\" or \"spigot\". Only used together with version, to fill in `lookup`." },
+        version: { type: "string", description: "Minecraft version, e.g. \"1.21.1\". Only used together with software, to fill in `lookup`." },
+      },
+    },
+  },
+
+  // -------------------------------------------------------------------------
   // FTP
   // -------------------------------------------------------------------------
   {
