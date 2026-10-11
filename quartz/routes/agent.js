@@ -1574,7 +1574,7 @@ router.get("/geyser/compat", (req, res) => {
     log = {};
   }
 
-  const result = { log };
+  const result = { log, probes: require("../scripts/geyserProbe.js").getDefault().list() };
   const { software, version } = req.query;
   if (software && version) {
     const geyserCompat = require("../scripts/geyserCompat.js").createGeyserCompat();

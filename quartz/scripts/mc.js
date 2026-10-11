@@ -615,7 +615,10 @@ function run(
 
 
     //the .1 is to let java have some extra room to prevent crashes
-    let prefix = `docker run -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + voiceChat.VOICE_PORT_OFFSET}:${port + voiceChat.VOICE_PORT_OFFSET}/udp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
+    // Probe containers have an owned name so cleanup never kills by port.
+    const probeName = server.geyserProbe === true && /^\d+$/.test(String(id))
+      ? ` --name quartz-geyser-probe-${id}` : "";
+    let prefix = `docker run${probeName} -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + voiceChat.VOICE_PORT_OFFSET}:${port + voiceChat.VOICE_PORT_OFFSET}/udp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
     console.log("prefix: " + prefix);
 
     let doneInstallingServer = false;

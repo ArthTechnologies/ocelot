@@ -1,0 +1,186 @@
+// Approval-gated, throwaway boots. No account, entitlement or customer data is
+// created: allocation uses the existing staff range and its reservation checks.
+const fs = require('fs');
+const path = require('path');
+const { execFile } = require('child_process');
+const RECORDS = 'logs/geyserProbes.json';
+const MARKER = '.geyser-probe';
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function docker(args) {
+  return new Promise((resolve, reject) => execFile('docker', args,
+    { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024 },
+    (error, stdout, stderr) => {
+      if (error && /No such (object|container)/i.test(stderr || '')) return resolve(null);
+      if (error) return reject(new Error('Probe container cleanup failed; check Docker and retry recovery.'));
+      resolve(stdout.trim());
+    }));
+}
+
+// Check the mount as well as the name: never delete a foreign container even
+// if an operator has used the reserved name for something else.
+async function removeContainer(id, runDocker = docker) {
+  const name = `quartz-geyser-probe-${id}`;
+  const raw = await runDocker(['inspect', name]);
+  if (raw === null) return;
+  const info = JSON.parse(raw)[0];
+  if (!info || !info.Mounts || !info.Mounts.some(m =>
+    m.Source === path.resolve('servers', String(id)) && m.Destination === '/server')) {
+    throw new Error('Reserved probe container has a foreign mount; left untouched.');
+  }
+  await runDocker(['stop', '--time', '10', name]);
+  await runDocker(['rm', '-f', name]);
+}
+
+function createGeyserProbe(deps) {
+  const { slots, compat, bootCheck, getConfig, getState } = deps;
+  const remove = deps.removeContainer || removeContainer;
+  const pause = deps.sleep || sleep;
+  let initialized = !deps.recoveryRequired;
+  let active = false;
+  let recovering = false;
+  let recoveryFailed = false;
+  const inFlight = new Set();
+  function list() {
+    try { const records = JSON.parse(fs.readFileSync(RECORDS, 'utf8')); return Array.isArray(records) ? records : []; }
+    catch (_) { return []; }
+  }
+  function save(job) {
+    fs.mkdirSync('logs', { recursive: true });
+    const records = list().filter(record => record.jobId !== job.jobId);
+    records.push({ ...job });
+    fs.writeFileSync(RECORDS, JSON.stringify(records.slice(-20), null, 2));
+  }
+  function preflight({ software, version } = {}) {
+    const no = reason => ({ ok: false, reason });
+    if (!['paper', 'spigot'].includes(software) || typeof version !== 'string' ||
+        !/^\d+(?:\.\d+){1,2}$/.test(version)) return no('Use paper or spigot and a numeric Minecraft version.');
+    if (!initialized || active || recovering || recoveryFailed) return no('Wait for the current probe or recover interrupted probe cleanup first.');
+    if (getConfig().dockerMode !== 'true') return no('Geyser probes require Docker mode.');
+    if (deps.scraperRunning && deps.scraperRunning()) return no('Wait for the jar scrape to finish before probing.');
+    const lookup = compat.lookup(software, version);
+    if (!lookup.build) return no('No stamped Geyser build is installed.');
+    if (lookup.status !== 'unknown') return no('This combination already has a verdict for the installed Geyser build.');
+    let jars;
+    try { jars = fs.readdirSync('assets/jars'); } catch (_) { return no('No cached server jars are available.'); }
+    if (!jars.some(jar => jar === `${software}-${version}.jar` ||
+        (jar.startsWith(`${software}-${version}-`) && jar.endsWith('.jar')))) return no('The requested server jar is not cached.');
+    if (!fs.existsSync('assets/jars/floodgate-spigot.jar')) return no('The Floodgate plugin is not cached.');
+    const slot = slots.peekFreeSlot();
+    if (!slot.ok) return slot;
+    if (getState(String(slot.id)) !== 'false') return no('The free staff slot still has a live runtime; recover it first.');
+    const space = (deps.statfs || fs.statfsSync)('servers');
+    if (Number(space.bavail) * Number(space.bsize) < 6e9) return no('A probe needs at least 6 GB of free disk space.');
+    return { ok: true, slotId: String(slot.id), build: lookup.build, reversible: true,
+      effect: `Boots ${software} ${version} with Geyser ${lookup.build} in throwaway staff slot ${slot.id} (2 GB RAM, 2 CPU cores), then removes its container and files. No customer server is touched.` };
+  }
+  function owns(id, jobId) {
+    const root = `servers/${id}`;
+    const stat = fs.lstatSync(root);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    const server = JSON.parse(fs.readFileSync(`${root}/server.json`, 'utf8'));
+    return server.geyserProbe === true && fs.readFileSync(`${root}/${MARKER}`, 'utf8') === jobId;
+  }
+  async function cleanup(id, jobId) {
+    if (!owns(id, jobId)) throw new Error('Probe slot ownership changed; files and container left untouched.');
+    await remove(id);
+    if (!owns(id, jobId)) throw new Error('Probe slot ownership changed during cleanup; files left untouched.');
+    fs.rmSync(`servers/${id}`, { recursive: true });
+  }
+  async function run(job) {
+    try {
+      const boot = bootCheck.startBootCheck(job.serverId, { timeoutMs: 10 * 60 * 1000 });
+      job.outcome = await boot.completion;
+      // Paper's online line can precede Geyser's enable line. Give the plugin
+      // a bounded extra window, without interpreting a timeout as incompatibility.
+      for (let i = 0; i < 15; i++) {
+        job.lookup = compat.lookup(job.software, job.version);
+        if (job.lookup.status !== 'unknown' || job.outcome.status !== 'online') break;
+        await pause(2000);
+      }
+    } catch (_) {
+      job.error = 'The probe could not finish its boot check.';
+    } finally {
+      try { await cleanup(job.serverId, job.jobId); job.cleanedUp = true; }
+      catch (error) { job.error = error.message; recoveryFailed = true; }
+      job.status = job.cleanedUp ? 'done' : 'cleanup_failed';
+      job.finishedAt = Date.now();
+      try { save(job); } finally { active = false; inFlight.delete(job.serverId); }
+    }
+  }
+  function start(args) {
+    const checked = preflight(args);
+    if (!checked.ok) return checked;
+    const id = checked.slotId;
+    const job = { jobId: `geyser_${id}_${Date.now()}`, serverId: id,
+      software: args.software, version: args.version, build: checked.build,
+      status: 'running', startedAt: Date.now(), finishedAt: null, cleanedUp: false, outcome: null, lookup: null };
+    // mkdir is exclusive and synchronous, shared with the clone allocator.
+    fs.mkdirSync(`servers/${id}`);
+    try {
+      fs.writeFileSync(`servers/${id}/${MARKER}`, job.jobId);
+      fs.writeFileSync(`servers/${id}/server.json`, JSON.stringify({ id, name: 'Geyser compatibility probe',
+        software: args.software, version: args.version, addons: [], specialPlugins: ['geyser'],
+        specialDatapacks: [], allowedAccounts: '', adminServer: true, geyserProbe: true,
+        ramOverrideGB: 2, cpuCoresOverride: 2, dataVersion: 1,
+        pendingFirstRun: { software: args.software, version: args.version, addons: [], cmd: [] } }));
+      save(job);
+    } catch (error) {
+      fs.rmSync(`servers/${id}`, { recursive: true });
+      throw error;
+    }
+    active = true;
+    inFlight.add(id);
+    job.completion = run({ ...job }).catch(() => { recoveryFailed = true; active = false; });
+    return { ok: true, job };
+  }
+  async function recover() {
+    if (recovering || active) return;
+    recovering = true;
+    recoveryFailed = false;
+    try {
+      for (const id of fs.readdirSync('servers')) {
+        if (!/^\d+$/.test(id) || inFlight.has(id)) continue;
+        const root = `servers/${id}`;
+        // No marker means this feature has no authority to delete the folder.
+        if (!fs.existsSync(`${root}/${MARKER}`)) continue;
+        const jobId = fs.readFileSync(`${root}/${MARKER}`, 'utf8');
+        if (!/^geyser_\d+_\d+$/.test(jobId) || !owns(id, jobId)) continue;
+        const job = list().find(record => record.jobId === jobId) || { jobId, serverId: id };
+        try { await cleanup(id, jobId); job.cleanedUp = true; job.status = 'interrupted'; }
+        catch (error) { recoveryFailed = true; job.status = 'cleanup_failed'; job.error = error.message; }
+        job.finishedAt = Date.now();
+        save(job);
+      }
+    } catch (_) {
+      recoveryFailed = true;
+    } finally { recovering = false; initialized = true; }
+  }
+  return { preflight, start, list, recover, hasActiveJobs: () => !initialized || active || recovering || recoveryFailed };
+}
+function createProbeAction(getEngine) {
+  return {
+    title: 'Probe an unobserved Geyser combination',
+    description: 'Approval required. Boots a fresh Paper or Spigot server with the installed Geyser build in an isolated staff slot, without customer accounts or billing. Only combos with unknown compatibility and cached jars can be probed. One probe at a time, 2 GB RAM and 2 CPU cores, up to ten minutes plus 30 seconds for Geyser. Console observations record compatibility; a crash or timeout alone stays unknown. Container and files are removed on completion; interrupted jobs are cleaned up on Quartz startup. Poll get_geyser_compat.probes for outcome and cleanedUp. Cleanup failures retain the marked slot and block further probes/code refresh until recovery succeeds.',
+    params: { software: 'paper or spigot', version: 'Cached numeric Minecraft version, e.g. 26.3' },
+    preflight: args => getEngine().preflight(args),
+    execute(args) {
+      const result = getEngine().start(args);
+      if (!result.ok) throw new Error(result.reason);
+      return { done: true, jobId: result.job.jobId, serverId: result.job.serverId,
+        detail: 'Probe started. Poll get_geyser_compat.probes for the verdict and cleanup result.' };
+    },
+  };
+}
+let shared;
+function getDefault() {
+  if (!shared) {
+    const utils = require('./utils.js');
+    shared = createGeyserProbe({ recoveryRequired: true, slots: require('./staffClone.js').getDefault(),
+      compat: require('./geyserCompat.js').createGeyserCompat(), bootCheck: require('./bootCheck.js'),
+      getConfig: utils.getConfig, getState: id => require('./mc.js').getState(id),
+      scraperRunning: () => require('./scraper.js').isRunning() });
+  }
+  return shared;
+}
+module.exports = { createGeyserProbe, createProbeAction, getDefault, removeContainer };

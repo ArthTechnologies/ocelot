@@ -342,12 +342,13 @@ test('stop and voice-port verbs are approval-only: listed for Vega, never direct
     if (['./serverStopAction.js', './voiceChatPortAction.js', './serverVersionAction.js', './nodeRefreshAction.js'].includes(name)) {
       return require(path.join(__dirname, '../scripts', name));
     }
+    if (name === './geyserProbe.js') return require('../scripts/geyserProbe.js');
     if (name === './staffCloneAction.js') return { createCloneAction: () => ({}) };
     return {};
   } };
   vm.runInNewContext(fs.readFileSync(registryFile, 'utf8'), sandbox);
   const registry = sandbox.module.exports;
-  for (const verb of ['server.stop', 'server.setVoiceChatPort']) {
+  for (const verb of ['server.stop', 'server.setVoiceChatPort', 'geyser.probe']) {
     const descriptor = registry.descriptors().find((a) => a.verb === verb);
     assert.ok(descriptor, verb);
     assert.equal(descriptor.lowRisk, false, verb);

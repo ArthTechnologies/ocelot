@@ -33,10 +33,10 @@ function isStaffClone(server) {
 /**
  * True for any slot that is NOT a customer server and must stay out of backups,
  * the watchdog and every boot-time auto-start: the modpack checker's throwaway
- * slots and staff clones.
+ * slots, staff clones and throwaway Geyser probes.
  */
 function isIsolatedSlot(server) {
-  return !!server && (server.modpackCheck === true || server.staffClone === true);
+  return !!server && (server.modpackCheck === true || server.staffClone === true || server.geyserProbe === true);
 }
 
 /**
@@ -47,12 +47,12 @@ function isIsolatedSlot(server) {
  * advertise its source's.
  */
 function keepsOwnPorts(server) {
-  return !!server && server.adminServer === true && server.staffClone !== true;
+  return !!server && server.adminServer === true && server.staffClone !== true && server.geyserProbe !== true;
 }
 
 /**
  * Number of entries under `dir` that count toward a node's server capacity:
- * everything the old `readdirSync(dir).length` counted, minus staff clones
+ * everything the old `readdirSync(dir).length` counted, minus staff clones and Geyser probes
  * (they live in their own reserved slots and aren't customer capacity). The
  * modpack checker's slots are deliberately still counted, as before.
  * `fsModule` is injected so this stays free of requires with side effects.
@@ -72,7 +72,7 @@ function countCapacityServers(fsModule, dir = "servers") {
     } catch (e) {
       server = null;
     }
-    if (!isStaffClone(server)) count++;
+    if (!isStaffClone(server) && !(server && server.geyserProbe === true)) count++;
   }
   return count;
 }

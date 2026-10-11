@@ -49,7 +49,8 @@
       },
     ];
     if (opts.geyser) {
-      rows.push({ name: "Geyser", img: "/images/geyser.webp", status: opts.geyser });
+      rows.push({ name: "Geyser", img: "/images/geyser.webp", status: opts.geyser == "unknown" && software.toLowerCase() == "paper" && rows[0].experimental
+        ? "notready" : opts.geyser });
     }
     for (const addon of opts.addons) {
       rows.push({

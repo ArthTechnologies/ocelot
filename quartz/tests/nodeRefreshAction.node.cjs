@@ -53,6 +53,7 @@ test('proposal preflight is read-only; execution pulls and waits for response be
 test('busy workloads and an existing recovery handoff refuse before pulling', async () => {
   for (const setBusy of [
     f => { f.runtime.scraper.isRunning = () => true; },
+    f => { f.runtime.geyserProbe = { hasActiveJobs: () => true }; },
     f => { f.runtime.modpackChecker.isRunning = () => true; },
     f => { f.runtime.backups.getProgressSummary = () => ({ cycle: { running: true }, servers: [] }); },
     f => { f.runtime.backups.getProgressSummary = () => ({ cycle: { running: false }, servers: [{ status: 'in_progress' }] }); },
@@ -154,6 +155,7 @@ test('node refresh is discovered as an approval-only action and uses shared audi
     if (name === './serverVersionAction.js') return { createVersionAction: () => ({}) };
     if (name === './serverStopAction.js') return { createStopAction: () => ({}) };
     if (name === './voiceChatPortAction.js') return { createVoicePortAction: () => ({}) };
+    if (name === './geyserProbe.js') return require('../scripts/geyserProbe.js');
     if (name === './staffCloneAction.js') return { createCloneAction: () => ({}) };
     return {};
   } };

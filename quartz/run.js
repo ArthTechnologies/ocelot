@@ -282,7 +282,7 @@ const s = require("./scripts/stripe.js");
 let modVersions = [{ c: "modded", s: "forge", v: "1.19.4" }];
 
 const config = require("./scripts/utils.js").getConfig();
-require('./scripts/nodeRefreshAction').configure({ mc: f, ftp, config, backups, modpackChecker, scraper, staffClone: require('./scripts/staffClone.js').getDefault() });
+require('./scripts/nodeRefreshAction').configure({ mc: f, ftp, config, backups, modpackChecker, scraper, staffClone: require('./scripts/staffClone.js').getDefault(), geyserProbe: require('./scripts/geyserProbe.js').getDefault() });
 const stripe = require("stripe")(config.stripeKey);
 
 if (!fs.existsSync("assets/jars")) {
@@ -473,8 +473,9 @@ process.stdin.on("data", (data) => {
         const backupStatus = backups.getProgressSummary();
         if (modpackChecker.isRunning() || scraper.isRunning() || backupStatus.cycle.running ||
             backupStatus.servers.some(server => server.status === 'in_progress') ||
-            require("./scripts/staffClone.js").getDefault().hasActiveJobs()) {
-          throw new Error("Wait for modpack checks, downloads, backups and staff clone jobs to finish before refreshing.");
+            require("./scripts/staffClone.js").getDefault().hasActiveJobs() ||
+            require("./scripts/geyserProbe.js").getDefault().hasActiveJobs()) {
+          throw new Error("Wait for modpack checks, downloads, backups, staff clone jobs and Geyser probes to finish before refreshing.");
         }
         refreshCode.prepare(f, ftp, config);
         console.log("Refreshing Quartz code; Minecraft and FTP containers remain running.");
@@ -944,6 +945,9 @@ if (refreshHandoff) {
 } else {
   await commands.cleanupStalePortContainers();
 }
+
+// Interrupted probes are throwaway slots; remove their owned containers and files.
+await require("./scripts/geyserProbe.js").getDefault().recover();
 
 //automatic server start-up system
 const data = readJSON("./assets/data.json");

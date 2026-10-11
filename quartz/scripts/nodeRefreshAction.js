@@ -42,8 +42,9 @@ function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh
     const backups = current.backups.getProgressSummary();
     if (current.modpackChecker.isRunning() || current.scraper.isRunning() || backups.cycle.running ||
         backups.servers.some(server => server.status === 'in_progress') ||
-        (current.staffClone && current.staffClone.hasActiveJobs())) {
-      throw new Error('Wait for modpack checks, downloads, backups and staff clone jobs to finish before refreshing.');
+        (current.staffClone && current.staffClone.hasActiveJobs()) ||
+        (current.geyserProbe && current.geyserProbe.hasActiveJobs())) {
+      throw new Error('Wait for modpack checks, downloads, backups, staff clone jobs and Geyser probes to finish before refreshing.');
     }
     return current;
   }

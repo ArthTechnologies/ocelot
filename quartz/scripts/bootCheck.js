@@ -55,10 +55,11 @@ function startBootCheck(serverId, options) {
   jobs.set(id, job);
 
   mc.run(id, undefined, undefined, undefined, undefined, undefined, false);
-  mc.waitForBootOutcome(id, options).then((outcome) => {
+  job.completion = mc.waitForBootOutcome(id, options).then((outcome) => {
     job.status = "done";
     job.outcome = outcome;
     job.finishedAt = Date.now();
+    return outcome;
   });
 
   return job;
