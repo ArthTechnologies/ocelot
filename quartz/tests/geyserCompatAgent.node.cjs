@@ -21,6 +21,7 @@ function loadAgent(logs) {
       if (name === 'stripe') return () => ({});
       if (name.endsWith('/utils.js')) return utils;
       if (name.endsWith('/geyserCompat.js')) return geyserCompat;
+      if (name.endsWith('/geyserProbe.js')) return { getDefault: () => ({ list: () => [{ jobId: 'probe-test', status: 'done', cleanedUp: true }] }) };
       if (name.endsWith('/agentCatalog.js')) return catalog;
       if (name.endsWith('/package.json')) return { version: 'test' };
       return {};
@@ -76,6 +77,7 @@ test('GET /agent/geyser/compat reads the node-level Geyser log, admin-gated, wit
     assert.equal(empty.status, 200);
     assert.equal(Object.keys(empty.body.log).length, 0);
     assert.equal(empty.body.lookup, undefined);
+    assert.equal(empty.body.probes[0].cleanedUp, true);
 
     // Auth is enforced the same as every other /agent route.
     assert.equal((await call(agent, '/geyser/compat')).status, 401);

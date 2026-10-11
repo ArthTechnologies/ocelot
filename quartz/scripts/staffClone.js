@@ -1013,7 +1013,7 @@ function createStaffClone(deps = {}) {
     return { ok: true, detail: `Removed staff clone ${id}.` };
   }
 
-  return { slotPlan, isSlotId, preflight, start, getJob, list, hasActiveJobs, removeClone, publicJob };
+  return { peekFreeSlot, slotPlan, isSlotId, preflight, start, getJob, list, hasActiveJobs, removeClone, publicJob };
 }
 
 let shared = null;

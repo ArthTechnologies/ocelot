@@ -169,6 +169,8 @@ const ACTIONS = {
   // that holds (read-only on the source, writes only to a reserved id range).
   "server.clone": require("./staffCloneAction.js").createCloneAction(() => require("./staffClone.js").getDefault()),
 
+  "geyser.probe": require("./geyserProbe.js").createProbeAction(() => require("./geyserProbe.js").getDefault()),
+
   "server.verifyBoot": {
     title: "Start a server and verify it boots successfully",
     description:

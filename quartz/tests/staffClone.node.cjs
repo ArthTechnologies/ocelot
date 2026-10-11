@@ -839,6 +839,7 @@ function loadRegistry(engine, mc, logs) {
     if (name === 'fs') return fs;
     if (name === './mc.js') return mc;
     if (name === '../scripts/utils.js') return { readJSON, writeJSON };
+    if (name === './geyserProbe.js') return require('../scripts/geyserProbe.js');
     if (name === './staffCloneAction.js') return { createCloneAction };
     if (name === './staffClone.js') return { getDefault: () => engine };
     if (name === './nodeRefreshAction.js') return { createRefreshAction: () => ({}) };
