@@ -1202,6 +1202,9 @@ schedules.registerFunction("checkModpacks", async () => {
   await modpackChecker.checkModpacks();
 });
 
+// Automatically probe unobserved cached Geyser combos without an agent approval.
+require("./scripts/geyserProbe.js").registerSchedule(schedules);
+
 // Create system tasks for maintenance
 (async () => {
   try {

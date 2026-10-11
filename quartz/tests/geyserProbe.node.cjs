@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createGeyserCompat } = require('../scripts/geyserCompat');
-const { createGeyserProbe, createProbeAction, removeContainer } = require('../scripts/geyserProbe');
+const { createGeyserProbe, createProbeAction, removeContainer, registerSchedule } = require('../scripts/geyserProbe');
 const { createStaffClone } = require('../scripts/staffClone');
 const isolated = require('../scripts/staffCloneSlots');
 const bootSource = fs.readFileSync(path.join(__dirname, '../scripts/bootCheck.js'), 'utf8');
@@ -23,7 +23,7 @@ function fixture(options = {}) {
     compat.startBoot(id);
     if (options.line) compat.observe(id, server, options.line);
     if (options.tamper) fs.writeFileSync(`servers/${id}/.geyser-probe`, 'foreign');
-  }, waitForBootOutcome: async () => ({ status: options.outcome || 'online' }) };
+  }, waitForBootOutcome: options.waitForBootOutcome || (async () => ({ status: options.outcome || 'online' })) };
   const sandbox = { module: { exports: {} }, require: () => mc, Date, Map };
   vm.runInNewContext(bootSource, sandbox);
   const bootCheck = sandbox.module.exports;
@@ -135,4 +135,80 @@ test('failed recovery keeps probes and refresh blocked until cleanup succeeds', 
   const second = fixture(); await second.engine.recover();
   assert.equal(second.engine.hasActiveJobs(), false);
   assert.equal(second.engine.preflight(args).ok, true);
+}));
+
+test('the scheduled function creates its cron once and automatically probes unknown cached combos with cleanup', temp(async () => {
+  for (const jar of ['paper-26.2-beta.jar', 'paper-26.2-release.jar', 'spigot-1.21.1.jar', 'vanilla-27.0.jar']) {
+    fs.writeFileSync(`assets/jars/${jar}`, '');
+  }
+  const { engine, compat, boots, removed } = fixture({ line: 'Started Geyser on UDP port' });
+  compat.startBoot('existing');
+  compat.observe('existing', { software: 'paper', version: '26.3' }, 'Started Geyser on UDP port');
+  const tasks = [], functions = {};
+  const schedules = { registerFunction: (name, fn) => { functions[name] = fn; },
+    readSchedules: () => ({ systemTasks: tasks }),
+    createSystemTask: (id, title, type, cron, command) => tasks.push({ type, cron, command }) };
+  registerSchedule(schedules, () => engine);
+  registerSchedule(schedules, () => engine);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].cron, '45 */2 * * *');
+  assert.equal(tasks[0].command, 'probeGeyserCompat');
+  const result = await functions.probeGeyserCompat(); // no agent action or approval API
+  assert.equal(result.started, 2);
+  assert.deepEqual(boots.map(server => `${server.software}-${server.version}`), ['paper-26.2', 'spigot-1.21.1']);
+  assert.equal(compat.lookup('paper', '26.2').status, 'ready');
+  assert.equal(compat.lookup('spigot', '1.21.1').status, 'ready');
+  assert.equal(removed.length, 2);
+  assert.deepEqual(fs.readdirSync('servers'), []);
+  assert.equal(engine.list().every(job => job.cleanedUp), true);
+}));
+
+test('two probes per cycle rotate past unknown attempts across restarts and reset for a new build', temp(async () => {
+  for (const version of ['26.2', '26.1', '26.0']) fs.writeFileSync(`assets/jars/paper-${version}-beta.jar`, '');
+  const first = fixture({ outcome: 'timed_out' });
+  assert.equal((await first.engine.scan()).started, 2);
+  assert.deepEqual(first.boots.map(server => server.version), ['26.3', '26.2']);
+  const second = fixture({ outcome: 'timed_out' });
+  assert.equal((await second.engine.scan()).started, 2);
+  assert.deepEqual(second.boots.map(server => server.version), ['26.1', '26.0']);
+  assert.equal(second.compat.lookup('paper', '26.1').status, 'unknown');
+  fs.renameSync(`assets/jars/${stamp(123)}`, `assets/jars/${stamp(124)}`);
+  await second.engine.scan();
+  assert.deepEqual(second.boots.slice(2).map(server => server.version), ['26.3', '26.2']);
+  assert.deepEqual(fs.readdirSync('servers'), []);
+}));
+
+test('overlapping automatic scans are skipped while the launched probe is awaited', temp(async () => {
+  let finish;
+  const { engine, boots } = fixture({ waitForBootOutcome: () => new Promise(resolve => { finish = resolve; }) });
+  const pending = engine.scan();
+  assert.equal(boots.length, 1);
+  assert.equal(engine.hasActiveJobs(), true);
+  assert.equal((await engine.scan()).skipped, true);
+  finish({ status: 'timed_out' });
+  assert.equal((await pending).started, 1);
+  assert.equal(engine.hasActiveJobs(), false);
+  assert.deepEqual(fs.readdirSync('servers'), []);
+}));
+
+test('automatic cycles stop after cleanup fails and refuse further starts', temp(async () => {
+  fs.writeFileSync('assets/jars/paper-26.2-beta.jar', '');
+  const { engine, boots } = fixture({ outcome: 'timed_out', cleanupFail: true });
+  assert.equal((await engine.scan()).started, 1);
+  assert.equal(boots.length, 1);
+  assert.equal(engine.list()[0].status, 'cleanup_failed');
+  assert.equal((await engine.scan()).skipped, true);
+  assert.equal(engine.hasActiveJobs(), true);
+}));
+
+test('automatic scans skip completed verdicts and cannot bypass resource preflight', temp(async () => {
+  const { engine, compat, boots, config } = fixture();
+  compat.startBoot('existing');
+  compat.observe('existing', args, 'Error occurred while enabling Geyser');
+  assert.equal((await engine.scan()).started, 0);
+  fs.renameSync(`assets/jars/${stamp(123)}`, `assets/jars/${stamp(124)}`);
+  config.dockerMode = 'false';
+  assert.equal((await engine.scan()).started, 0);
+  assert.equal(boots.length, 0);
+  assert.deepEqual(fs.readdirSync('servers'), []);
 }));

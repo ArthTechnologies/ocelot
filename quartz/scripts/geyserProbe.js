@@ -1,10 +1,13 @@
-// Approval-gated, throwaway boots. No account, entitlement or customer data is
+// Scheduled and manually requested throwaway boots. No account, entitlement or customer data is
 // created: allocation uses the existing staff range and its reservation checks.
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const RECORDS = 'logs/geyserProbes.json';
 const MARKER = '.geyser-probe';
+const SCAN_CURSOR = 'logs/geyserProbeScan.json';
+const MAX_PROBES_PER_CYCLE = 2;
+const PROBE_CRON = '45 */2 * * *';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function docker(args) {
@@ -38,6 +41,7 @@ function createGeyserProbe(deps) {
   const pause = deps.sleep || sleep;
   let initialized = !deps.recoveryRequired;
   let active = false;
+  let scanning = false;
   let recovering = false;
   let recoveryFailed = false;
   const inFlight = new Set();
@@ -134,6 +138,45 @@ function createGeyserProbe(deps) {
     job.completion = run({ ...job }).catch(() => { recoveryFailed = true; active = false; });
     return { ok: true, job };
   }
+  async function scan() {
+    if (scanning || !initialized || active || recovering || recoveryFailed) return { started: 0, skipped: true };
+    scanning = true;
+    let started = 0;
+    try {
+      const build = compat.lookup('paper', '').build;
+      if (!build) return { started };
+      // Only cached Paper/Spigot jars: deduplicate variants, newest versions
+      // first. A persisted cursor rotates even failed/unknown attempts, so a
+      // combo that never emits a verdict cannot starve the rest of the list.
+      const combos = new Map();
+      for (const jar of fs.readdirSync('assets/jars')) {
+        const match = /^(paper|spigot)-(\d+(?:\.\d+){1,2})(?:-[\w.-]+)?\.jar$/.exec(jar);
+        if (match) combos.set(`${match[1]}-${match[2]}`, { software: match[1], version: match[2] });
+      }
+      const candidates = [...combos.entries()].sort((a, b) =>
+        b[1].version.localeCompare(a[1].version, 'en', { numeric: true }) || a[0].localeCompare(b[0]));
+      let cursor;
+      try { cursor = JSON.parse(fs.readFileSync(SCAN_CURSOR, 'utf8')); } catch (_) { cursor = {}; }
+      const previous = cursor && cursor.build === build ? candidates.findIndex(([key]) => key === cursor.last) : -1;
+      for (let offset = 1; offset <= candidates.length && started < MAX_PROBES_PER_CYCLE; offset++) {
+        const [key, args] = candidates[(previous + offset) % candidates.length];
+        const lookup = compat.lookup(args.software, args.version);
+        if (lookup.build !== build) break; // next scrape/build starts a fresh rotation
+        if (lookup.status !== 'unknown') continue;
+        const result = start(args); // same isolation, resource checks and cleanup as manual probes
+        if (!result.ok) break; // no slot, active scrape or other preflight refusal: retry next cycle
+        started++;
+        try {
+          fs.writeFileSync(SCAN_CURSOR, JSON.stringify({ build, last: key }));
+        } finally {
+          // Even cursor persistence failure must wait for the launched job's cleanup.
+          await result.job.completion;
+        }
+        if (recoveryFailed) break;
+      }
+      return { started };
+    } finally { scanning = false; }
+  }
   async function recover() {
     if (recovering || active) return;
     recovering = true;
@@ -156,7 +199,7 @@ function createGeyserProbe(deps) {
       recoveryFailed = true;
     } finally { recovering = false; initialized = true; }
   }
-  return { preflight, start, list, recover, hasActiveJobs: () => !initialized || active || recovering || recoveryFailed };
+  return { preflight, start, scan, list, recover, hasActiveJobs: () => !initialized || active || scanning || recovering || recoveryFailed };
 }
 function createProbeAction(getEngine) {
   return {
@@ -183,4 +226,12 @@ function getDefault() {
   }
   return shared;
 }
-module.exports = { createGeyserProbe, createProbeAction, getDefault, removeContainer };
+// Same unattended system-task pattern as checkModpacks. Offset after the :00
+// scrape and :30 Paper updates; two serial probes bound each two-hour cycle.
+function registerSchedule(schedules, getEngine = getDefault) {
+  schedules.registerFunction('probeGeyserCompat', async () => getEngine().scan());
+  if (!schedules.readSchedules().systemTasks.some(task => task.command === 'probeGeyserCompat')) {
+    schedules.createSystemTask(null, 'Probe Geyser Compatibility', 'function', PROBE_CRON, 'probeGeyserCompat');
+  }
+}
+module.exports = { createGeyserProbe, createProbeAction, getDefault, removeContainer, registerSchedule };
