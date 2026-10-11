@@ -9,7 +9,9 @@
   import UploadWorld from "$lib/components/ui/UploadWorld.svelte";
   import SourceModal from "$lib/components/ui/SourceModal.svelte";
   import { SITE_URL } from "$lib/config";
-  import { Check, X, AlertCircle, AlertTriangle } from "lucide-svelte";
+  import { Check, X, HelpCircle, AlertCircle, AlertTriangle } from "lucide-svelte";
+
+  import { geyserStatus, type Status } from "$lib/components/ui/ReadinessList.svelte";
 
   import { alert } from "$lib/scripts/utils";
 
@@ -36,6 +38,8 @@
   let jarsApiUrl = ""; // full URL that was actually requested, for the debug modal
   let id = -1;
   let showGeyserBar = false;
+  let geyserCompatibility: Status = "unknown";
+  let geyserRequest = 0;
   const quickVersions = ["1.20.1", "1.18.2", "1.16.5", "1.12.2"];
   let quickVersion = quickVersions[0];
   const quickSoftwares = [
@@ -103,6 +107,7 @@
   $: latestVersion = getLatestVersionForSoftware(software, jarsList);
   $: showGeyserBar = software.split(" - ")[0] === "Paper" && version.split(" ")[0] === latestVersion;
   $: isPaper = software.split(" - ")[0] === "Paper";
+  $: if (browser) updateGeyserStatus(isPaper, version.split(" ")[0]);
   $: isModded = ["Forge", "NeoForge", "Fabric", "Quilt"].includes(
     software.split(" - ")[0]
   );
@@ -127,6 +132,15 @@
       return rawJarsResponse;
     }
   })();
+
+  async function updateGeyserStatus(paper: boolean, targetVersion: string) {
+    const request = ++geyserRequest;
+    geyserCompatibility = "unknown";
+    if (!paper) return;
+    const status = await geyserStatus("paper", targetVersion);
+    // A slower response for a previous selection must not change this chip.
+    if (request === geyserRequest) geyserCompatibility = status;
+  }
 
   function quickVersionsAvailable(softwareName, jars) {
     const CVS = softwareName.split(" - ")[0].toLowerCase();
@@ -791,12 +805,18 @@
 
           <div class="flex gap-2 mt-5">
             <div class="flex-[2] flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-base-200 border border-base-content/20 text-base-content/60 text-sm">
-              {#if showGeyserBar}
-                <Check size="15" class="shrink-0" />
+              {#if showGeyserBar && geyserCompatibility !== "ready"}
+                <span>{$t("newserver.geyserNotReady", { version: version.split(" ")[0] })}</span>
               {:else}
-                <X size="15" class="shrink-0" />
+                {#if isPaper && geyserCompatibility === "ready"}
+                  <Check size="15" class="shrink-0" />
+                {:else if isPaper && geyserCompatibility === "unknown"}
+                  <HelpCircle size="15" class="shrink-0" />
+                {:else}
+                  <X size="15" class="shrink-0" />
+                {/if}
+                <span>Geyser crossplay</span>
               {/if}
-              <span>Geyser crossplay</span>
             </div>
             <div class="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-base-200 border border-base-content/20 text-base-content/60 text-sm">
               {#if isPaper}
