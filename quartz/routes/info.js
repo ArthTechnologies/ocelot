@@ -634,7 +634,7 @@ router.post(`/billing/cancel`, async function (req, res) {
     return res.status(401).json({ msg: `Invalid credentials.` });
   }
 
-  const { subscriptionId } = req.body || {};
+  const { subscriptionId, reason } = req.body || {};
   if (!subscriptionId) {
     return res.status(400).json({ msg: "subscriptionId required" });
   }
@@ -650,6 +650,7 @@ router.post(`/billing/cancel`, async function (req, res) {
 
     const updated = await stripe.subscriptions.update(subscriptionId, {
       cancel_at_period_end: true,
+      ...(typeof reason === "string" ? { cancellation_details: { comment: reason } } : {}),
     });
     res.status(200).json({
       status: updated.status,

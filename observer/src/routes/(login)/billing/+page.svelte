@@ -181,6 +181,22 @@
   let cancelTarget: any = null;
   let cancelSubmitting = false;
   let cancelError = "";
+  const cancelReasons = [
+    { label: "Too expensive", icon: CreditCard },
+    { label: "Too many issues", icon: Wrench },
+    { label: "Taking a break", icon: Clock },
+    { label: "Bad/slow support", icon: MessagesSquare },
+    { label: "Missing features", icon: Zap },
+    { label: "Something else", icon: ClipboardList },
+  ];
+  let selectedCancelReasons: string[] = [];
+
+  function toggleCancelReason(reason: string) {
+    if (cancelSubmitting) return;
+    selectedCancelReasons = selectedCancelReasons.includes(reason)
+      ? selectedCancelReasons.filter(selected => selected !== reason)
+      : [...selectedCancelReasons, reason];
+  }
 
   function canCancel(subscription: any) {
     return (
@@ -193,6 +209,7 @@
 
   function openCancelModal(subscription: any) {
     cancelTarget = subscription;
+    selectedCancelReasons = [];
     cancelError = "";
     showCancelModal = true;
   }
@@ -201,11 +218,12 @@
     if (cancelSubmitting) return;
     showCancelModal = false;
     cancelTarget = null;
+    selectedCancelReasons = [];
     cancelError = "";
   }
 
   async function confirmCancel() {
-    if (!cancelTarget) return;
+    if (!cancelTarget || cancelSubmitting || selectedCancelReasons.length === 0) return;
     cancelSubmitting = true;
     cancelError = "";
 
@@ -217,7 +235,10 @@
           username: localStorage.getItem("accountEmail"),
           token: localStorage.getItem("token"),
         },
-        body: JSON.stringify({ subscriptionId: cancelTarget.id }),
+        body: JSON.stringify({
+          subscriptionId: cancelTarget.id,
+          reason: selectedCancelReasons.join(", "),
+        }),
       });
 
       const data = await response.json();
@@ -879,6 +900,28 @@
         </span>
       </div>
 
+      <fieldset class="cancel-reasons mt-4">
+        <legend class="text-sm font-semibold">Why are you cancelling?</legend>
+        <p class="muted text-xs mt-1">Select one or more reasons to continue.</p>
+        <div class="cancel-reason-grid mt-3">
+          {#each cancelReasons as reason}
+            <button
+              type="button"
+              class="cancel-reason-card"
+              aria-pressed={selectedCancelReasons.includes(reason.label)}
+              on:click={() => toggleCancelReason(reason.label)}
+              disabled={cancelSubmitting}
+            >
+              <svelte:component this={reason.icon} size="19" />
+              <span>{reason.label}</span>
+              {#if selectedCancelReasons.includes(reason.label)}
+                <CheckCircle2 size="14" class="cancel-reason-check" />
+              {/if}
+            </button>
+          {/each}
+        </div>
+      </fieldset>
+
       {#if cancelError}
         <div class="error-box mt-4">
           <XCircle size="15" class="shrink-0" />
@@ -890,7 +933,7 @@
         <button class="ghost-btn" on:click={closeCancelModal} disabled={cancelSubmitting}>
           Keep plan
         </button>
-        <button class="danger-btn" on:click={confirmCancel} disabled={cancelSubmitting}>
+        <button class="danger-btn" on:click={confirmCancel} disabled={cancelSubmitting || selectedCancelReasons.length === 0}>
           {#if cancelSubmitting}
             <Loader2 size="15" class="animate-spin" />
             Scheduling cancellation…
@@ -1349,6 +1392,52 @@
     background: rgba(239, 68, 68, 0.14);
     border-color: rgba(239, 68, 68, 0.45);
     color: #fca5a5;
+  }
+
+  .cancel-reasons {
+    border: 0;
+    padding: 0;
+    min-width: 0;
+  }
+  .cancel-reason-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+  .cancel-reason-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.5rem;
+    padding: 0.8rem;
+    border-radius: 0.7rem;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    background: rgba(15, 23, 42, 0.45);
+    color: var(--ink, #e9edf4);
+    text-align: left;
+    font-size: 0.8rem;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .cancel-reason-card:hover,
+  .cancel-reason-card[aria-pressed="true"] {
+    border-color: rgba(251, 146, 60, 0.65);
+    background: rgba(230, 72, 23, 0.12);
+  }
+  .cancel-reason-card:focus-visible {
+    outline: 2px solid #fb923c;
+    outline-offset: 2px;
+  }
+  .cancel-reason-card:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+  :global(.cancel-reason-check) {
+    position: absolute;
+    top: 0.7rem;
+    right: 0.7rem;
+    color: #fdba74;
   }
 
   .danger-btn {
