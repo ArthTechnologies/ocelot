@@ -63,7 +63,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
 }
 
 for (const status of ['active', 'trialing', 'past_due']) {
-  test(`cancellation schedules period end and preserves ${status} status`, async () => {
+  test(`cancellation without a reason schedules period end and preserves ${status} status`, async () => {
     const f = fixture(status);
     const response = await f.request();
     assert.equal(response.code, 200);
@@ -94,3 +94,16 @@ test('unauthorized, missing, unowned, and canceled subscriptions cannot be chang
   assert.equal((await ended.request()).code, 400);
   assert.equal(ended.updates.length, 0);
 });
+
+for (const reason of ['Too expensive', 'Too expensive, Too many issues, Taking a break']) {
+  test(`cancellation forwards the plain-text reason: ${reason}`, async () => {
+    const f = fixture();
+    const response = await f.request('POST /billing/cancel', { subscriptionId: 'sub_owned', reason });
+    assert.equal(response.code, 200);
+    assert.equal(response.data.cancel_at_period_end, true);
+    assert.equal(f.updates.length, 1);
+    assert.equal(f.updates[0].cancel_at_period_end, true);
+    assert.equal(f.updates[0].cancellation_details.comment, reason);
+    assert.equal(f.updates[0].cancellation_details.feedback, undefined);
+  });
+}
