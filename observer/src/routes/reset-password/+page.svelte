@@ -68,6 +68,12 @@
           if (!data.success) {
             if (data.reason.includes("Wrong last 4"))
               alert($t("alert.wrongLast4digits"));
+            else if (data.reason.includes("Wrong creation date"))
+              alert(
+                $t("alert.wrongCreationDate") +
+                  (5 - data.attempts) +
+                  $t("alert.attemptsLeft")
+              );
             else if (data.reason.includes("Too many attempts"))
               alert(
                 $t("alert.tooManyAttempts") +
@@ -118,10 +124,19 @@
           <label for="email " class="font-bold"
             >Date when you first subscribed (Look in your emails)</label
           >
-        <div class="flex gap-2 w-32 mt-1">
-            <input id="day" class="input input-bordered w-10" type="text" placeholder="1" />
-            <input id="month" class="input input-bordered w-12" type="text" placeholder="2"/>
-            <input id="year" class="input input-bordered w-20" type="text" placeholder="2030" />
+        <div class="flex gap-2 mt-1">
+          <div class="flex flex-col">
+            <label for="day" class="text-sm text-gray-500">Day</label>
+            <input id="day" class="input input-bordered w-16" type="text" placeholder="1" />
+          </div>
+          <div class="flex flex-col">
+            <label for="month" class="text-sm text-gray-500">Month</label>
+            <input id="month" class="input input-bordered w-16" type="text" placeholder="2"/>
+          </div>
+          <div class="flex flex-col">
+            <label for="year" class="text-sm text-gray-500">Year</label>
+            <input id="year" class="input input-bordered w-24" type="text" placeholder="2030" />
+          </div>
         </div>
         </div>
       {/if}
