@@ -312,6 +312,20 @@ function buildServer(sourceReq) {
   return server;
 }
 
+// Claude Duet only accepts API credentials on an allowlisted set of header
+// names, which doesn't include `username`/`token`. So /mcp (and only /mcp -
+// agent.js and every other route still read username/token) also accepts
+// x-client-id as the account and x-api-key as its token, copying them onto
+// the names agentAuth and the forwarded /agent calls already read. The
+// original headers keep working; when both are sent the x-* ones win.
+function mapDuetHeaders(req, res, next) {
+  const headers = req.headers || (req.headers = {});
+  if (headers["x-client-id"]) headers.username = headers["x-client-id"];
+  if (headers["x-api-key"]) headers.token = headers["x-api-key"];
+  next();
+}
+
+router.use(mapDuetHeaders);
 router.use(agentAuth);
 
 router.post("/", async (req, res) => {

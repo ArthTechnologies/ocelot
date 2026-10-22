@@ -97,6 +97,15 @@ and file transfers over the same SFTP session across three application workers;
 it does not launch a full Minecraft server. It requires Docker, `ssh-keygen`, and
 `sftp`, and removes its test containers afterward.
 
+### MCP connector headers
+
+`/mcp` accepts `x-client-id` (the admin account file stem, same value as
+`username`) and `x-api-key` (that account's token, same value as `token`) so
+connectors that only allow allowlisted header names, such as Claude Duet, can
+authenticate. They are mapped onto `username`/`token` inside `routes/mcp.js`
+only; `username`/`token` still work on `/mcp`, and `/agent` and every other
+route read only `username`/`token`.
+
 ### Read-only backup tools
 
 The node's `/mcp` and `/agent/catalog` expose `get_server_backups`,
