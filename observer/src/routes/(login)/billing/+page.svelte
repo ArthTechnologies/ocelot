@@ -176,6 +176,23 @@
     modalSubmitting = false;
   }
 
+  // ---- Stripe portal confirmation ----
+  let showPortalModal = false;
+
+  function openPortalModal(event) {
+    event.preventDefault();
+    showPortalModal = true;
+  }
+
+  function closePortalModal() {
+    showPortalModal = false;
+  }
+
+  function confirmPortal() {
+    showPortalModal = false;
+    window.open(`${customerPortalLink}?prefilled_email=${email}`, "_blank", "noopener,noreferrer");
+  }
+
   // ---- Cancel subscription ----
   let showCancelModal = false;
   let cancelTarget: any = null;
@@ -524,6 +541,7 @@
             rel="noopener noreferrer"
             href="{customerPortalLink}?prefilled_email={email}"
             class="ghost-btn"
+            on:click={openPortalModal}
           >
             <ExternalLink size="16" />
             {$t("button.manage")}
@@ -868,6 +886,26 @@
     </section>
   </div>
 </div>
+
+<!-- Stripe Portal Confirmation Modal -->
+{#if showPortalModal}
+  <div class="m-overlay">
+    <div class="m-backdrop" on:click={closePortalModal} aria-hidden="true"></div>
+    <div class="m-box m-box-sm" role="dialog" aria-modal="true">
+      <button class="m-close" on:click={closePortalModal}>
+        <X size="16" />
+      </button>
+      <h3 class="m-title">Are you sure?</h3>
+      <p class="muted text-sm mt-2">
+        We have quicker ways to cancel or modify plans on the page you're already on, only go to the stripe portal if you are experiencing a bug on this page
+      </p>
+      <div class="flex gap-2 mt-4">
+        <button id="portal-cancel" class="ghost-btn" on:click={closePortalModal}>Cancel</button>
+        <button id="portal-confirm" class="glow-cta" on:click={confirmPortal}>Continue to Stripe</button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <!-- Cancel Subscription Modal -->
 {#if showCancelModal && cancelTarget}
