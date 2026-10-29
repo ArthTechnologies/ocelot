@@ -46,7 +46,7 @@ export default {
     "pay.h.subscribed": "Looks like you're subscribed.",
     "pay.h": "You'll be charged $7 per month after a 7 day free trial.",
     "button.subscribe": "Subscribe",
-    "button.manage": "Manage Subscriptions",
+    "button.manage": "Stripe Portal",
     "newserver.l.worldgen": "Worldgen Mods",
     "newserver.t.worldgen":
       "Enabling a worldgen mod can add new biomes and enhance the look of your natural terrain. They aren't made by Arth or Mojang, so we can't guarentee it'll be completely stable.",
@@ -402,7 +402,7 @@ export default {
     "pay.h":
       "Se le cobrará $ 7 por mes después de una prueba gratuita de 7 días.",
     "button.subscribe": "Subscribir",
-    "button.manage": "Administrar suscripciones",
+    "button.manage": "Portal de Stripe",
     "newserver.l.worldgen": "Worldgen Mods",
     "newserver.t.worldgen":
       "Habilitar un mod worldgen puede agregar nuevos biomas y mejorar el aspecto de su terreno natural. No están hechos por Arth o Mojang, por lo que no podemos garantizar que sean completamente estables.",
