@@ -179,8 +179,7 @@
   // ---- Stripe portal confirmation ----
   let showPortalModal = false;
 
-  function openPortalModal(event) {
-    event.preventDefault();
+  function openPortalModal() {
     showPortalModal = true;
   }
 
@@ -535,17 +534,15 @@
 
       <div class="flex flex-wrap items-center gap-3">
         {#if customerPortalLink != ""}
-          <a
+          <button
             id="manage"
-            target="_blank"
-            rel="noopener noreferrer"
-            href="{customerPortalLink}?prefilled_email={email}"
+            type="button"
             class="ghost-btn"
             on:click={openPortalModal}
           >
             <ExternalLink size="16" />
             {$t("button.manage")}
-          </a>
+          </button>
         {/if}
         <a id="subscribe" href="/signup/subscribe" class="glow-cta" on:click={subscribe}>
           <CreditCard size="17" />

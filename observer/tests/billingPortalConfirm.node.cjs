@@ -28,9 +28,7 @@ function fixture() {
 
 test('clicking Stripe Portal shows the confirm modal and does not navigate', () => {
   const { page, opened } = fixture();
-  let prevented = false;
-  page.openPortalModal({ preventDefault() { prevented = true; } });
-  assert.ok(prevented);
+  page.openPortalModal();
   assert.equal(page.open(), true);
   assert.equal(opened.length, 0);
   const html = Modal.render({ showPortalModal: true, X: Icon }).html;
@@ -41,7 +39,7 @@ test('clicking Stripe Portal shows the confirm modal and does not navigate', () 
 
 test('canceling closes the modal without navigating', () => {
   const { page, opened } = fixture();
-  page.openPortalModal({ preventDefault() {} });
+  page.openPortalModal();
   page.closePortalModal();
   assert.equal(page.open(), false);
   assert.equal(opened.length, 0);
@@ -49,14 +47,17 @@ test('canceling closes the modal without navigating', () => {
 
 test('confirming opens the portal with prefilled email in a new tab, noopener', () => {
   const { page, opened } = fixture();
-  page.openPortalModal({ preventDefault() {} });
+  page.openPortalModal();
   page.confirmPortal();
   assert.equal(page.open(), false);
   assert.deepEqual(opened, [['https://billing.stripe.com/p/login/abc?prefilled_email=a@b.c', '_blank', 'noopener,noreferrer']]);
 });
 
-test('the Manage link is intercepted and uses the Stripe Portal label', () => {
-  assert.match(source, /id="manage"[\s\S]*?on:click=\{openPortalModal\}/);
+test('the Manage control is a button with no href, so no link can bypass the modal', () => {
+  const tag = source.match(/<(\w+)\s+id="manage"[^>]*>/);
+  assert.equal(tag[1], 'button');
+  assert.doesNotMatch(tag[0], /href/);
+  assert.match(tag[0], /on:click=\{openPortalModal\}/);
   const tr = fs.readFileSync(path.join(__dirname, '../src/lib/scripts/translations.ts'), 'utf8');
   assert.match(tr, /"button\.manage": "Stripe Portal"/);
   assert.match(tr, /"button\.manage": "Portal de Stripe"/);
