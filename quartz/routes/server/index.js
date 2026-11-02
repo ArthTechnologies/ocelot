@@ -3,6 +3,7 @@ const path = require("path");
 const router = express.Router();
 const files = require("../../scripts/files.js");
 const f = require("../../scripts/mc.js");
+const manualBridge = require("../../scripts/manualBridge.js");
 const multer = require("multer");
 const upload = multer({ dest: "assets/uploads/" });
 const readJSON = require("../../scripts/utils.js").readJSON;
@@ -472,6 +473,21 @@ router.get(`/:id/:modtype(plugins|datapacks|mods)`, function (req, res) {
           filename: file,
           date: fs.statSync(`${path}/${modtype}/${file}`).mtimeMs,
         });
+      } else if (
+        modtype == "plugins" &&
+        manualBridge.classify(file) &&
+        !fs.statSync(`${path}/${modtype}/${file}`).isDirectory()
+      ) {
+        // Stock-named Geyser/Floodgate: shown as a real plugin row so it can
+        // carry the "manually installed" warning and Fix button.
+        const info = manualBridge.classify(file);
+        mods.push({
+          platform: "manual",
+          id: info.product,
+          name: info.product === "geyser" ? "Geyser" : "Floodgate",
+          filename: file,
+          date: fs.statSync(`${path}/${modtype}/${file}`).mtimeMs,
+        });
       } else if (!fs.statSync(`${path}/${modtype}/${file}`).isDirectory()) {
         unknownMods.push({
           filename: file,
@@ -780,6 +796,42 @@ router.post(`/:id/manual-mods`, upload.array("files"), function (req, res) {
     });
   } else {
     saveAll();
+  }
+});
+
+// Turns a manually installed Geyser/Floodgate jar into the panel-managed copy
+// (cx_ name), which mc.js refreshes from assets/jars on every start.
+router.post(`/:id/fixManualBridge`, function (req, res) {
+  let email = req.headers.username;
+  let token = req.headers.token;
+  let account = readJSON("accounts/" + email + ".json");
+  if (!utils.hasAccess(token, account, req.params.id)) {
+    return res.status(401).json({ msg: `Invalid credentials.` });
+  }
+  const id = req.params.id;
+  const filename = req.query.filename;
+  if (!pathTraversal.isSafePathSegment(filename)) {
+    return res.status(400).json({ msg: "Invalid filename." });
+  }
+  if (f.getState(id) != "false") {
+    return res.status(409).json({ msg: "Stop the server before fixing this plugin." });
+  }
+  const server = readJSON("servers/" + id + "/server.json");
+  const pluginsDir = `servers/${id}${server.software == "quilt" ? "/server" : ""}/plugins`;
+  // the page strips ".disabled" from names it displays
+  const file = [filename, filename + ".disabled"].find(
+    (name) => manualBridge.classify(name) && fs.existsSync(`${pluginsDir}/${name}`)
+  );
+  if (!file) {
+    return res.status(404).json({ msg: "Manually installed Geyser or Floodgate jar not found." });
+  }
+  try {
+    const result = manualBridge.convert(pluginsDir, file, "assets/jars");
+    if (result.error) return res.status(409).json({ msg: result.error });
+    res.status(200).json({ msg: "Success. Now managed by the panel.", filename: result.filename });
+  } catch (err) {
+    console.log(err);
+    res.status(500).json({ msg: "Could not replace the plugin." });
   }
 });
 
