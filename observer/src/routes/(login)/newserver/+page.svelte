@@ -245,8 +245,8 @@
     if (params.get("fromSubscription") === "true") {
       const referrer = localStorage.getItem("referrer") || "unknown";
 
-      // If we already know the referrer, send analytics directly
-      if (referrer && referrer !== "unknown") {
+      // Google may be the last step after a customer heard about us elsewhere.
+      if (referrer !== "unknown" && referrer.toLowerCase() !== "google") {
         const campaign = localStorage.getItem("campaign_name") || "unknown";
         fetch(`${SITE_URL}/api/analytics/payment`, {
           method: "POST",
@@ -254,7 +254,7 @@
           body: JSON.stringify({ referrer, campaign }),
         }).catch((err) => console.error("Analytics error:", err));
       } else {
-        // If no referrer known, ask the user
+        // Ask when the referrer is unknown or Google.
         showSourceModal = true;
       }
     }
