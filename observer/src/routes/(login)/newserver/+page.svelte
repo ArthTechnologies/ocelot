@@ -251,7 +251,7 @@
         fetch(`${SITE_URL}/api/analytics/payment`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ referrer, campaign }),
+          body: JSON.stringify({ referrer, campaign, billingEmail: localStorage.getItem("email"), accountId: localStorage.getItem("accountId") }),
         }).catch((err) => console.error("Analytics error:", err));
       } else {
         // Ask when the referrer is unknown or Google.
@@ -389,7 +389,7 @@
     fetch(`${SITE_URL}/api/analytics/payment`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ referrer, campaign }),
+      body: JSON.stringify({ referrer, campaign, billingEmail: localStorage.getItem("email"), accountId: localStorage.getItem("accountId") }),
     }).catch((err) => console.error("Analytics error:", err));
 
     // Close the modal and allow normal flow
