@@ -22,7 +22,7 @@
         fetch(`${SITE_URL}/api/analytics/payment`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ referrer, campaign }),
+          body: JSON.stringify({ referrer, campaign, billingEmail: localStorage.getItem("email"), accountId: localStorage.getItem("accountId") }),
         }).catch(() => {});
 
         // Redirect only after claim + analytics are fired
