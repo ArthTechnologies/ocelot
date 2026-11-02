@@ -3,7 +3,7 @@
   import { lrurl } from "$lib/scripts/req";
   import { browser } from "$app/environment";
   import { t } from "$lib/scripts/i18n";
-  import { BoxIcon, ChevronDown, ChevronUp, Clock, ExternalLink, InfoIcon, Send, Trash, Trash2 } from "lucide-svelte";
+  import { AlertTriangle, BoxIcon, ChevronDown, ChevronUp, Clock, ExternalLink, InfoIcon, Send, Trash, Trash2 } from "lucide-svelte";
   import ChooseVersion from "./ChooseVersion.svelte";
   import ChooseModVersion from "./ChooseModVersion.svelte";
   import TranslateableText from "./TranslateableText.svelte";
@@ -41,7 +41,10 @@
   $: isVoicechat = modtype === "plugin" && (lowerName.includes("voice chat") || lowerFile.includes("voicechat") || lowerFile.includes("voice-chat"));
   $: isChunky = modtype === "plugin" && (lowerName.includes("chunky") || lowerFile.includes("chunky"));
   $: isDiscordsrv = modtype === "plugin" && (lowerName.includes("discordsrv") || lowerFile.includes("discordsrv"));
-  $: hasSpecial = isDynmap || isBluemap || isVoicechat || isChunky || isDiscordsrv;
+  // Stock Geyser/Floodgate jars dropped in by hand: the backend marks them platform "manual".
+  $: isManualBridge = modtype === "plugin" && platform === "manual" && (lowerName.includes("geyser") || lowerName.includes("floodgate") || lowerFile.includes("geyser") || lowerFile.includes("floodgate"));
+  $: manualBridgeName = lowerName.includes("floodgate") || lowerFile.includes("floodgate") ? "Floodgate" : "Geyser";
+  $: hasSpecial = isDynmap || isBluemap || isVoicechat || isChunky || isDiscordsrv || isManualBridge;
 
   function dynmapRender() {
     writeTerminal(parseInt(serverId), "dynmap fullrender world");
@@ -150,6 +153,29 @@
     } else {
       showInfo = true;
     }
+  }
+
+  function fixManualBridge() {
+    let baseurl = apiurl;
+    if (usingOcelot) baseurl = getServerNode(id);
+    fetch(baseurl + "server/" + serverId + "/fixManualBridge?filename=" + encodeURIComponent(filename), {
+      method: "POST",
+      headers: {
+        token: localStorage.getItem("token"),
+        username: localStorage.getItem("accountEmail"),
+      },
+    })
+      .then((response) => response.json().then((data) => ({ ok: response.ok, data })))
+      .then(({ ok, data }) => {
+        if (ok) {
+          filename = data.filename;
+          platform = "cx";
+          alert(manualBridgeName + " is now managed by the panel and will update automatically", "success");
+        } else {
+          alert(data.msg || "Could not fix this plugin", "error");
+        }
+      })
+      .catch(() => alert("Could not fix this plugin", "error"));
   }
 
   function toggleDisable() {
@@ -320,6 +346,16 @@
           <ExternalLink size="18" class="ml-1" /></button
         >
       </a>
+    </div>
+  {/if}
+
+  {#if isManualBridge}
+    <div class="bg-base-100 rounded-b-lg p-2 flex items-center gap-2">
+      <AlertTriangle size={16} class="text-orange-400 shrink-0" />
+      <p class="text-xs text-gray-300 flex-1">
+        This version of {manualBridgeName} is manually installed and will not automatically update. To change this, press the Fix button.
+      </p>
+      <button class="btn btn-neutral btn-sm ml-auto self-end" on:click={fixManualBridge}>Fix</button>
     </div>
   {/if}
 

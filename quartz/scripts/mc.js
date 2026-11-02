@@ -10,6 +10,7 @@ const config = require("./utils.js").getConfig();
 const utils = require("./utils.js");
 const security = require("./security/rce.js");
 const commands = require("./commands.js");
+const manualBridge = require("./manualBridge.js");
 
 // Modpack/mod archive downloads use a URL the customer effectively chooses
 // (a CurseForge/Modrinth version's file link, or a hand-typed modpackURL).
@@ -243,7 +244,12 @@ function checkServer(id) {
   }
   let server = readJSON("servers/" + id + "/server.json");
   //detect if geyser is installed, add to specialPlugins
-  if (fs.existsSync(`servers/${id}/plugins/cx_geyser-spigot_Geyser.jar`)) {
+  //(a manually installed stock jar counts too - the Bedrock address should
+  //show either way; only the cx_ copy is auto-updated)
+  if (
+    fs.existsSync(`servers/${id}/plugins/cx_geyser-spigot_Geyser.jar`) ||
+    manualBridge.findManual(`servers/${id}/plugins`).some((entry) => entry.product === "geyser" && !entry.disabled)
+  ) {
     server.specialPlugins.push("geyser");
   }
   return {
