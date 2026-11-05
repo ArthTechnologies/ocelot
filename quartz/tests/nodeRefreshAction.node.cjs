@@ -154,6 +154,7 @@ test('node refresh is discovered as an approval-only action and uses shared audi
     if (name === './nodeRefreshAction.js') return { createRefreshAction: () => f.action };
     if (name === './serverVersionAction.js') return { createVersionAction: () => ({}) };
     if (name === './serverStopAction.js') return { createStopAction: () => ({}) };
+    if (name === './staleStartKillAction.js') return { createStaleStartKillAction: () => ({}) };
     if (name === './voiceChatPortAction.js') return { createVoicePortAction: () => ({}) };
     if (name === './geyserProbe.js') return require('../scripts/geyserProbe.js');
     if (name === './staffCloneAction.js') return { createCloneAction: () => ({}) };
