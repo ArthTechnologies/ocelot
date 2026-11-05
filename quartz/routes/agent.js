@@ -1530,6 +1530,20 @@ router.get("/modpack/checkOne/progress", (req, res) => {
 // Infrastructure
 // ---------------------------------------------------------------------------
 
+// UI: "Node > Survey Port Usage" - bounded read-only port evidence.
+router.get("/node/port-survey", async (req, res) => {
+  try {
+    let checkerSlots = null;
+    try { checkerSlots = require("../scripts/modpackChecker.js").checkServerIds(); } catch { /* report unknown */ }
+    const report = await require("../scripts/portSurvey.js").survey({
+      config, getState: mc.peekState, checkerSlots, offset: req.query.offset, limit: req.query.limit,
+    });
+    res.json(report);
+  } catch {
+    res.status(500).json({ error: "port_survey_failed", partial: true });
+  }
+});
+
 // GET /agent/node/capacity
 // UI: "Node > Get Capacity" - max vs. current server count on this node.
 // Source: assets/data.json, refreshed against a live count of the servers/

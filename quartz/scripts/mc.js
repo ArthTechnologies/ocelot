@@ -147,6 +147,11 @@ function getState(id) {
   return states[id];
 }
 
+// Diagnostics must not initialize an unknown server as stopped.
+function peekState(id) {
+  return states[id] === undefined ? null : states[id];
+}
+
 // How the server process's OS-level process last exited - code/signal off
 // Node's child_process "exit" event, keyed by server id. A process that dies
 // with signal SIGKILL (or the docker convention of exit code 137, i.e.
@@ -3483,6 +3488,7 @@ module.exports = {
   stopAsync,
   proxiesToggle,
   getState,
+  peekState,
   waitForBootOutcome,
   downloadModpack,
   killAsync,

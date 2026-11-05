@@ -482,6 +482,17 @@ const TOOLS = [
   // Infrastructure
   // -------------------------------------------------------------------------
   {
+    id: "node-port-survey",
+    name: "get_node_port_survey",
+    title: "Node > Survey Port Usage",
+    description: "Read-only bounded node survey of configured service ports, expected launch mappings, Docker-published ports and host network-namespace sockets. A published port does not prove an active service. Reports partial visibility, protocol-specific potential overlaps, and pagination; cross-page and unobserved allocations need separate review.",
+    route: "/node/port-survey",
+    inputSchema: { type: "object", properties: {
+      offset: { type: "integer", minimum: 0, description: "Server-page offset (default 0)." },
+      limit: { type: "integer", minimum: 1, maximum: 50, description: "Maximum servers per page (default 25)." },
+    } },
+  },
+  {
     id: "node-capacity",
     name: "get_node_capacity",
     title: "Node > Get Capacity",
