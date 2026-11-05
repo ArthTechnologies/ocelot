@@ -8,6 +8,7 @@ const MARKER = '.geyser-probe';
 const SCAN_CURSOR = 'logs/geyserProbeScan.json';
 const MAX_PROBES_PER_CYCLE = 2;
 const PROBE_CRON = '45 */2 * * *';
+const RECOVERY_RETRY_MS = 60 * 1000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function docker(args) {
@@ -15,29 +16,41 @@ function docker(args) {
     { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024 },
     (error, stdout, stderr) => {
       if (error && /No such (object|container)/i.test(stderr || '')) return resolve(null);
-      if (error) return reject(new Error('Probe container cleanup failed; check Docker and retry recovery.'));
+      if (error) return reject(new Error(`Docker ${args[0]} failed: ${String(stderr || error.message).trim().slice(0, 500)}`));
       resolve(stdout.trim());
     }));
 }
 
 // Check the mount as well as the name: never delete a foreign container even
 // if an operator has used the reserved name for something else.
-async function removeContainer(id, runDocker = docker) {
+async function removeContainer(id, runDocker = docker, stillOwned = () => true) {
   const name = `quartz-geyser-probe-${id}`;
   const raw = await runDocker(['inspect', name]);
   if (raw === null) return;
   const info = JSON.parse(raw)[0];
-  if (!info || !info.Mounts || !info.Mounts.some(m =>
+  if (!info || !/^[a-f0-9]{12,64}$/.test(info.Id || '') || !info.Mounts || !info.Mounts.some(m =>
     m.Source === path.resolve('servers', String(id)) && m.Destination === '/server')) {
-    throw new Error('Reserved probe container has a foreign mount; left untouched.');
+    throw new Error('Reserved probe container has an invalid identity or foreign mount; left untouched.');
   }
-  await runDocker(['stop', '--time', '10', name]);
-  await runDocker(['rm', '-f', name]);
+  // Use the inspected immutable ID, not a name that could be reassigned while
+  // stop is in progress. A failed graceful stop must not skip force removal.
+  if (!stillOwned()) throw new Error('Probe slot ownership changed; container left untouched.');
+  let stopError;
+  try { await runDocker(['stop', '--time', '10', info.Id]); }
+  catch (error) { stopError = error; }
+  if (!stillOwned()) throw new Error('Probe slot ownership changed; container left untouched.');
+  try { await runDocker(['rm', '-f', info.Id]); }
+  catch (error) {
+    throw new Error(`Force removal failed: ${error.message}${stopError ? `; graceful stop also failed: ${stopError.message}` : ''}`);
+  }
+  if (await runDocker(['inspect', info.Id]) !== null) {
+    throw new Error('Probe container still exists after force removal.');
+  }
 }
 
 function createGeyserProbe(deps) {
   const { slots, compat, bootCheck, getConfig, getState } = deps;
-  const remove = deps.removeContainer || removeContainer;
+  const remove = deps.removeContainer || ((id, stillOwned) => removeContainer(id, docker, stillOwned));
   const pause = deps.sleep || sleep;
   let initialized = !deps.recoveryRequired;
   let active = false;
@@ -45,6 +58,20 @@ function createGeyserProbe(deps) {
   let recovering = false;
   let recoveryFailed = false;
   const inFlight = new Set();
+  let retryScheduled = false;
+  const schedule = deps.scheduleRecovery || ((fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    timer.unref();
+  });
+  function scheduleRetry() {
+    if (retryScheduled) return;
+    retryScheduled = true;
+    schedule(() => {
+      retryScheduled = false;
+      // recover() reschedules itself if cleanup still cannot be verified.
+      void recover();
+    }, RECOVERY_RETRY_MS);
+  }
   function list() {
     try { const records = JSON.parse(fs.readFileSync(RECORDS, 'utf8')); return Array.isArray(records) ? records : []; }
     catch (_) { return []; }
@@ -87,7 +114,7 @@ function createGeyserProbe(deps) {
   }
   async function cleanup(id, jobId) {
     if (!owns(id, jobId)) throw new Error('Probe slot ownership changed; files and container left untouched.');
-    await remove(id);
+    await remove(id, () => owns(id, jobId));
     if (!owns(id, jobId)) throw new Error('Probe slot ownership changed during cleanup; files left untouched.');
     fs.rmSync(`servers/${id}`, { recursive: true });
   }
@@ -109,7 +136,7 @@ function createGeyserProbe(deps) {
       catch (error) { job.error = error.message; recoveryFailed = true; }
       job.status = job.cleanedUp ? 'done' : 'cleanup_failed';
       job.finishedAt = Date.now();
-      try { save(job); } finally { active = false; inFlight.delete(job.serverId); }
+      try { save(job); } finally { active = false; inFlight.delete(job.serverId); if (recoveryFailed) scheduleRetry(); }
     }
   }
   function start(args) {
@@ -135,7 +162,7 @@ function createGeyserProbe(deps) {
     }
     active = true;
     inFlight.add(id);
-    job.completion = run({ ...job }).catch(() => { recoveryFailed = true; active = false; });
+    job.completion = run({ ...job }).catch(() => { recoveryFailed = true; active = false; scheduleRetry(); });
     return { ok: true, job };
   }
   async function scan() {
@@ -178,7 +205,7 @@ function createGeyserProbe(deps) {
     } finally { scanning = false; }
   }
   async function recover() {
-    if (recovering || active) return;
+    if (recovering || active) { if (recoveryFailed) scheduleRetry(); return; }
     recovering = true;
     recoveryFailed = false;
     try {
@@ -188,23 +215,31 @@ function createGeyserProbe(deps) {
         // No marker means this feature has no authority to delete the folder.
         if (!fs.existsSync(`${root}/${MARKER}`)) continue;
         const jobId = fs.readFileSync(`${root}/${MARKER}`, 'utf8');
-        if (!/^geyser_\d+_\d+$/.test(jobId) || !owns(id, jobId)) continue;
+        if (!new RegExp(`^geyser_${id}_\\d+$`).test(jobId) || !owns(id, jobId)) {
+          recoveryFailed = true;
+          const record = list().find(item => String(item.serverId) === id && !item.cleanedUp);
+          if (record) { record.status = 'cleanup_failed'; record.error = 'Probe slot ownership changed; files and container left untouched.'; save(record); }
+          continue;
+        }
         const job = list().find(record => record.jobId === jobId) || { jobId, serverId: id };
-        try { await cleanup(id, jobId); job.cleanedUp = true; job.status = 'interrupted'; }
+        try { await cleanup(id, jobId); job.cleanedUp = true; job.status = 'interrupted'; delete job.error; }
         catch (error) { recoveryFailed = true; job.status = 'cleanup_failed'; job.error = error.message; }
         job.finishedAt = Date.now();
         save(job);
       }
-    } catch (_) {
+      // A previously failed job with a missing marker cannot be proven safe.
+      if (list().some(job => ['running', 'cleanup_failed'].includes(job.status) && !job.cleanedUp)) recoveryFailed = true;
+    } catch (error) {
       recoveryFailed = true;
-    } finally { recovering = false; initialized = true; }
+      console.error('[geyserProbe] Cleanup recovery failed:', error.message);
+    } finally { recovering = false; initialized = true; if (recoveryFailed) scheduleRetry(); }
   }
   return { preflight, start, scan, list, recover, hasActiveJobs: () => !initialized || active || scanning || recovering || recoveryFailed };
 }
 function createProbeAction(getEngine) {
   return {
     title: 'Probe an unobserved Geyser combination',
-    description: 'Approval required. Boots a fresh Paper or Spigot server with the installed Geyser build in an isolated staff slot, without customer accounts or billing. Only combos with unknown compatibility and cached jars can be probed. One probe at a time, 2 GB RAM and 2 CPU cores, up to ten minutes plus 30 seconds for Geyser. Console observations record compatibility; a crash or timeout alone stays unknown. Container and files are removed on completion; interrupted jobs are cleaned up on Quartz startup. Poll get_geyser_compat.probes for outcome and cleanedUp. Cleanup failures retain the marked slot and block further probes/code refresh until recovery succeeds.',
+    description: 'Approval required. Boots a fresh Paper or Spigot server with the installed Geyser build in an isolated staff slot, without customer accounts or billing. Only combos with unknown compatibility and cached jars can be probed. One probe at a time, 2 GB RAM and 2 CPU cores, up to ten minutes plus 30 seconds for Geyser. Console observations record compatibility; a crash or timeout alone stays unknown. Container and files are removed on completion; interrupted jobs are cleaned up on Quartz startup and failed cleanup is retried while Quartz runs. Poll get_geyser_compat.probes for outcome and cleanedUp. Cleanup failures retain the marked slot and block further probes/code refresh until recovery succeeds.',
     params: { software: 'paper or spigot', version: 'Cached numeric Minecraft version, e.g. 26.3' },
     preflight: args => getEngine().preflight(args),
     execute(args) {
