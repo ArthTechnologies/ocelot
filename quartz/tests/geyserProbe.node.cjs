@@ -6,6 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createGeyserCompat } = require('../scripts/geyserCompat');
 const { createGeyserProbe, createProbeAction, removeContainer, registerSchedule } = require('../scripts/geyserProbe');
+const { createRefreshAction } = require('../scripts/nodeRefreshAction');
 const { createStaffClone } = require('../scripts/staffClone');
 const isolated = require('../scripts/staffCloneSlots');
 const bootSource = fs.readFileSync(path.join(__dirname, '../scripts/bootCheck.js'), 'utf8');
@@ -29,7 +30,7 @@ function fixture(options = {}) {
   const bootCheck = sandbox.module.exports;
   const engine = createGeyserProbe({ slots, compat, bootCheck, getConfig: () => config, getState: () => 'false',
     removeContainer: async id => { if (options.cleanupFail) throw new Error('Docker unavailable'); removed.push(id); },
-    sleep: async () => {}, statfs: () => ({ bavail: 10e9, bsize: 1 }) });
+    scheduleRecovery: options.scheduleRecovery, sleep: async () => {}, statfs: () => ({ bavail: 10e9, bsize: 1 }) });
   return { engine, compat, boots, removed, slots, config };
 }
 function temp(fn) {
@@ -106,14 +107,34 @@ test('restart recovery removes only marked probe slots and preserves foreign fol
   assert.equal(second.engine.list()[0].status, 'interrupted');
   assert.equal(second.engine.list()[0].cleanedUp, true);
 }));
-test('named container cleanup checks the server mount before stop and remove', temp(async () => {
-  const calls = [];
+test('container cleanup forces removal after stop failure and verifies absence', temp(async () => {
+  const calls = [], id = 'a'.repeat(64);
   await removeContainer('51000', async argv => {
     calls.push(argv);
-    return argv[0] === 'inspect' ? JSON.stringify([{ Mounts: [{ Source: path.resolve('servers/51000'), Destination: '/server' }] }]) : '';
+    if (argv[0] === 'inspect') return calls.length === 1 ? JSON.stringify([{ Id: id, Mounts: [{ Source: path.resolve('servers/51000'), Destination: '/server' }] }]) : null;
+    if (argv[0] === 'stop') throw new Error('stop timed out');
+    return '';
   });
-  assert.deepEqual(calls.map(c => c[0]), ['inspect', 'stop', 'rm']);
-  await assert.rejects(removeContainer('51000', async () => JSON.stringify([{ Mounts: [{ Source: '/foreign', Destination: '/server' }] }])), /foreign mount/);
+  assert.deepEqual(calls.map(c => c[0]), ['inspect', 'stop', 'rm', 'inspect']);
+  assert.equal(calls[2][2], id);
+}));
+test('foreign mounts and changed ownership are never force removed', temp(async () => {
+  const id = 'b'.repeat(64), calls = [];
+  await assert.rejects(removeContainer('51000', async argv => { calls.push(argv); return JSON.stringify([{ Id: id, Mounts: [{ Source: '/foreign', Destination: '/server' }] }]); }), /foreign mount/);
+  assert.equal(calls.length, 1);
+  let owned = true;
+  await assert.rejects(removeContainer('51000', async argv => {
+    if (argv[0] === 'inspect') return JSON.stringify([{ Id: id, Mounts: [{ Source: path.resolve('servers/51000'), Destination: '/server' }] }]);
+    owned = false; throw new Error('stop failed');
+  }, () => owned), /ownership changed/);
+}));
+test('force failure and unverified removal retain useful errors', temp(async () => {
+  const id = 'c'.repeat(64), info = JSON.stringify([{ Id: id, Mounts: [{ Source: path.resolve('servers/51000'), Destination: '/server' }] }]);
+  await assert.rejects(removeContainer('51000', async argv => {
+    if (argv[0] === 'inspect') return info;
+    throw new Error(argv[0] === 'stop' ? 'stop failed' : 'remove denied');
+  }), /remove denied.*stop failed/);
+  await assert.rejects(removeContainer('51000', async argv => argv[0] === 'inspect' ? info : ''), /still exists/);
 }));
 test('probe action requires approval and reports background progress', temp(async () => {
   const { engine } = fixture({ outcome: 'timed_out' });
@@ -211,4 +232,42 @@ test('automatic scans skip completed verdicts and cannot bypass resource preflig
   assert.equal((await engine.scan()).started, 0);
   assert.equal(boots.length, 0);
   assert.deepEqual(fs.readdirSync('servers'), []);
+}));
+
+test('failed cleanup is retried in the same process and unblocks refresh only after success', temp(async () => {
+  const pending = [], options = { cleanupFail: true, outcome: 'timed_out', scheduleRecovery: fn => pending.push(fn) };
+  const { engine } = fixture(options);
+  const result = engine.start(args); await result.job.completion;
+  assert.equal(engine.hasActiveJobs(), true);
+  const runtime = { mc: {}, ftp: {}, config: {}, geyserProbe: engine, backups: { getProgressSummary: () => ({ cycle: { running: false }, servers: [] }) }, modpackChecker: { isRunning: () => false }, scraper: { isRunning: () => false } };
+  const refresh = createRefreshAction({ getRuntime: () => runtime, refresh: { load: () => null, preflight() {} }, git: async args => args[0] === 'status' ? '' : args[0] === 'rev-list' ? '0' : 'main' });
+  assert.equal((await refresh.preflight()).ok, false);
+  assert.equal(pending.length, 1);
+  pending.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(engine.hasActiveJobs(), true);
+  assert.equal(pending.length, 1);
+  options.cleanupFail = false;
+  pending.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(engine.hasActiveJobs(), false);
+  assert.equal((await refresh.preflight()).ok, true);
+  assert.equal(engine.list()[0].cleanedUp, true);
+  assert.equal(engine.list()[0].error, undefined);
+  assert.equal(fs.existsSync(`servers/${result.job.serverId}`), false);
+}));
+test('changed or missing ownership evidence keeps recovery and refresh blocked', temp(async () => {
+  const pending = [], options = { cleanupFail: true, outcome: 'timed_out', scheduleRecovery: fn => pending.push(fn) };
+  const { engine, removed } = fixture(options);
+  const result = engine.start(args); await result.job.completion;
+  fs.writeFileSync(`servers/${result.job.serverId}/.geyser-probe`, 'foreign');
+  options.cleanupFail = false;
+  await engine.recover();
+  assert.equal(engine.hasActiveJobs(), true);
+  assert.equal(removed.length, 0);
+  assert.match(engine.list()[0].error, /ownership changed/);
+  fs.unlinkSync(`servers/${result.job.serverId}/.geyser-probe`);
+  await engine.recover();
+  assert.equal(engine.hasActiveJobs(), true);
+  assert.equal(removed.length, 0);
 }));
