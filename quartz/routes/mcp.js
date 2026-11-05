@@ -36,7 +36,7 @@ const pkg = require("../package.json");
 // credentials prove who is asking, not that writes are safe to grant remotely.
 //
 // The exception is a verb scripts/agentActions.js marks lowRisk (currently
-// server.start as start_server and server.clone as clone_server). Those become tools that call
+// server.start, server.clone and server.killStaleStarting). Those become tools that call
 // agentActions.runAction() - the same preflight, refusal and ACTION audit line
 // POST /agent/actions/:verb/run goes through - with no vega approval in front.
 
@@ -247,10 +247,8 @@ function buildServer(sourceReq) {
         "Read-only access to this Arth Panel (Quartz) node: customer accounts and their Stripe subscriptions, " +
         "Minecraft server state, console output, config, on-disk files and logs, modpack install progress, node " +
         "capacity, world backup inventory/contents/progress and FTP status. Built for answering support questions - why a server won't start, whether a " +
-        "customer is paying, what is actually on disk. Nothing here can change the panel except start_server, " +
-        "which starts a stopped server and refuses if it is already running, and clone_server, which copies a " +
-        "customer server's data into an isolated staff slot (read-only on the source; the clone stays stopped - " +
-        "poll get_clone_progress, list them with list_server_clones). Account lookups accept " +
+        "customer is paying, what is actually on disk. Direct writes include starting a stopped server, " +
+        "cloning a server into a staff slot, and killing an eligible stale starting server. Account lookups accept " +
         "an email, an internal account id, or an account file stem; note that subscriptions and server ownership " +
         "resolve across every account sharing a billing email, so check get_linked_accounts before concluding a " +
         "customer doesn't own or pay for something.",
@@ -270,7 +268,7 @@ function buildServer(sourceReq) {
         title: tool.title,
         description: tool.description,
         inputSchema: tool.inputSchema,
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: tool.idempotent, openWorldHint: false },
+        annotations: { readOnlyHint: false, destructiveHint: tool.verb === "server.killStaleStarting", idempotentHint: tool.idempotent, openWorldHint: false },
       }))
     ),
   }));

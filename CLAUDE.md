@@ -877,3 +877,7 @@ For a first installation, the config may not exist until the mod has already rea
 Both repair actions remain approval-only in `/agent/actions`; neither is exposed as a direct low-risk MCP tool. **Deployment alone does not unblock Ops when Vega's approval/proposal tools are unavailable.** That approval integration is owned outside this repository and must be enabled/repaired separately, or an authorized human must perform the repair in the panel. Do not bypass it by marking these actions low-risk. This change adds no Docker inspection, UDP probes or player connectivity tests.
 
 Focused regression check: `node --test quartz/tests/voiceChat.node.cjs` from the repository root.
+
+### Direct stale-start kill
+
+`server.killStaleStarting` / MCP `kill_stale_starting_server` uses the ordinary panel kill only if state is `starting`, the single running container on its port and a readable regular latest log are more than 24 hours old, no newer rotated log exists, the container socket tables show no game-port listener, and a local status probe sees a refused, reset or closed connection. Missing or uncertain evidence and responsive or timed-out probes refuse. Checks run again immediately before kill. Docker port proxies may accept a connection without a Minecraft listener, so a closed/reset connection is treated as nonresponsive. A quiet or temporarily unavailable live process can still be interrupted; manual judgment remains appropriate. Quilt logs are read from its server subdirectory. The action reports that kill was requested, not that it succeeded.

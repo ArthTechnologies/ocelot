@@ -33,7 +33,9 @@ const bootCheck = require("./bootCheck.js");
 //      stopping or restarting one (players get disconnected) does not.
 //      server.clone is the second such verb, by the panel owner's explicit
 //      decision: it only reads the source and writes only into a reserved
-//      staff slot nothing else can occupy.
+//      staff slot nothing else can occupy. server.killStaleStarting is a
+//      separately requested exception with strict stale-state and listener checks;
+//      it can still interrupt an unresponsive process.
 //
 // Verbs are deliberately narrow and reversible-ish. Deleting a server,
 // deleting a backup, or anything that destroys customer data on one HTTP call
@@ -137,6 +139,8 @@ const ACTIONS = {
       });
     },
   },
+
+  "server.killStaleStarting": require("./staleStartKillAction.js").createStaleStartKillAction(mc),
 
   "server.start": {
     title: "Start a server",
