@@ -46,6 +46,7 @@ test('Docker inspection keeps only mount-associated port bindings and reports fa
  const run=async args=>args[0]==='ps'?id+'\n':JSON.stringify([{Source:source,Destination:'/server'},{Source:'/secret/NEVER_EXPOSE',Destination:'/unrelated'}])+'\t'+JSON.stringify({'10100/tcp':[{HostIp:'0.0.0.0',HostPort:'10100'}],'10133/udp':[{HostIp:'::',HostPort:'10133'}]})+'\n';
  const found=await survey.dockerEvidence(path.resolve('servers'),run); assert.equal(found.status,'ok'); assert.equal(found.mappings.length,2); assert.equal(found.mappings[0].serverId,'100'); assert.equal(found.mappings[1].protocol,'udp'); assert.doesNotMatch(JSON.stringify(found),/NEVER_EXPOSE/);
  assert.equal((await survey.dockerEvidence(path.resolve('servers'),async()=>null)).status,'unavailable');
+ assert.equal((await survey.dockerEvidence(path.resolve('servers'),async()=> 'unexpected-output')).status,'partial');
 }));
 test('distinguishes structural and Docker overlaps by TCP and UDP',()=>fixture(async()=>{
  setup(); const r=await survey.survey(args());
@@ -54,6 +55,7 @@ test('distinguishes structural and Docker overlaps by TCP and UDP',()=>fixture(a
  assert(r.structuralOverlaps.items.some(x=>x.protocol==='tcp'&&x.port===10199&&x.claims.some(c=>c.service==='sftp')));
  assert(r.configuredOverlaps.items.some(x=>x.protocol==='tcp'&&x.port===10166&&x.claims.some(c=>c.service==='dynmap')&&x.claims.some(c=>c.service==='bluemap')));
  assert(!r.publishedOverlaps.items.some(x=>x.protocol==='tcp'&&x.port===10133)); assert(r.publishedOverlaps.items.some(x=>x.protocol==='udp'&&x.port===10133));
+ const many=survey.conflicts(Array.from({length:21},(_,id)=>({serverId:String(id),protocol:'tcp',port:1234})),'potential'); assert.equal(many.truncated,true); assert.equal(many.items[0].claims.length,20);
 }));
 test('reports ambiguous, missing, malformed, unsafe and partial data without guessing',()=>fixture(async()=>{
  setup(); write('servers/100/server.properties','server-port=10100\nserver-port=12345\n'); fs.unlinkSync('servers/133/server.json'); write('servers/166/server.json','{bad');

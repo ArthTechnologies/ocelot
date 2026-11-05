@@ -56,12 +56,14 @@ function docker(args) {
 async function dockerEvidence(serversPath, runDocker=docker) {
   const list = await runDocker(['ps','-q','--no-trunc']);
   if (list === null) return {status:'unavailable', mappings:[], truncated:false};
-  const ids = list.trim().split(/\s+/).filter(x => /^[a-f0-9]{12,64}$/.test(x));
-  const subset = ids.slice(0, MAX_DOCKER); if (!subset.length) return {status:'ok',mappings:[],truncated:false};
+  const rawIds = list.trim() ? list.trim().split(/\s+/) : [];
+  const ids = rawIds.filter(x => /^[a-f0-9]{12,64}$/.test(x));
+  const invalidIds = rawIds.length - ids.length;
+  const subset = ids.slice(0, MAX_DOCKER); if (!subset.length) return {status:invalidIds?'partial':'ok',mappings:[],truncated:false,malformed:invalidIds};
   // Format restricts the Docker response to mount sources and port bindings.
   const text = await runDocker(['inspect','--format','{{json .Mounts}}\t{{json .NetworkSettings.Ports}}',...subset]);
   if (text === null) return {status:'unavailable',mappings:[],truncated:ids.length>MAX_DOCKER};
-  const mappings=[]; let malformed=0;
+  const mappings=[]; let malformed=invalidIds;
   for (const line of text.trim().split('\n')) {
     try {
       const tab=line.indexOf('\t'); if(tab<0) throw Error('format');
@@ -85,10 +87,10 @@ function hostSockets() {
   return {status:failed.length?'partial':'ok',failed, sockets:uniq.slice(0,4096),truncated:uniq.length>4096, note:'Quartz process network namespace only, which may not be the host. UDP sockets may not be listening services. Owners and other namespaces are not inspected.'};
 }
 function conflicts(entries, kind) {
-  const groups=new Map(),out=[];
+  const groups=new Map(),out=[]; let truncated=false;
   for(const e of entries){const key=e.protocol+'/'+e.port; if(!groups.has(key)) groups.set(key,[]); groups.get(key).push(e);}
-  for(const [key,arr] of groups) if(arr.length>1) { if(out.length>=500) break; out.push({protocol:arr[0].protocol,port:arr[0].port,claims:arr.slice(0,20),truncated:arr.length>20,kind}); }
-  return {items:out,truncated:out.length>=500, note:kind==='published_overlap'?'Same host port/protocol; bind-address compatibility and IPv6 dual-stack need review, so overlaps are not proof of a collision.':'Predicted launch mappings overlap; not proof that services are running or bound.'};
+  for(const [key,arr] of groups) if(arr.length>1) { if(out.length>=500) { truncated=true; break; } if(arr.length>20) truncated=true; out.push({protocol:arr[0].protocol,port:arr[0].port,claims:arr.slice(0,20),truncated:arr.length>20,kind}); }
+  return {items:out,truncated, note:kind==='published_overlap'?'Same host port/protocol; bind-address compatibility and IPv6 dual-stack need review, so overlaps are not proof of a collision.':'These port values overlap; this does not prove that services are enabled, running or bound.'};
 }
 async function survey({config,getState,checkerSlots=null,offset=0,limit=25,collectDocker=dockerEvidence,collectSockets=hostSockets}) {
   offset=Math.max(0,Math.min(100000,parseInt(offset,10)||0)); limit=Math.max(1,Math.min(PAGE_SIZE,parseInt(limit,10)||25));
