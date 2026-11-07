@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const voice = require('./voiceChat.js');
+const servicePorts = require('./servicePorts.js');
 const { keepsOwnPorts } = require('./staffCloneSlots.js');
 
 const MAX_SERVERS = 2000, PAGE_SIZE = 50, MAX_DOCKER = 512, MAX_BYTES = 262144;
@@ -99,7 +100,22 @@ async function survey({config,getState,checkerSlots=null,offset=0,limit=25,colle
   catch { return {error:'server_directory_unavailable',partial:true}; }
   const truncated=names.length>MAX_SERVERS; names=names.slice(0,MAX_SERVERS);
   const dockerInfo=await collectDocker(serverDir), sockets=collectSockets(); const planned=[];
-  for(const id of names) { const base=voice.gamePortFor(id); for(const [protocol,port,service] of [['tcp',base,'game'],['udp',base,'game/geyser'],['udp',base+33,'voice'],['tcp',base+66,'map']]) if(port>0 && port<=65535) planned.push({serverId:id,protocol,port,service}); }
+  for (const id of names) {
+    const root = path.join(serverDir,id);
+    const meta = safeRead(root, 'server.json'); let server = {};
+    try { if (meta.status === 'ok') server = JSON.parse(meta.text); } catch (_) {}
+    const actualRoot = String(server.software || '').toLowerCase() === 'quilt' ? path.join(root, 'server') : root;
+    let safeRoot = false;
+    try { safeRoot = !fs.lstatSync(root).isSymbolicLink() && !fs.lstatSync(actualRoot).isSymbolicLink(); } catch (_) {}
+    let base = voice.gamePortFor(id);
+    try { if (safeRoot) base = servicePorts.actualGamePort(actualRoot, server.software, id, keepsOwnPorts(server)); } catch (_) {}
+    const geyser = safeRoot && servicePorts.hasGeyser(actualRoot, server.software);
+    const voiceInstalled = safeRoot && voice.findVoiceChatJars(actualRoot, voice.locationFor(server.software)).length > 0;
+    const bindings = [['tcp',base,'game'],['udp',base,'game'],['udp',base+33,'voice/geyser'],['tcp',base+66,'map']];
+    if (geyser) bindings.push(['tcp',base+33,'geyser']);
+    if (geyser && voiceInstalled) bindings.push(['udp',base+66,'voice']);
+    for (const [protocol,port,service] of bindings) if(port>0 && port<=65535) planned.push({serverId:id,protocol,port,service});
+  }
   const configuredOffset=String(config.idOffset||'').match(/^\d+$/)?Number(config.idOffset):NaN;
   if (Number.isInteger(configuredOffset) && configuredOffset+10099<=65535) planned.push({serverId:null,protocol:'tcp',port:configuredOffset+10099,service:'sftp'});
   const records=names.slice(offset,offset+limit).map(id=>{
@@ -108,12 +124,14 @@ async function survey({config,getState,checkerSlots=null,offset=0,limit=25,colle
     const isQuilt=String(server.software||'').toLowerCase()==='quilt', gameRoot=isQuilt ? path.join(root,'server') : root;
     // Refuse a symlinked nested Quilt root before any reads under it.
     try { if(isQuilt && (!fs.lstatSync(gameRoot).isDirectory() || fs.lstatSync(gameRoot).isSymbolicLink())) return {id,error:'unsafe_server_root'}; } catch { return {id,error:'server_root_unavailable'}; }
-    const base=voice.gamePortFor(id), loc=voice.locationFor(server.software);
-    const installed={geyser:jarEvidence(gameRoot,'plugins',n=>/geyser/i.test(n)),voice:jarEvidence(gameRoot,loc.jarDir,voice.isVoiceChatJar),dynmap:jarEvidence(gameRoot,'plugins',n=>/dynmap/i.test(n)),bluemap:jarEvidence(gameRoot,'plugins',n=>/bluemap/i.test(n))};
+    let base=voice.gamePortFor(id);
+    try { base=servicePorts.actualGamePort(gameRoot, server.software, id, keepsOwnPorts(server)); } catch (_) {}
+    const loc=voice.locationFor(server.software);
+    const installed={geyser:jarEvidence(gameRoot,loc.jarDir,servicePorts.isGeyserJar),voice:jarEvidence(gameRoot,loc.jarDir,voice.isVoiceChatJar),dynmap:jarEvidence(gameRoot,'plugins',n=>/dynmap/i.test(n)),bluemap:jarEvidence(gameRoot,'plugins',n=>/bluemap/i.test(n))};
     const software=String(server.software||'').toLowerCase();
     return {id,state:getState(id) ?? 'unknown',software:['paper','spigot','bukkit','vanilla','fabric','quilt','forge','neoforge','velocity','waterfall','purpur'].includes(software)?software:'other', keepsOwnPorts:keepsOwnPorts(server),installed,
       configured:{game:property(gameRoot,'server.properties','server-port','='),voice:property(gameRoot,loc.configRel,'port','[=:]'),dynmap:property(gameRoot,'plugins/dynmap/configuration.txt','webserver-port',':'),bluemap:property(gameRoot,'plugins/BlueMap/webserver.conf','port',':'),geyserSpigot:geyser(gameRoot,'plugins/Geyser-Spigot/config.yml'),geyserVelocity:geyser(gameRoot,'plugins/Geyser-Velocity/config.yml')},
-      expectedLaunch:{gameTcp:base,gameUdp:base,voiceUdp:base+33,mapTcp:base+66, note:'Predicted docker launch ports, not proof of a running service; admin servers may keep custom settings.'},
+      expectedLaunch:{gameTcp:base,gameUdp:base,geyserTcp:installed.geyser==='detected'?base+33:null,geyserUdp:installed.geyser==='detected'?base+33:null,voiceUdp:base+(installed.geyser==='detected'?66:33),mapTcp:base+66, note:'Predicted docker launch ports, not proof of a running service; admin servers may keep custom settings.'},
       published:{status:dockerInfo.status, truncated:dockerInfo.truncated, mappings:dockerInfo.mappings.filter(m=>m.serverId===id), note:'Only containers associated with this server by their /server bind mount; missing mappings do not prove no container is running.'}, listeners:'unknown'};
   });
   const published=dockerInfo.mappings.map(m=>({serverId:m.serverId,protocol:m.protocol,port:m.hostPort,bindAddress:m.bindAddress}));

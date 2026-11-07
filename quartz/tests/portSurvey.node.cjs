@@ -37,7 +37,7 @@ test('an unavailable checker-slot list is explicit and marks the report partial'
 test('reports configured ports and presence without returning private contents',()=>fixture(async()=>{
  setup(); const r=await survey.survey(args()), s=r.servers.find(x=>x.id==='100');
  assert.equal(s.state,'true'); assert.equal(s.configured.game.port,10100); assert.equal(s.configured.geyserSpigot.port,10100); assert.equal(s.configured.voice.port,10133); assert.equal(s.configured.dynmap.port,10166); assert.equal(s.configured.bluemap.port,10166);
- assert.equal(s.installed.geyser,'detected'); assert.equal(s.installed.voice,'detected'); assert.equal(s.expectedLaunch.mapTcp,10166); assert.equal(s.published.mappings[0].protocol,'tcp'); assert.equal(s.listeners,'unknown'); assert.doesNotMatch(JSON.stringify(r),/NEVER_EXPOSE/);
+ assert.equal(s.installed.geyser,'detected'); assert.equal(s.installed.voice,'detected'); assert.equal(s.expectedLaunch.mapTcp,10166); assert.equal(s.expectedLaunch.geyserTcp,10133); assert.equal(s.expectedLaunch.geyserUdp,10133); assert.equal(s.expectedLaunch.voiceUdp,10166); assert.equal(s.published.mappings[0].protocol,'tcp'); assert.equal(s.listeners,'unknown'); assert.doesNotMatch(JSON.stringify(r),/NEVER_EXPOSE/);
  assert.equal(r.servers.find(x=>x.id==='133').state,'false'); assert.equal(r.servers.find(x=>x.id==='133').configured.game.status,'missing'); assert.equal(r.range.firstId,100); assert.equal(r.reserved.sftpPort,10199);
  assert.equal(r.reserved.modpackCheckerIds.join(','),'50000,50001,50002');
 }));
@@ -50,7 +50,7 @@ test('Docker inspection keeps only mount-associated port bindings and reports fa
 }));
 test('distinguishes structural and Docker overlaps by TCP and UDP',()=>fixture(async()=>{
  setup(); const r=await survey.survey(args());
- assert(r.structuralOverlaps.items.some(x=>x.protocol==='udp'&&x.port===10133&&x.claims.some(c=>c.service==='voice')&&x.claims.some(c=>c.service==='game/geyser')));
+ assert(r.structuralOverlaps.items.some(x=>x.protocol==='udp'&&x.port===10133&&x.claims.some(c=>c.service==='voice/geyser')&&x.claims.some(c=>c.service==='game')));
  assert(r.structuralOverlaps.items.some(x=>x.protocol==='tcp'&&x.port===10166&&x.claims.some(c=>c.service==='map')&&x.claims.some(c=>c.service==='game')));
  assert(r.structuralOverlaps.items.some(x=>x.protocol==='tcp'&&x.port===10199&&x.claims.some(c=>c.service==='sftp')));
  assert(r.configuredOverlaps.items.some(x=>x.protocol==='tcp'&&x.port===10166&&x.claims.some(c=>c.service==='dynmap')&&x.claims.some(c=>c.service==='bluemap')));

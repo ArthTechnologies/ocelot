@@ -465,7 +465,7 @@ test('watchdog, boot auto-start, backups and run() port handling all treat a clo
   const mc = fs.readFileSync(path.join(__dirname, '../scripts/mc.js'), 'utf8');
   const start = mc.indexOf('function configureVoiceChat(');
   const body = mc.slice(start, mc.indexOf('// A server held for manual mods', start));
-  const vs = { voiceChat, keepsOwnPorts: slots.keepsOwnPorts, console: quiet, terminalOutput: {}, getState: () => 'starting', utils: { writeJSON() {} } };
+  const vs = { voiceChat, servicePorts: require('../scripts/servicePorts.js'), keepsOwnPorts: slots.keepsOwnPorts, console: quiet, terminalOutput: {}, getState: () => 'starting', utils: { writeJSON() {} } };
   vm.runInNewContext(`${body}\nthis.configureVoiceChat = configureVoiceChat;`, vs);
   const prepare = (id) => {
     const root = `servers/${id}`;
@@ -845,6 +845,7 @@ function loadRegistry(engine, mc, logs) {
     if (name === './nodeRefreshAction.js') return { createRefreshAction: () => ({}) };
     if (name === './serverVersionAction.js') return { createVersionAction: () => ({}) };
     if (name === './serverStopAction.js') return { createStopAction: () => ({}) };
+    if (name === './staleStartKillAction.js') return { createStaleStartKillAction: () => ({}) };
     if (name === './voiceChatPortAction.js') return { createVoicePortAction: () => ({}) };
     return {};
   } };
