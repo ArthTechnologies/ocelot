@@ -13,6 +13,10 @@
     export let subdomain = undefined;
     export let modded = false;
     export let geyser = false;
+    export let geyserExternalSignaling = false;
+    export let geyserCustomAdvertise = false;
+    /** @type {number | null} */
+    export let geyserPort = null;
     export let description = "";
 
     let icon = "/images/placeholder.webp";
@@ -229,16 +233,18 @@
                 </div>
 
                 </div>
- {#if geyser}
+ {#if geyser && geyserExternalSignaling}
+                  <div class="text-sm mt-2">Bedrock uses external signaling. See the server console for its connection address.</div>
+ {:else if geyser}
                   <div class="flex gap-3">
                    <div class="flex flex-col">
                 <span class="text-sm font-light  font-poppins mt-1">
-                  Bedrock Address
+                  Bedrock Address (configured)
                 </span>
                 <div class="flex justify-between">
                   <div class="font-mono text-sm  text-white  rounded flex gap-1 items-center -mt-1">
-{subdomain == undefined ? address : subdomain + "." + address}
-                  <CopyButton text={subdomain == undefined ? address + ":" + port : subdomain + "." + address} size="16" class="cursor-pointer"
+{address}
+                  <CopyButton text={address} size="16" class="cursor-pointer"
                   />
             
                 </div>
@@ -247,12 +253,12 @@
          </div>
                         <div class="flex flex-col">
                 <span class="text-sm font-light  font-poppins mt-1">
-                  Port
+                  Port (restart applies changes)
                 </span>
                 <div class="flex justify-between">
                   <div class="font-mono text-sm  text-white  rounded flex gap-1 items-center -mt-1">
-{subdomain == undefined ? port : 19132}
-                  <CopyButton text={subdomain == undefined ? address + ":" + port : subdomain + "." + address} size="16" class="cursor-pointer"
+{geyserPort ?? "Unavailable"}
+                  <CopyButton text={geyserPort == null ? "" : String(geyserPort)} size="16" class="cursor-pointer"
                   />
             
                 </div>
@@ -260,6 +266,9 @@
                 </div>
          </div>
   </div>
+  {/if}
+  {#if geyser && geyserCustomAdvertise}
+    <div class="text-xs mt-2">Custom Geyser advertised addresses are configured. Check their ports after restarting or moving this server.</div>
   {/if}
 <div class="mt-2 mb-1.5">
                 <StorageLimit {modded}/>

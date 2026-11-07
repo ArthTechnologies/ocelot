@@ -62,8 +62,8 @@ test('voice port is computed per server from the same constants the docker run l
   assert.equal(voiceChat.gamePortFor('1005'), 11005);
   const mcSource = fs.readFileSync(path.join(__dirname, '../scripts/mc.js'), 'utf8');
   assert.match(mcSource, /const portOffset = voiceChat\.GAME_PORT_BASE;/);
-  assert.match(mcSource, /-p \$\{port \+ voiceChat\.VOICE_PORT_OFFSET\}:\$\{port \+ voiceChat\.VOICE_PORT_OFFSET\}\/udp/);
-  assert.doesNotMatch(mcSource, /11038|port \+ 33/);
+  assert.match(mcSource, /-p \$\{port \+ 33\}:\$\{port \+ 33\}\/udp/);
+  assert.match(mcSource, /-p \$\{port \+ 66\}:\$\{port \+ 66\}\/udp/);
 });
 
 test('detects the plugin and mod builds under the names they are actually installed as', () => {
@@ -185,7 +185,7 @@ test('mc.js configureVoiceChat tracks specialPlugins, watches first boots and ne
   const fn = source.slice(start, source.indexOf('// A server held for manual mods', start));
   const writes = [];
   const sandbox = {
-    voiceChat, keepsOwnPorts: require('../scripts/staffCloneSlots.js').keepsOwnPorts, console: { log() {} }, terminalOutput: { 40: '' }, state: 'starting',
+    voiceChat, servicePorts: require('../scripts/servicePorts.js'), keepsOwnPorts: require('../scripts/staffCloneSlots.js').keepsOwnPorts, console: { log() {} }, terminalOutput: { 40: '' }, state: 'starting',
     utils: { writeJSON: (file, data) => writes.push([file, JSON.parse(JSON.stringify(data))]) },
   };
   sandbox.getState = () => sandbox.state;
@@ -343,6 +343,7 @@ test('stop and voice-port verbs are approval-only: listed for Vega, never direct
       return require(path.join(__dirname, '../scripts', name));
     }
     if (name === './geyserProbe.js') return require('../scripts/geyserProbe.js');
+    if (name === './staleStartKillAction.js') return { createStaleStartKillAction: () => ({}) };
     if (name === './staffCloneAction.js') return { createCloneAction: () => ({}) };
     return {};
   } };
@@ -413,7 +414,7 @@ test('admin servers retain their voice config and have no generated-config watch
   const start = source.indexOf('function configureVoiceChat(');
   const fn = source.slice(start, source.indexOf('// A server held for manual mods', start));
   const root = makeServer('62', 'fabric', { jarDir: 'mods', jar: 'voicechat-fabric.jar', configRel: MOD_CONFIG });
-  const sandbox = { voiceChat, keepsOwnPorts: require('../scripts/staffCloneSlots.js').keepsOwnPorts, console, utils: { writeJSON: () => { throw new Error('unexpected config write'); } } };
+  const sandbox = { voiceChat, servicePorts: require('../scripts/servicePorts.js'), keepsOwnPorts: require('../scripts/staffCloneSlots.js').keepsOwnPorts, console, utils: { writeJSON: () => { throw new Error('unexpected config write'); } } };
   vm.runInNewContext(`${fn}\nthis.configureVoiceChat = configureVoiceChat;`, sandbox);
   sandbox.configureVoiceChat('62', root, 'fabric', 10062, { adminServer: true, specialPlugins: [] });
   assert.equal(fs.readFileSync(`${root}/${MOD_CONFIG}`, 'utf8'), CONFIG);

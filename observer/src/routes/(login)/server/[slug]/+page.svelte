@@ -90,6 +90,9 @@
 
   let secret = "";
   let geyser = false;
+  let geyserPort: number | null = null;
+  let geyserExternalSignaling = false;
+  let geyserCustomAdvertise = false;
   let baseurl = apiurl;
   let subdomain = undefined;
   let memoryStats = [];
@@ -143,7 +146,7 @@
   onMount(() => {
     if (browser) {
       localStorage.setItem("serverCardRedrict", "false");
-      port += parseInt(id);
+      port = 10000 + parseInt(id);
       // GET apiurl/server/id/settings - this used to hit /getInfo, which
       // never existed as a backend route (always 404'd) and threw trying to
       // parse the resulting error page as JSON. /settings already returns
@@ -187,6 +190,11 @@
       if (response.specialPlugins != undefined) {
         geyser = response.specialPlugins.includes("geyser");
       }
+
+      geyserPort = response.geyserPort ?? null;
+      geyserExternalSignaling = !!response.geyserExternalSignaling;
+      geyserCustomAdvertise = !!response.geyserCustomAdvertise;
+      if (response.gamePort != null) port = response.gamePort;
 
       //set state to response
       state = response.state;
@@ -575,7 +583,7 @@
       class="right-side flex flex-col items-center place-content-start mb-20 lg:pl-0 mt-[3.75rem] lg:mt-0 gap-5 w-full lg:w-[18.5rem] xl:w-[19.75rem]"
     >
       <div class="right-side-cards space-y-5 w-full">
-    <ServerInfo {name} {address} {port} {subdomain} {modded} {geyser} description={rawDesc} />
+    <ServerInfo {name} {address} {port} {subdomain} {modded} {geyser} {geyserPort} {geyserExternalSignaling} {geyserCustomAdvertise} description={rawDesc} />
 
     <PlayerList {id}/>
       </div>

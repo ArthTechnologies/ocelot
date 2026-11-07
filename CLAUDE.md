@@ -881,3 +881,11 @@ Focused regression check: `node --test quartz/tests/voiceChat.node.cjs` from the
 ### Direct stale-start kill
 
 `server.killStaleStarting` / MCP `kill_stale_starting_server` uses the ordinary panel kill only when state is `starting` and the newest readable server log is over 24 hours old. Missing or unreadable evidence refuses; Quilt logs are read from its server subdirectory. Checks run again immediately before kill. A quiet live server can have an old log and may be interrupted. The action reports that kill was requested, not that it succeeded.
+
+### Geyser and voice port migration
+
+On a server's next start, Ocelot configures Geyser at the effective Java game port +33 and publishes that port on TCP and UDP. Simple Voice Chat moves from +33 UDP to +66 UDP when Geyser is installed; without Geyser it stays at +33. Maps retain +66 TCP. Existing Bedrock saved addresses must change to the displayed configured port; running servers are not migrated until restarted. External-signaling users should use the endpoint shown by Geyser in the console.
+
+For Geyser `transport: both`, WebRTC uses game UDP when Minecraft Query does not occupy it, or +66 UDP when Query occupies game UDP and voice chat is absent. When Query uses game UDP and voice chat uses +66, startup reports a conflict rather than silently disabling either transport. Port overrides in startup flags that disagree with this layout also report an actionable error. The panel retains other Geyser settings, disables `clone-remote-port`, and updates voice_host only when it names the previous listener port. Config writes refuse linked files and paths. Docker bind failures remain possible due to other services, firewalls or concurrent launches; inspect the server console. Before cleaning up an existing container on a game's port, Quartz verifies the container's server mount so it cannot kill another server's container.
+
+The port survey and `server.setVoiceChatPort` use the same layout. Admin servers keep their configured Java game port and migrate Geyser relative to it. The Bedrock UI reports the configured port; changes to a running config require a restart. External DNS, firewall rules and custom Geyser advertised-address values are not automatically migrated; the UI flags custom advertised addresses for review.

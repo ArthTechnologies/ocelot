@@ -22,6 +22,7 @@ const path = require("path");
 // drift apart.
 const GAME_PORT_BASE = 10000;
 const VOICE_PORT_OFFSET = 33;
+const GEYSER_VOICE_PORT_OFFSET = 66;
 
 const CONFIG_NAME = "voicechat-server.properties";
 // Upper bound on a config we'll read. The real file is ~2 KB; anything far
@@ -40,8 +41,8 @@ function gamePortFor(serverId) {
   return GAME_PORT_BASE + parseInt(serverId, 10);
 }
 
-function intendedVoicePort(serverId) {
-  return gamePortFor(serverId) + VOICE_PORT_OFFSET;
+function intendedVoicePort(serverId, geyser = false) {
+  return gamePortFor(serverId) + (geyser ? GEYSER_VOICE_PORT_OFFSET : VOICE_PORT_OFFSET);
 }
 
 // Which install a server's software would load. A Paper server with a stale
@@ -123,9 +124,8 @@ function resolveConfigPath(root, configRel) {
   return { ok: true, fullPath: current };
 }
 
-// Exact `port` key only - comment lines, bind_address, voice_host and every
-// other key are left alone. Java properties allow "=", ":" or whitespace
-// after the key.
+// Match the exact `port` key. Java properties allow "=", ":" or whitespace
+// after the key; a voice_host using the old listener port is updated too.
 const PORT_LINE = /^[ \t\f]*port(?:[ \t\f]*[=:][ \t\f]*|[ \t\f]+)(.*?)[ \t\f]*$/;
 
 function readPorts(text) {
@@ -139,13 +139,22 @@ function readPorts(text) {
 
 // Rewrites every `port` line to `port`, keeping each line's own line ending,
 // and appends one if the key is missing (the mod would otherwise fall back to
-// its 24454 default). Everything else in the file comes back byte-for-byte.
+// its 24454 default). Other settings are retained, except a voice_host port
+// matching the old listener follows the new listener.
 function setPortInText(text, port) {
   const previous = readPorts(text);
   let changed = false;
   const lines = text.split("\n").map((raw) => {
     const cr = raw.endsWith("\r") ? "\r" : "";
     const line = cr ? raw.slice(0, -1) : raw;
+    const host = line.match(/^([ \t]*voice_host[ \t]*=[ \t]*)(.*?)([ \t]*)$/);
+    // A voice_host explicitly using the old configured port should follow
+    // the listener after a move to another server ID as well as an offset change.
+    const oldPort = previous.length === 1 && /^\d+$/.test(previous[0]) ? previous[0] : null;
+    if (host && oldPort && Number(oldPort) !== Number(port) && host[2].endsWith(':' + oldPort)) {
+      changed = true;
+      return host[1] + host[2].slice(0, -oldPort.length) + port + host[3] + cr;
+    }
     if (!PORT_LINE.test(line)) return raw;
     const next = `port=${port}`;
     if (line !== next) changed = true;
@@ -253,6 +262,7 @@ function watchForGeneratedConfig(serverId, root, software, port, options) {
 module.exports = {
   GAME_PORT_BASE,
   VOICE_PORT_OFFSET,
+  GEYSER_VOICE_PORT_OFFSET,
   CONFIG_NAME,
   LOCATIONS,
   gamePortFor,

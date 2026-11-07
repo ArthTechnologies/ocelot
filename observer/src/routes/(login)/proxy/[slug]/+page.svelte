@@ -52,6 +52,10 @@
   let apo = 0;
   let po = 0;
   let port = 10000;
+  let geyserPort: number | null = null;
+  let geyser = false;
+  let geyserExternalSignaling = false;
+  let geyserCustomAdvertise = false;
   let id = 0;
   let desc: string = "";
 
@@ -199,7 +203,7 @@
       }
     }
     localStorage.setItem("serverCardRedrict", "false");
-    port += parseInt(id);
+    port = 10000 + parseInt(id);
 
     //GET baseurl/server/id/getInfo
     fetch(baseurl + "server/" + id + "/getInfo", {
@@ -290,6 +294,11 @@
       localStorage.setItem("serverAddons", response.specialDatapacks.toString());
       localStorage.setItem("serverSoftware", response.software);
 
+      geyser = (response.specialPlugins || []).includes("geyser");
+      geyserPort = response.geyserPort ?? null;
+      geyserExternalSignaling = !!response.geyserExternalSignaling;
+      geyserCustomAdvertise = !!response.geyserCustomAdvertise;
+      if (response.gamePort != null) port = response.gamePort;
       //set state to response
       state = response.state;
     });
@@ -541,6 +550,15 @@
                 <div class="font-bold sm:text-lg md:text-[1.8rem] mt-1">
                   {address}:{port}
                 </div>
+                {#if geyser && geyserExternalSignaling}
+                  <div class="text-sm">Bedrock uses external signaling. See the server console for its connection address.</div>
+                {:else if geyser}
+                  <div class="stat-title">Configured Bedrock address (restart applies changes)</div>
+                  <div class="font-mono">{address}:{geyserPort ?? "Unavailable"}</div>
+                {/if}
+                {#if geyser && geyserCustomAdvertise}
+                  <div class="text-xs">Custom Geyser advertised addresses are configured. Check their ports after restarting or moving this server.</div>
+                {/if}
                 <div id="xDesc" class="text-xs font-light flex mt-1">
                   Description: {@html desc}
                 </div>
