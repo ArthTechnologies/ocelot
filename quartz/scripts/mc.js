@@ -1062,16 +1062,19 @@ function run(
       var configText = existingText !== undefined ? existingText : fs.existsSync(existingPath)
         ? fs.readFileSync(existingPath, "utf8")
         : fs.readFileSync("assets/template/geyserconfig.yml", "utf8");
-      let queryInUse = false;
+      let queryInUse = false, queryPort = null;
       const properties = folder + (software === 'waterfall' ? '/config.yml' : '/server.properties');
       if (fs.existsSync(properties)) {
         const text = fs.readFileSync(properties, "utf8");
         const enabled = software === 'waterfall' ? /^\s*query_enabled\s*:\s*true\s*$/im.test(text) : /^\s*enable-query\s*=\s*true\s*$/im.test(text);
         const configured = software === 'waterfall' ? text.match(/^\s*-?\s*query_port\s*:\s*(\d+)\s*$/im) : text.match(/^\s*query\.port\s*=\s*(\d+)\s*$/im);
-        queryInUse = enabled && Number(configured ? configured[1] : software === 'waterfall' ? 25577 : 25565) === port;
+        queryPort = enabled ? Number(configured ? configured[1] : software === 'waterfall' ? 25577 : 25565) : null;
+        queryInUse = queryPort === port;
       }
       const transportFlag = startupFlags.match(/(?:^|\s)-DgeyserTransport=(nethernet|raknet|both)(?:\s|$)/i);
       const voiceInstalled = voiceChat.findVoiceChatJars(folder, voiceChat.locationFor(software)).length > 0;
+      if (queryPort === port + 33) throw new Error('Minecraft Query uses UDP game port +33, which Geyser requires. Change the Query port before starting.');
+      if (voiceInstalled && queryPort === port + 66) throw new Error('Minecraft Query and voice chat both use UDP game port +66. Change the Query port before starting.');
       const planner = require("./geyserPortConfig.js");
       const planned = planner.planGeyserPort(configText, port + 33, {
         gameUdpPort: port, gameUdpInUse: queryInUse,

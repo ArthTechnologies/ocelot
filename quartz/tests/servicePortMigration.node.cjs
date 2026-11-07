@@ -58,6 +58,9 @@ test('startup preserves both transports or reports game-UDP Query conflict', () 
   const ctx = { fs, voiceChat: voice, software: 'paper', folder: root, port: 10100, startupFlags: '', require: name => require(path.join(__dirname, '../scripts', name)) };
   vm.runInNewContext(source.slice(start,end) + '\nthis.build = buildGeyserConfig;', ctx);
   assert.match(ctx.build(file), /webrtc-port: 10100/);
+  fs.writeFileSync(path.join(root, 'server.properties'), 'enable-query=true\nquery.port=10133\n');
+  assert.throws(() => ctx.build(file), /Query uses UDP game port \+33/);
+  fs.writeFileSync(path.join(root, 'server.properties'), 'enable-query=false\nquery.port=10100\n');
   ctx.startupFlags = '-DgeyserUdpPort=10133 -DgeyserWebrtcPort=10100';
   assert.match(ctx.build(file), /webrtc-port: 10100/);
   ctx.startupFlags = '-DgeyserUdpPort=10100';
@@ -68,6 +71,8 @@ test('startup preserves both transports or reports game-UDP Query conflict', () 
   fs.mkdirSync(path.join(root, 'plugins'));
   fs.writeFileSync(path.join(root, 'plugins', 'voicechat-bukkit.jar'), '');
   assert.throws(() => ctx.build(file), /Geyser port migration failed.*Query/);
+  fs.writeFileSync(path.join(root, 'server.properties'), 'enable-query=true\nquery.port=10166\n');
+  assert.throws(() => ctx.build(file), /Query and voice chat/);
   assert.match(fs.readFileSync(file, 'utf8'), /port: 10100/);
 }));
 test('voice host follows the former managed port but custom endpoints are preserved', () => {
