@@ -454,6 +454,7 @@ function run(
     }
 
         let count = 0;
+        let readinessTail = "";
     //check if server is over storage limit
     const serverStorageLimit = serverStorageLimitGB(server);
 
@@ -1211,6 +1212,10 @@ function run(
 
           ls.stdout.on("data", (data) => {
             count++;
+            // stdout chunks are arbitrary; scan every chunk without inserting
+            // the display buffer's newlines or dropping the first two chunks.
+            const readinessText = readinessTail + data.toString();
+            readinessTail = readinessText.slice(-5);
             if (count >= 3) {
               terminalOutput[id] += "\n" + data.toString();
               geyserCompat.observe(id, server, data.toString());
@@ -1219,7 +1224,7 @@ function run(
               }
             }
             if (
-              terminalOutput[id].includes("Done (") &&
+              (readinessText.includes("Done (") || terminalOutput[id].includes("Done (")) &&
               states[id] != "stopping"
             ) {
               //replace states[id] with true
@@ -1283,6 +1288,7 @@ function run(
       // folder. Starts synchronously when nothing is being downloaded.
       whenClearToBoot(id, heldForModpack, () => {
       let count = 0;
+      let readinessTail = "";
       let timestamp = new Date().toLocaleTimeString();
       console.log(timestamp + " :t starting server " + id + " with:\n" + prefix + " " + args);
       ls = spawn(
@@ -1296,6 +1302,9 @@ function run(
       );
       ls.stdout.on("data", (data) => {
         count++;
+        // Keep readiness detection independent from console display chunks.
+        const readinessText = readinessTail + data.toString();
+        readinessTail = readinessText.slice(-5);
         if (count >= 3) {
           terminalOutput[id] += "\n" + data.toString();
           geyserCompat.observe(id, server, data.toString());
@@ -1303,7 +1312,7 @@ function run(
             terminalOutput[id] = "[...pruned first 50MB of logs...]\n" + terminalOutput[id].slice(50 * 1024 * 1024);
           }
         }
-        if (terminalOutput[id].includes("Done (") && states[id] != "stopping") {
+        if ((readinessText.includes("Done (") || terminalOutput[id].includes("Done (")) && states[id] != "stopping") {
           //replace states[id] with true
           states[id] = "true";
         } else if (
