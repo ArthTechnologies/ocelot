@@ -21,17 +21,17 @@ test('leaves nested and remote ports intact and is idempotent', () => {
   assert.equal(planGeyserPort(first.text, 10033).text, first.text);
 });
 
-test('preserves simultaneous transport with a free game UDP port', () => {
+test('preserves simultaneous transport with game UDP', () => {
   const input = 'bedrock:\n  port: 10100\n  transport: both\n  webrtc-port: 19133 # gameplay\nremote:\n  port: 25565\n';
-  const result = planGeyserPort(input, 10133, { gameUdpPort: 10100, gameUdpInUse: false });
+  const result = planGeyserPort(input, 10133, { gameUdpPort: 10100 });
   assert.equal(result.ok, true);
   assert.equal(result.text, input.replace('port: 10100', 'port: 10133').replace('webrtc-port: 19133', 'webrtc-port: 10100'));
   assert.match(result.text, /transport: both/);
 });
-test('does not repurpose an occupied or unknown game UDP port', () => {
+test('simultaneous transport requires a distinct valid game UDP port', () => {
   const text = 'bedrock:\n  port: 10100\n  transport: both\n';
-  assert.equal(planGeyserPort(text, 10133, { gameUdpPort: 10100, gameUdpInUse: true }).ok, false);
-  assert.equal(planGeyserPort(text, 10133, { gameUdpPort: 10100 }).ok, false);
+  assert.equal(planGeyserPort(text, 10133, {}).ok, false);
+  assert.equal(planGeyserPort(text, 10133, { gameUdpPort: 10133 }).ok, false);
 });
 test('NetherNet follows the new port while retaining its transport', () => {
   const input = 'bedrock:\n  port: 10100\n  transport: nethernet\n  webrtc-port: 10100\n';
@@ -44,14 +44,6 @@ test('external signaling detection respects config and JVM override', () => {
   assert.equal(externalSignaling(text), true);
   assert.equal(externalSignaling(text, '-DgeyserSignalingMode=builtin'), false);
   assert.equal(externalSignaling(text.replace('mode: nxs', 'mode: builtin')), false);
-});
-
-test('dual transport can use +66 UDP when game UDP is occupied and voice is absent', () => {
-  const text = 'bedrock:\n  port: 10100\n  transport: both\n  webrtc-port: 0\n';
-  const result = planGeyserPort(text, 10133, { gameUdpPort: 10100, gameUdpInUse: true, fallbackUdpPort: 10166, fallbackUdpInUse: false });
-  assert.equal(result.ok, true);
-  assert.match(result.text, /webrtc-port: 10166/);
-  assert.equal(planGeyserPort(text, 10133, { gameUdpPort: 10100, gameUdpInUse: true, fallbackUdpPort: 10166, fallbackUdpInUse: true }).ok, false);
 });
 
 test('custom advertised address detection does not expose its value', () => {

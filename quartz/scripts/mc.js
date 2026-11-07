@@ -277,13 +277,6 @@ function readGeyserPort(id, software) {
     return require('./geyserPortConfig.js').configuredGeyserPort(fs.readFileSync(resolved.fullPath, 'utf8'));
   } catch (_) { return null; }
 }
-function readGeyserWebrtcPort(root, software) {
-  const rel = servicePorts.geyserConfigRel(software);
-  const resolved = voiceChat.resolveConfigPath(root, rel);
-  if (!resolved.ok) return null;
-  try { return require('./geyserPortConfig.js').configuredWebrtcPort(fs.readFileSync(resolved.fullPath, 'utf8')); }
-  catch (_) { return null; }
-}
 function readGeyserExternalSignaling(id, server) {
   const root = voiceChat.serverRoot(id, server.software);
   const rel = servicePorts.geyserConfigRel(server.software);
@@ -673,7 +666,7 @@ function run(
       const geyser = servicePorts.hasGeyser(folder, software);
       const voice = voiceChat.findVoiceChatJars(folder, voiceChat.locationFor(software)).length > 0;
       const extraTcp = geyser ? ` -p ${port + 33}:${port + 33}/tcp` : '';
-      const extraUdp = geyser && (voice || readGeyserWebrtcPort(folder, software) === port + 66) ? ` -p ${port + 66}:${port + 66}/udp` : '';
+      const extraUdp = geyser && voice ? ` -p ${port + 66}:${port + 66}/udp` : '';
       return `docker run${probeName} -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 33}:${port + 33}/udp -p ${port + 66}:${port + 66}/tcp${extraTcp}${extraUdp} --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
     };
     let prefix = makePrefix();
@@ -1062,14 +1055,13 @@ function run(
       var configText = existingText !== undefined ? existingText : fs.existsSync(existingPath)
         ? fs.readFileSync(existingPath, "utf8")
         : fs.readFileSync("assets/template/geyserconfig.yml", "utf8");
-      let queryInUse = false, queryPort = null;
+      let queryPort = null;
       const properties = folder + (software === 'waterfall' ? '/config.yml' : '/server.properties');
       if (fs.existsSync(properties)) {
         const text = fs.readFileSync(properties, "utf8");
         const enabled = software === 'waterfall' ? /^\s*query_enabled\s*:\s*true\s*$/im.test(text) : /^\s*enable-query\s*=\s*true\s*$/im.test(text);
         const configured = software === 'waterfall' ? text.match(/^\s*-?\s*query_port\s*:\s*(\d+)\s*$/im) : text.match(/^\s*query\.port\s*=\s*(\d+)\s*$/im);
         queryPort = enabled ? Number(configured ? configured[1] : software === 'waterfall' ? 25577 : 25565) : null;
-        queryInUse = queryPort === port;
       }
       const transportFlag = startupFlags.match(/(?:^|\s)-DgeyserTransport=(nethernet|raknet|both)(?:\s|$)/i);
       const voiceInstalled = voiceChat.findVoiceChatJars(folder, voiceChat.locationFor(software)).length > 0;
@@ -1077,14 +1069,10 @@ function run(
       if (voiceInstalled && queryPort === port + 66) throw new Error('Minecraft Query and voice chat both use UDP game port +66. Change the Query port before starting.');
       const planner = require("./geyserPortConfig.js");
       const planned = planner.planGeyserPort(configText, port + 33, {
-        gameUdpPort: port, gameUdpInUse: queryInUse,
-        fallbackUdpPort: port + 66, fallbackUdpInUse: voiceInstalled,
+        gameUdpPort: port,
         transport: transportFlag && transportFlag[1].toLowerCase(),
       });
-      if (!planned.ok) {
-        const conflict = queryInUse && voiceInstalled ? 'Minecraft Query uses game UDP and voice chat uses +66 UDP. Change one service port or transport setting.' : planned.reason;
-        throw new Error(`Geyser port migration failed: ${conflict}`);
-      }
+      if (!planned.ok) throw new Error(`Geyser port migration failed: ${planned.reason}`);
       const webRtc = planner.configuredWebrtcPort(planned.text) || port + 33;
       const expected = { geyserUdpPort: port + 33, pluginUdpPort: port + 33,
         geyserSignalingPort: port + 33, geyserRaknetPort: port + 33, geyserWebrtcPort: webRtc };

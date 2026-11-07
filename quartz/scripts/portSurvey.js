@@ -5,7 +5,6 @@ const path = require('path');
 const { execFile } = require('child_process');
 const voice = require('./voiceChat.js');
 const servicePorts = require('./servicePorts.js');
-const { configuredWebrtcPort } = require('./geyserPortConfig.js');
 const { keepsOwnPorts } = require('./staffCloneSlots.js');
 
 const MAX_SERVERS = 2000, PAGE_SIZE = 50, MAX_DOCKER = 512, MAX_BYTES = 262144;
@@ -114,9 +113,7 @@ async function survey({config,getState,checkerSlots=null,offset=0,limit=25,colle
     const voiceInstalled = safeRoot && voice.findVoiceChatJars(actualRoot, voice.locationFor(server.software)).length > 0;
     const bindings = [['tcp',base,'game'],['udp',base,'game'],['udp',base+33,'voice/geyser'],['tcp',base+66,'map']];
     if (geyser) bindings.push(['tcp',base+33,'geyser']);
-    const bridgeConfig = safeRoot ? safeRead(actualRoot, servicePorts.geyserConfigRel(server.software)) : { status: 'unsafe' };
-    const extraWebrtc = bridgeConfig.status === 'ok' && configuredWebrtcPort(bridgeConfig.text) === base + 66;
-    if (geyser && (voiceInstalled || extraWebrtc)) bindings.push(['udp',base+66,voiceInstalled?'voice':'geyser-webrtc']);
+    if (geyser && voiceInstalled) bindings.push(['udp',base+66,'voice']);
     for (const [protocol,port,service] of bindings) if(port>0 && port<=65535) planned.push({serverId:id,protocol,port,service});
   }
   const configuredOffset=String(config.idOffset||'').match(/^\d+$/)?Number(config.idOffset):NaN;

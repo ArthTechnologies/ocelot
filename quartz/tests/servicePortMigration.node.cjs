@@ -15,7 +15,7 @@ function prefix(root, software) {
   const start = source.indexOf('    const makePrefix = () => {');
   const end = source.indexOf('\n    let prefix = makePrefix();', start);
   assert.ok(start > -1 && end > start);
-  const ctx = { servicePorts: ports, voiceChat: voice, readGeyserWebrtcPort: () => null, keepsOwnPorts: () => false, server: {}, folder: root, software, port: 10100, probeName: '', allocatedRAM: 2, absolutePath: '/tmp', id: '100', threadsString: '1,2', javaVer: '25' };
+  const ctx = { servicePorts: ports, voiceChat: voice, keepsOwnPorts: () => false, server: {}, folder: root, software, port: 10100, probeName: '', allocatedRAM: 2, absolutePath: '/tmp', id: '100', threadsString: '1,2', javaVer: '25' };
   return vm.runInNewContext(source.slice(start, end) + '\nmakePrefix()', ctx);
 }
 test('adding or removing manually installed Geyser moves only voice UDP when needed', () => temp(root => {
@@ -48,7 +48,7 @@ test('modded and proxy Geyser paths are detected and disabled jars are ignored',
   assert.equal(ports.geyserConfigRel('waterfall'), 'plugins/Geyser-BungeeCord/config.yml');
   assert.equal(ports.isGeyserJar('Geyser-BungeeCord.jar'), true);
 }));
-test('startup preserves both transports or reports game-UDP Query conflict', () => temp(root => {
+test('startup preserves both transports and detects direct port conflicts', () => temp(root => {
   const start = source.indexOf('    function buildGeyserConfig(existingPath, existingText) {');
   const end = source.indexOf('\n    function writeGeyserConfig(', start);
   assert.ok(start > -1 && end > start);
@@ -66,11 +66,8 @@ test('startup preserves both transports or reports game-UDP Query conflict', () 
   ctx.startupFlags = '-DgeyserUdpPort=10100';
   assert.throws(() => ctx.build(file), /startup flag geyserUdpPort/);
   ctx.startupFlags = '';
-  fs.writeFileSync(path.join(root, 'server.properties'), 'enable-query=true\nquery.port=10100\n');
-  assert.match(ctx.build(file), /webrtc-port: 10166/);
   fs.mkdirSync(path.join(root, 'plugins'));
   fs.writeFileSync(path.join(root, 'plugins', 'voicechat-bukkit.jar'), '');
-  assert.throws(() => ctx.build(file), /Geyser port migration failed.*Query/);
   fs.writeFileSync(path.join(root, 'server.properties'), 'enable-query=true\nquery.port=10166\n');
   assert.throws(() => ctx.build(file), /Query and voice chat/);
   assert.match(fs.readFileSync(file, 'utf8'), /port: 10100/);

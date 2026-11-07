@@ -30,17 +30,9 @@ function planGeyserPort(text, port, options = {}) {
   if (transport === 'both') {
     const gamePort = options.gameUdpPort;
     if (!Number.isInteger(gamePort) || gamePort < 1 || gamePort > 65535 || gamePort === port) return { ok: false, reason: 'Simultaneous transport needs a distinct UDP gameplay port.' };
-    let webRtcPort = gamePort;
-    if (options.gameUdpInUse !== false) {
-      if (options.fallbackUdpInUse !== false || !Number.isInteger(options.fallbackUdpPort) ||
-          options.fallbackUdpPort < 1 || options.fallbackUdpPort > 65535 || options.fallbackUdpPort === port) {
-        return { ok: false, reason: 'Both available alternative UDP ports are occupied or their availability is unknown.' };
-      }
-      webRtcPort = options.fallbackUdpPort;
-    }
     const entry = entries['webrtc-port'][0];
-    if (entry) lines[entry.index] = `  webrtc-port: ${webRtcPort}${entry.comment}`;
-    else lines.splice(end, 0, `  webrtc-port: ${webRtcPort}`);
+    if (entry) lines[entry.index] = `  webrtc-port: ${gamePort}${entry.comment}`;
+    else lines.splice(end, 0, `  webrtc-port: ${gamePort}`);
   }
   return { ok: true, text: lines.join(newline) };
 }
