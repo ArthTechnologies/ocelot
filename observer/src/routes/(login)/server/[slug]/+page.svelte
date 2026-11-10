@@ -90,6 +90,7 @@
 
   let secret = "";
   let geyser = false;
+  let bedrockPort: number | null = null;
   let baseurl = apiurl;
   let subdomain = undefined;
   let memoryStats = [];
@@ -187,6 +188,8 @@
       if (response.specialPlugins != undefined) {
         geyser = response.specialPlugins.includes("geyser");
       }
+
+      bedrockPort = response.bedrockPort ?? null;
 
       //set state to response
       state = response.state;
@@ -575,7 +578,7 @@
       class="right-side flex flex-col items-center place-content-start mb-20 lg:pl-0 mt-[3.75rem] lg:mt-0 gap-5 w-full lg:w-[18.5rem] xl:w-[19.75rem]"
     >
       <div class="right-side-cards space-y-5 w-full">
-    <ServerInfo {name} {address} {port} {subdomain} {modded} {geyser} description={rawDesc} />
+    <ServerInfo {name} {address} {port} {subdomain} {modded} {geyser} {bedrockPort} description={rawDesc} />
 
     <PlayerList {id}/>
       </div>

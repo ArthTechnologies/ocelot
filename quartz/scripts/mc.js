@@ -23,6 +23,7 @@ const { randomBytes } = require("crypto");
 const { stat } = require("fs");
 const writeJSON = require("./utils.js").writeJSON;
 const geyserCompat = require("./geyserCompat.js").createGeyserCompat();
+const geyserPort = require("./geyserPort.js");
 let terminalOutput = [];
 let terminalInput = "";
 
@@ -253,6 +254,7 @@ function checkServer(id) {
   //show either way; only the cx_ copy is auto-updated)
   if (
     fs.existsSync(`servers/${id}/plugins/cx_geyser-spigot_Geyser.jar`) ||
+    fs.existsSync(`servers/${id}/plugins/cx_geyser-velocity_Geyser.jar`) ||
     manualBridge.findManual(`servers/${id}/plugins`).some((entry) => entry.product === "geyser" && !entry.disabled)
   ) {
     server.specialPlugins.push("geyser");
@@ -263,7 +265,14 @@ function checkServer(id) {
     specialDatapacks: server.specialDatapacks,
     specialPlugins: server.specialPlugins,
     state: states[id],
+    bedrockPort: readBedrockPort(id, server),
   };
+}
+function readBedrockPort(id, server) {
+  if (server.differentGeyserPort !== 1 && server.differentGeyserPort !== 2) return null;
+  const dir = server.software === "velocity" ? "Geyser-Velocity" : "Geyser-Spigot";
+  try { return geyserPort.configuredPort(fs.readFileSync(`servers/${id}/plugins/${dir}/config.yml`, "utf8")); }
+  catch (_) { return null; }
 }
 // Forge/NeoForge 1.17+ launch from an argfile inside
 // libraries/net/{minecraftforge/forge,neoforged/neoforge}/<build>/unix_args.txt.
@@ -630,7 +639,7 @@ function run(
     // Probe containers have an owned name so cleanup never kills by port.
     const probeName = server.geyserProbe === true && /^\d+$/.test(String(id))
       ? ` --name quartz-geyser-probe-${id}` : "";
-    let prefix = `docker run${probeName} -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + voiceChat.VOICE_PORT_OFFSET}:${port + voiceChat.VOICE_PORT_OFFSET}/udp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
+    let prefix = `docker run${probeName} -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + 66}:${port + 66}/udp -p ${port + voiceChat.VOICE_PORT_OFFSET}:${port + voiceChat.VOICE_PORT_OFFSET}/udp -p ${port + voiceChat.VOICE_PORT_OFFSET}:${port + voiceChat.VOICE_PORT_OFFSET}/tcp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
     console.log("prefix: " + prefix);
 
     let doneInstallingServer = false;
@@ -1010,6 +1019,112 @@ function run(
     configureVoiceChat(id, folder, software, port, server, {
       awaitingModpack: c == "modded" && isNew && modpackURL != undefined,
     });
+    function buildGeyserConfig(existingPath) {
+      //re-reads the existing config (if any) rather than the template, so a
+      //re-applied port doesn't clobber other settings a user changed in it
+      var configText = fs.existsSync(existingPath)
+        ? fs.readFileSync(existingPath, "utf8")
+        : fs.readFileSync("assets/template/geyserconfig.yml", "utf8");
+      return geyserPort.updateConfig(configText, geyserPort.selectedPort(port, server.differentGeyserPort),
+        server.differentGeyserPort === 1 || server.differentGeyserPort === 2);
+    }
+
+    const geyserStampedJar = fs.readdirSync("assets/jars").find(f => f.startsWith("geyser-spigot-") && f.endsWith(".jar"));
+
+    if (software == "paper" || software == "spigot") {
+      if (
+        geyserStampedJar &&
+        (fs.existsSync(folder + "/plugins/cx_geyser-spigot_Geyser.jar") ||
+          isNew)
+      ) {
+        fs.copyFileSync(
+          "assets/jars/" + geyserStampedJar,
+          folder + "/plugins/cx_geyser-spigot_Geyser.jar"
+        );
+        fs.copyFileSync(
+          "assets/jars/floodgate-spigot.jar",
+          folder + "/plugins/cx_floodgate-spigot_Floodgate.jar"
+        );
+        try {
+          const tag = geyserStampedJar.replace("geyser-spigot-", "").replace(".jar", "");
+          const decoded = Buffer.from(tag, "base64").toString("utf8");
+          const colonIdx = decoded.indexOf(":");
+          const buildNumber = decoded.slice(0, colonIdx);
+          const timestamp = decoded.slice(colonIdx + 1);
+          const date = new Date(timestamp);
+          const dateStr = date.toLocaleString("en-US", { month: "long", day: "numeric" });
+          setTimeout(() => {
+            terminalOutput[id] += `\n[Arth]: Geyser build ${buildNumber} from ${dateStr} is installed`;
+          }, 2000);
+        } catch (_) {}
+      }
+      //create /plugins/Geyser-Spigot/
+      if (!fs.existsSync(folder + "/plugins/Geyser-Spigot")) {
+        fs.mkdirSync(folder + "/plugins/Geyser-Spigot");
+      }
+      if (!keepsOwnPorts(server) || server.differentGeyserPort === 1 || server.differentGeyserPort === 2) {
+        fs.writeFileSync(
+          folder + "/plugins/Geyser-Spigot/config.yml",
+          buildGeyserConfig(folder + "/plugins/Geyser-Spigot/config.yml")
+        );
+      }
+
+      fs.copyFile(
+        "assets/template/downloading/cx_geyser-spigot_Geyser.jar",
+        folder + "/plugins/cx_geyser-spigot_Geyser.jar",
+        (err) => {}
+      );
+
+      fs.copyFile(
+        "assets/template/downloading/cx_floodgate-spigot_Floodgate.jar",
+        folder + "/plugins/cx_floodgate-spigot_Floodgate.jar",
+        (err) => {}
+      );
+    } else if (software == "velocity") {
+      if (
+        fs.existsSync("assets/jars/cx_geyser-velocity_Geyser.jar") &&
+        (fs.existsSync(folder + "/plugins/cx_geyser-velocity_Geyser.jar") ||
+          isNew)
+      ) {
+        if (!isNew) {
+          fs.unlinkSync(folder + "/plugins/cx_geyser-velocity_Geyser.jar");
+          fs.unlinkSync(
+            folder + "/plugins/cx_floodgate-velocity_Floodgate.jar"
+          );
+        }
+        fs.copyFileSync(
+          "assets/jars/cx_geyser-velocity_Geyser.jar",
+          folder + "/plugins/cx_geyser-velocity_Geyser.jar"
+        );
+        fs.copyFileSync(
+          "assets/jars/cx_floodgate-velocity_Floodgate.jar",
+          folder + "/plugins/cx_floodgate-velocity_Floodgate.jar"
+        );
+      }
+      //create /plugins/Geyser-Spigot/
+      if (!fs.existsSync(folder + "/plugins/Geyser-Velocity")) {
+        fs.mkdirSync(folder + "/plugins/Geyser-Velocity");
+      }
+      if (!keepsOwnPorts(server) || server.differentGeyserPort === 1 || server.differentGeyserPort === 2) {
+        fs.writeFileSync(
+          folder + "/plugins/Geyser-Velocity/config.yml",
+          buildGeyserConfig(folder + "/plugins/Geyser-Velocity/config.yml")
+        );
+      }
+      fs.copyFile(
+        "assets/template/downloading/cx_geyser-velocity_Geyser.jar",
+        folder + "/plugins/cx_geyser-velocity_Geyser.jar",
+        (err) => {}
+      );
+
+      fs.copyFile(
+        "assets/template/downloading/cx_floodgate-velocity_Floodgate.jar",
+        folder + "/plugins/cx_floodgate-velocity_Floodgate.jar",
+        (err) => {}
+      );
+    }
+
+
     //copy /assets/template/Geyser-Spigot.jar to folder/plugins
 
     let ls;
@@ -1389,116 +1504,6 @@ ls.stderr.on("data", data => {
       }
     }
 
-    function buildGeyserConfig(existingPath) {
-      //re-reads the existing config (if any) rather than the template, so a
-      //re-applied port doesn't clobber other settings a user changed in it
-      var configText = fs.existsSync(existingPath)
-        ? fs.readFileSync(existingPath, "utf8")
-        : fs.readFileSync("assets/template/geyserconfig.yml", "utf8");
-      var configLines = configText.split("\n");
-      //find by content, not a hardcoded index - the "bedrock:" port comes
-      //before the unrelated "remote:" port, so the first match is correct
-      var portIdx = configLines.findIndex((line) => line.trim().startsWith("port:"));
-      if (portIdx !== -1) {
-        configLines[portIdx] = "  port: " + port;
-      }
-      return configLines.join("\n");
-    }
-
-    const geyserStampedJar = fs.readdirSync("assets/jars").find(f => f.startsWith("geyser-spigot-") && f.endsWith(".jar"));
-
-    if (software == "paper" || software == "spigot") {
-      if (
-        geyserStampedJar &&
-        (fs.existsSync(folder + "/plugins/cx_geyser-spigot_Geyser.jar") ||
-          isNew)
-      ) {
-        fs.copyFileSync(
-          "assets/jars/" + geyserStampedJar,
-          folder + "/plugins/cx_geyser-spigot_Geyser.jar"
-        );
-        fs.copyFileSync(
-          "assets/jars/floodgate-spigot.jar",
-          folder + "/plugins/cx_floodgate-spigot_Floodgate.jar"
-        );
-        try {
-          const tag = geyserStampedJar.replace("geyser-spigot-", "").replace(".jar", "");
-          const decoded = Buffer.from(tag, "base64").toString("utf8");
-          const colonIdx = decoded.indexOf(":");
-          const buildNumber = decoded.slice(0, colonIdx);
-          const timestamp = decoded.slice(colonIdx + 1);
-          const date = new Date(timestamp);
-          const dateStr = date.toLocaleString("en-US", { month: "long", day: "numeric" });
-          setTimeout(() => {
-            terminalOutput[id] += `\n[Arth]: Geyser build ${buildNumber} from ${dateStr} is installed`;
-          }, 2000);
-        } catch (_) {}
-      }
-      //create /plugins/Geyser-Spigot/
-      if (!fs.existsSync(folder + "/plugins/Geyser-Spigot")) {
-        fs.mkdirSync(folder + "/plugins/Geyser-Spigot");
-      }
-      if (!keepsOwnPorts(server)) {
-        fs.writeFileSync(
-          folder + "/plugins/Geyser-Spigot/config.yml",
-          buildGeyserConfig(folder + "/plugins/Geyser-Spigot/config.yml")
-        );
-      }
-
-      fs.copyFile(
-        "assets/template/downloading/cx_geyser-spigot_Geyser.jar",
-        folder + "/plugins/cx_geyser-spigot_Geyser.jar",
-        (err) => {}
-      );
-
-      fs.copyFile(
-        "assets/template/downloading/cx_floodgate-spigot_Floodgate.jar",
-        folder + "/plugins/cx_floodgate-spigot_Floodgate.jar",
-        (err) => {}
-      );
-    } else if (software == "velocity") {
-      if (
-        fs.existsSync("assets/jars/cx_geyser-velocity_Geyser.jar") &&
-        (fs.existsSync(folder + "/plugins/cx_geyser-velocity_Geyser.jar") ||
-          isNew)
-      ) {
-        if (!isNew) {
-          fs.unlinkSync(folder + "/plugins/cx_geyser-velocity_Geyser.jar");
-          fs.unlinkSync(
-            folder + "/plugins/cx_floodgate-velocity_Floodgate.jar"
-          );
-        }
-        fs.copyFileSync(
-          "assets/jars/cx_geyser-velocity_Geyser.jar",
-          folder + "/plugins/cx_geyser-velocity_Geyser.jar"
-        );
-        fs.copyFileSync(
-          "assets/jars/cx_floodgate-velocity_Floodgate.jar",
-          folder + "/plugins/cx_floodgate-velocity_Floodgate.jar"
-        );
-      }
-      //create /plugins/Geyser-Spigot/
-      if (!fs.existsSync(folder + "/plugins/Geyser-Velocity")) {
-        fs.mkdirSync(folder + "/plugins/Geyser-Velocity");
-      }
-      if (!keepsOwnPorts(server)) {
-        fs.writeFileSync(
-          folder + "/plugins/Geyser-Velocity/config.yml",
-          buildGeyserConfig(folder + "/plugins/Geyser-Velocity/config.yml")
-        );
-      }
-      fs.copyFile(
-        "assets/template/downloading/cx_geyser-velocity_Geyser.jar",
-        folder + "/plugins/cx_geyser-velocity_Geyser.jar",
-        (err) => {}
-      );
-
-      fs.copyFile(
-        "assets/template/downloading/cx_floodgate-velocity_Floodgate.jar",
-        folder + "/plugins/cx_floodgate-velocity_Floodgate.jar",
-        (err) => {}
-      );
-    }
 
 
 

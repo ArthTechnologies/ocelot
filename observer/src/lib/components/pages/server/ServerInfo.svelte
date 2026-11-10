@@ -13,6 +13,7 @@
     export let subdomain = undefined;
     export let modded = false;
     export let geyser = false;
+    export let bedrockPort = null;
     export let description = "";
 
     let icon = "/images/placeholder.webp";
@@ -238,7 +239,7 @@
                 <div class="flex justify-between">
                   <div class="font-mono text-sm  text-white  rounded flex gap-1 items-center -mt-1">
 {subdomain == undefined ? address : subdomain + "." + address}
-                  <CopyButton text={subdomain == undefined ? address + ":" + port : subdomain + "." + address} size="16" class="cursor-pointer"
+                  <CopyButton text={bedrockPort != null ? (subdomain == undefined ? address : subdomain + "." + address) + ":" + bedrockPort : (subdomain == undefined ? address + ":" + port : subdomain + "." + address)} size="16" class="cursor-pointer"
                   />
             
                 </div>
@@ -251,8 +252,8 @@
                 </span>
                 <div class="flex justify-between">
                   <div class="font-mono text-sm  text-white  rounded flex gap-1 items-center -mt-1">
-{subdomain == undefined ? port : 19132}
-                  <CopyButton text={subdomain == undefined ? address + ":" + port : subdomain + "." + address} size="16" class="cursor-pointer"
+{bedrockPort ?? (subdomain == undefined ? port : 19132)}
+                  <CopyButton text={bedrockPort != null ? (subdomain == undefined ? address : subdomain + "." + address) + ":" + bedrockPort : (subdomain == undefined ? address + ":" + port : subdomain + "." + address)} size="16" class="cursor-pointer"
                   />
             
                 </div>
