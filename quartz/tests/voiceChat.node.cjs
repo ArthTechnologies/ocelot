@@ -344,6 +344,7 @@ test('stop and voice-port verbs are approval-only: listed for Vega, never direct
     }
     if (name === './geyserProbe.js') return require('../scripts/geyserProbe.js');
     if (name === './staffCloneAction.js') return { createCloneAction: () => ({}) };
+    if (name === './staleStartKillAction.js') return { createStaleStartKillAction: () => ({}) };
     return {};
   } };
   vm.runInNewContext(fs.readFileSync(registryFile, 'utf8'), sandbox);
