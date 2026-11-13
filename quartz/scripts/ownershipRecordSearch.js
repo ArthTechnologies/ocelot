@@ -29,11 +29,13 @@ function search({ accountId, username } = {}) {
   let fileCount = 0, bytes = 0, limited = false, exactAccount = false, exactIdentifier = false;
   const exactAccountRecords = new Set();
   const mark = (loc, reason) => { scope[loc].status = 'incomplete'; if (!scope[loc].reasons.includes(reason)) scope[loc].reasons.push(reason); };
-  function hit(loc, record, field, kind) {
-    if (kind === 'exact_account_id') exactIdentifier = true;
+  function hit(loc, record, field, kind, candidate) {
+    if (kind === 'exact_account_id' || kind === 'exact_identifier_cell') exactIdentifier = true;
     if ((loc === 'accounts' || loc === 'accounts.tsv') && field === 'accountId' && kind === 'exact_account_id') { exactAccount = true; exactAccountRecords.add(loc + ':' + record); }
     if (matches.length >= MAX_MATCHES) { limited = true; mark(loc, 'match_limit'); return; }
-    matches.push({ source: loc, record, field, kind });
+    const item = { source: loc, record, field, kind };
+    if (candidate !== undefined) item.candidate = candidate;
+    matches.push(item);
   }
   function usernameMatch(value) {
     if (!needle || typeof value !== 'string') return null;
@@ -157,14 +159,61 @@ function search({ accountId, username } = {}) {
   });
   if (exactAccount) scope['accounts.tsv'] = { status: 'skipped', reasons: ['exact_account_already_found'] };
   else single('accounts.tsv', 'accounts.tsv', raw => {
-    const lines = raw.split(/\r?\n/), header = lines.shift().split('\t');
-    if (header[0] !== 'id' || header[1] !== 'username') { mark('accounts.tsv', 'invalid_header'); return; }
-    for (const line of lines) {
-      if (!line) continue; const cols=line.split('\t');
-      if (cols.length < 2) { mark('accounts.tsv','invalid_record'); continue; }
-      // Only id and username: TSV contains token, salt and password columns.
-      inspectId('accounts.tsv',cols[1], 'accountId',cols[0]);
-      inspectName('accounts.tsv',cols[1], 'account',cols[1]);
+    const lines = raw.split(/\r?\n/);
+    const columns = lines[0].split('\t').map(x => x.trim().toLowerCase());
+    // The current producer uses id, username, billingEmail, servers, ...;
+    // named fields may also be reordered. Duplicate names are not reliable.
+    const unique = name => columns.indexOf(name) === columns.lastIndexOf(name) ? columns.indexOf(name) : -1;
+    const idColumn = unique('id') >= 0 ? unique('id') : unique('accountid');
+    const usernameColumn = unique('username');
+    const serversColumn = unique('servers');
+    const hasHeader = idColumn >= 0 || usernameColumn >= 0 || serversColumn >= 0;
+    const credibleName = value => typeof value === 'string' && /^(?:email|google|discord):[A-Za-z0-9_.@+\-]{1,254}$/i.test(value);
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index]; if (!line) continue;
+      const cells = line.split('\t');
+      const record = `line ${index + 1}`;
+      // Match every cell, including otherwise unrecognised fields, without
+      // returning the matching cell: it may be a password, token or salt.
+      const exact = !!accountId && cells.some(cell => cell === accountId);
+      const substring = !!accountId && cells.some(cell => cell !== accountId && cell.includes(accountId));
+      if (substring) hit('accounts.tsv', record, 'id_mention', 'id_substring_mention');
+      if (hasHeader && index === 0) {
+        if (exact) { hit('accounts.tsv', record, 'id_mention', 'exact_identifier_cell'); mark('accounts.tsv', 'unclassified_id_mention'); }
+        continue;
+      }
+      // Headerless rows matching the current writer's complete positional
+      // structure can be interpreted cautiously. Other layouts remain
+      // searchable for ID mentions, but their columns are not identified.
+      const canonical = !hasHeader && cells.length >= 11 && /^acc_[A-Za-z0-9_-]+$/.test(cells[0]) && credibleName(cells[1]);
+      const rowIdColumn = hasHeader ? idColumn : canonical ? 0 : -1;
+      const rowNameColumn = hasHeader ? usernameColumn : canonical ? 1 : -1;
+      const rowServersColumn = hasHeader ? serversColumn : canonical ? 3 : -1;
+      if (!hasHeader && !canonical) mark('accounts.tsv', 'unrecognized_columns');
+      if (hasHeader && (idColumn < 0 || usernameColumn < 0)) mark('accounts.tsv', 'unrecognized_columns');
+      if (hasHeader && cells.length <= Math.max(idColumn, usernameColumn, serversColumn)) mark('accounts.tsv', 'invalid_record');
+      if (exact) {
+        if (rowIdColumn >= 0 && cells[rowIdColumn] === accountId) hit('accounts.tsv', record, 'accountId', 'exact_account_id');
+        else { hit('accounts.tsv', record, 'id_mention', 'exact_identifier_cell'); mark('accounts.tsv', 'unclassified_id_mention'); }
+      }
+      const name = rowNameColumn >= 0 ? cells[rowNameColumn] : null;
+      let nameKind = null;
+      if (credibleName(name)) {
+        const bare = name.replace(/^(email|discord|google):/i, '');
+        nameKind = usernameMatch(bare);
+        if (nameKind || exact || substring) hit('accounts.tsv', record, 'account', nameKind || 'related_username_candidate', name);
+      } else if (name && rowNameColumn >= 0) mark('accounts.tsv', 'unrecognized_username');
+      // Only a recognised servers column is interpreted; numbers in other
+      // fields may be free-slot counts, timestamps, tokens or passwords.
+      if ((exact || substring || nameKind) && rowServersColumn >= 0 && cells[rowServersColumn]) {
+        const slots = cells[rowServersColumn].split(',');
+        if (slots.every(slot => /^\d{1,9}(?::freed)?$/.test(slot))) {
+          for (const slot of slots) {
+            hit('accounts.tsv', record, 'server_slot', 'possible_server_slot', slot);
+            if (matches.length >= MAX_MATCHES) { limited = true; mark('accounts.tsv', 'match_limit'); break; }
+          }
+        } else mark('accounts.tsv', 'unrecognized_servers');
+      }
     }
   });
   const complete = !limited && Object.values(scope).every(x => x.status !== 'incomplete' && x.status !== 'skipped');

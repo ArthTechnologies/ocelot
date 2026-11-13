@@ -124,8 +124,67 @@ test('unknown grant shapes and TSV headers cannot produce a confident negative',
   put('servers/20/server.json',{accountId:'other',allowedAccounts:{accountId:owner}});
   put('trashbin/21-email:another/server.json',{accountId:'other',allowedAccounts:[42]});
   fs.writeFileSync('servers.tsv','id\towner\n23\tother\n');
-  fs.writeFileSync('accounts.tsv','username\tid\nexample\tother\n');
+  fs.writeFileSync('accounts.tsv','unrecognized\tcolumns\nexample\tother\n');
   const found=search({accountId:owner});
   assert.equal(found.complete,false); assert.equal(found.exactIdentifierFound,null); assert.equal(found.exactAccountRecord,'unknown');
   for (const source of ['accounts','servers','trashbin','servers.tsv','accounts.tsv']) assert.equal(found.scope[source].status,'incomplete');
+}));
+
+test('reordered TSV headers find exact ID, username and possible server slots without secrets', fixture(async () => {
+  fs.writeFileSync('accounts.tsv', `password\tservers\tusername\ttoken\tid\tsalt\nPASS_SECRET\t11,12:freed\temail:emmonton@example.com\tTOKEN_SECRET\t${owner}\tSALT_SECRET\n`);
+  const found=search({accountId:owner});
+  assert.equal(found.exactAccountRecord,'found'); assert.equal(found.scope['accounts.tsv'].status,'complete');
+  assert.ok(found.matches.some(m=>m.source==='accounts.tsv' && m.kind==='exact_account_id' && m.record==='line 2'));
+  assert.ok(found.matches.some(m=>m.field==='account' && m.candidate==='email:emmonton@example.com'));
+  assert.deepEqual(found.matches.filter(m=>m.kind==='possible_server_slot').map(m=>m.candidate),['11','12:freed']);
+  assert.doesNotMatch(JSON.stringify(found),/PASS_SECRET|TOKEN_SECRET|SALT_SECRET/);
+}));
+test('headerless canonical rows retain the first row and label slots as possible', fixture(async () => {
+  fs.writeFileSync('accounts.tsv',`${owner}\temail:emmonton@example.com\temmonton@example.com\t11\t0\t0\t0\tTOKEN_SECRET\tSALT_SECRET\tPASS_SECRET\t0\n`);
+  const found=search({accountId:owner}); assert.equal(found.exactAccountRecord,'found');
+  assert.ok(found.matches.some(m=>m.record==='line 1' && m.field==='accountId' && m.kind==='exact_account_id'));
+  assert.ok(found.matches.some(m=>m.field==='account' && m.candidate==='email:emmonton@example.com'));
+  assert.ok(found.matches.some(m=>m.field==='server_slot' && m.candidate==='11' && m.kind==='possible_server_slot'));
+  assert.doesNotMatch(JSON.stringify(found),/TOKEN_SECRET|SALT_SECRET|PASS_SECRET/);
+}));
+test('substring mentions do not become exact IDs or expose arbitrary numeric and secret cells', fixture(async () => {
+  fs.writeFileSync('accounts.tsv',`unknown\tformat\nq\tpassword_${owner}_suffix\t11\tTOKEN_SECRET\n`);
+  const found=search({accountId:owner});
+  assert.ok(found.matches.some(m=>m.kind==='id_substring_mention' && m.record==='line 2'));
+  assert.equal(found.exactIdentifierFound,null); assert.equal(found.exactAccountRecord,'unknown');
+  assert.equal(found.matches.some(m=>m.kind==='possible_server_slot'),false);
+  assert.doesNotMatch(JSON.stringify(found),/TOKEN_SECRET|password_/);
+}));
+test('an exact ID in a non-ID field is a mention, not an account identity', fixture(async () => {
+  fs.writeFileSync('accounts.tsv',`id\tusername\tservers\ttoken\tpassword\nother\tdiscord:bulbatrainer\t11\t${owner}\tPASS_SECRET\n`);
+  const found=search({accountId:owner}); assert.equal(found.exactIdentifierFound,true); assert.equal(found.exactAccountRecord,'unknown');
+  assert.ok(found.matches.some(m=>m.kind==='exact_identifier_cell' && m.field==='id_mention'));
+  assert.equal(found.matches.some(m=>m.kind==='exact_account_id'),false);
+  assert.ok(found.matches.some(m=>m.kind==='related_username_candidate' && m.candidate==='discord:bulbatrainer'));
+  assert.doesNotMatch(JSON.stringify(found),/PASS_SECRET/);
+}));
+test('decoded username candidates are found even when the ID is absent', fixture(async () => {
+  fs.writeFileSync('accounts.tsv',`id\tusername\tservers\nother\temail:emmonton@example.com\t11\n`);
+  const found=search({accountId:owner}); assert.equal(found.exactIdentifierFound,false); assert.equal(found.exactAccountRecord,'not_found');
+  assert.ok(found.matches.some(m=>m.kind==='decoded_prefix_candidate' && m.candidate==='email:emmonton@example.com'));
+  assert.ok(found.matches.some(m=>m.kind==='possible_server_slot' && m.candidate==='11'));
+}));
+test('unrecognised layouts and truncated or unsafe TSV data do not yield confident negatives', fixture(async () => {
+  fs.writeFileSync('accounts.tsv',`mystery\tfield\nanything\t${owner}\n`);
+  let found=search({accountId:owner}); assert.equal(found.exactIdentifierFound,true); assert.equal(found.exactAccountRecord,'unknown');
+  assert.ok(found.scope['accounts.tsv'].reasons.includes('unrecognized_columns'));
+  fs.writeFileSync('accounts.tsv','id\tusername\tservers\nother\n');
+  found=search({accountId:owner}); assert.equal(found.exactIdentifierFound,null); assert.equal(found.exactAccountRecord,'unknown');
+  fs.unlinkSync('accounts.tsv'); fs.symlinkSync('/etc/passwd','accounts.tsv');
+  found=search({accountId:owner}); assert.equal(found.scope['accounts.tsv'].status,'incomplete'); assert.equal(found.exactAccountRecord,'unknown');
+}));
+test('creation survey surfaces safe legacy TSV evidence for an ownership conflict', fixture(async ({put}) => {
+  put('accounts/discord:bulbatrainer.json',{accountId:'other',email:'bulba@example',token:'LIVE_TOKEN',servers:['11'],freeServers:0});
+  put('servers/11/server.json',{id:'11',accountId:owner,allowedAccounts:''});
+  fs.writeFileSync('accounts.tsv',`${owner}\temail:emmonton@example.com\temmonton@example.com\t11\t0\t0\t0\tTSV_TOKEN\tTSV_SALT\tTSV_PASSWORD\t0\n`);
+  const result=await survey({id:'11',accountName:'discord:bulbatrainer',config:{mode:'provider'},stripe:{},inputs:{}});
+  const evidence=result.ownershipConflict.evidence;
+  assert.equal(evidence.exactAccountRecord,'found');
+  assert.ok(evidence.matches.some(m=>m.source==='accounts.tsv' && m.kind==='possible_server_slot' && m.candidate==='11'));
+  assert.doesNotMatch(JSON.stringify(result),/LIVE_TOKEN|TSV_TOKEN|TSV_SALT|TSV_PASSWORD/);
 }));
