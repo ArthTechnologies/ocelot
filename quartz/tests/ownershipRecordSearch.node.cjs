@@ -127,7 +127,9 @@ test('unknown grant shapes and TSV headers cannot produce a confident negative',
   fs.writeFileSync('accounts.tsv','unrecognized\tcolumns\nexample\tother\n');
   const found=search({accountId:owner});
   assert.equal(found.complete,false); assert.equal(found.exactIdentifierFound,null); assert.equal(found.exactAccountRecord,'unknown');
-  for (const source of ['accounts','servers','trashbin','servers.tsv','accounts.tsv']) assert.equal(found.scope[source].status,'incomplete');
+  for (const source of ['accounts','servers','trashbin','servers.tsv']) assert.equal(found.scope[source].status,'incomplete');
+  assert.equal(found.scope['accounts.tsv'].status,'complete');
+  assert.equal(found.scope['accounts.tsv'].interpretation.status,'incomplete');
 }));
 
 test('reordered TSV headers find exact ID, username and possible server slots without secrets', fixture(async () => {
@@ -151,7 +153,7 @@ test('substring mentions do not become exact IDs or expose arbitrary numeric and
   fs.writeFileSync('accounts.tsv',`unknown\tformat\nq\tpassword_${owner}_suffix\t11\tTOKEN_SECRET\n`);
   const found=search({accountId:owner});
   assert.ok(found.matches.some(m=>m.kind==='id_substring_mention' && m.record==='line 2'));
-  assert.equal(found.exactIdentifierFound,null); assert.equal(found.exactAccountRecord,'unknown');
+  assert.equal(found.exactIdentifierFound,false); assert.equal(found.exactAccountRecord,'unknown');
   assert.equal(found.matches.some(m=>m.kind==='possible_server_slot'),false);
   assert.doesNotMatch(JSON.stringify(found),/TOKEN_SECRET|password_/);
 }));
@@ -172,9 +174,10 @@ test('decoded username candidates are found even when the ID is absent', fixture
 test('unrecognised layouts and truncated or unsafe TSV data do not yield confident negatives', fixture(async () => {
   fs.writeFileSync('accounts.tsv',`mystery\tfield\nanything\t${owner}\n`);
   let found=search({accountId:owner}); assert.equal(found.exactIdentifierFound,true); assert.equal(found.exactAccountRecord,'unknown');
-  assert.ok(found.scope['accounts.tsv'].reasons.includes('unrecognized_columns'));
+  assert.ok(found.scope['accounts.tsv'].interpretation.reasons.includes('unrecognized_columns'));
   fs.writeFileSync('accounts.tsv','id\tusername\tservers\nother\n');
-  found=search({accountId:owner}); assert.equal(found.exactIdentifierFound,null); assert.equal(found.exactAccountRecord,'unknown');
+  found=search({accountId:owner}); assert.equal(found.exactIdentifierFound,false); assert.equal(found.exactAccountRecord,'not_found');
+  assert.equal(found.scope['accounts.tsv'].interpretation.status,'incomplete');
   fs.unlinkSync('accounts.tsv'); fs.symlinkSync('/etc/passwd','accounts.tsv');
   found=search({accountId:owner}); assert.equal(found.scope['accounts.tsv'].status,'incomplete'); assert.equal(found.exactAccountRecord,'unknown');
 }));
@@ -187,4 +190,74 @@ test('creation survey surfaces safe legacy TSV evidence for an ownership conflic
   assert.equal(evidence.exactAccountRecord,'found');
   assert.ok(evidence.matches.some(m=>m.source==='accounts.tsv' && m.kind==='possible_server_slot' && m.candidate==='11'));
   assert.doesNotMatch(JSON.stringify(result),/LIVE_TOKEN|TSV_TOKEN|TSV_SALT|TSV_PASSWORD/);
+}));
+
+
+test('blank-first-line synthetic TSV reports whole-file absence independently of columns', fixture(async () => {
+  const lines = Array.from({length:801}, (_, i) => `acc_test${i}\tname${i}\tmail${i}\t${i}\t0\t0\t0\ttoken${i}\tsalt${i}\tpassword${i}\t0`);
+  fs.writeFileSync('accounts.tsv', '\n' + lines.join('\n') + '\n');
+  const result = search({accountId:owner}); const evidence = result.scope['accounts.tsv'];
+  assert.equal(evidence.status,'complete'); assert.equal(evidence.rawSearch.status,'complete');
+  assert.equal(evidence.rawSearch.accountIdSubstring,'not_found'); assert.equal(evidence.rawSearch.accountIdSubstringCaseInsensitive,'not_found');
+  assert.equal(evidence.rawSearch.usernameSubstringCaseInsensitive,'not_found');
+  assert.equal(evidence.interpretation.status,'incomplete'); assert.equal(result.exactAccountRecord,'not_found');
+  assert.doesNotMatch(JSON.stringify(result),/token[0-9]|salt[0-9]|password[0-9]/);
+}));
+test('unknown columns still report ID substring and decoded username mentions without raw cells', fixture(async () => {
+  fs.writeFileSync('accounts.tsv', `mystery\tfield\nother\tTOKEN_${owner}_SECRET\nother\tpassword_EMMONTO_SECRET\n`);
+  const result=search({accountId:owner}), tsv=result.scope['accounts.tsv'];
+  assert.equal(tsv.status,'complete'); assert.equal(tsv.rawSearch.accountIdSubstring,'found'); assert.equal(tsv.rawSearch.usernameSubstringCaseInsensitive,'found');
+  assert.equal(tsv.interpretation.status,'incomplete'); assert.equal(result.exactAccountRecord,'unknown');
+  assert.ok(result.matches.some(m=>m.source==='accounts.tsv' && m.kind==='id_substring_mention' && m.record==='line 2'));
+  assert.ok(result.matches.some(m=>m.source==='accounts.tsv' && m.kind==='username_substring_mention' && m.record==='line 3'));
+  assert.doesNotMatch(JSON.stringify(result),/TOKEN_|_SECRET|password_/);
+}));
+test('case-insensitive ID mentions are separate from exact case-sensitive identifiers', fixture(async () => {
+  fs.writeFileSync('accounts.tsv',`unknown\t${owner.toUpperCase()}\n`);
+  const result=search({accountId:owner}), raw=result.scope['accounts.tsv'].rawSearch;
+  assert.equal(raw.accountIdSubstring,'not_found'); assert.equal(raw.accountIdSubstringCaseInsensitive,'found');
+  assert.equal(result.exactIdentifierFound,false); assert.ok(result.matches.some(m=>m.kind==='id_case_variant_mention'));
+  assert.equal(result.exactAccountRecord,'unknown');
+}));
+test('raw username search handles explicit username anywhere in a headerless line', fixture(async () => {
+  fs.writeFileSync('accounts.tsv','x\ty\nsecret-DISCORDNAME-value\tz\n');
+  const result=search({username:'DiscordName'});
+  assert.equal(result.scope['accounts.tsv'].rawSearch.usernameSubstringCaseInsensitive,'found');
+  assert.equal(result.scope['accounts.tsv'].rawSearch.accountIdSubstring,'not_requested');
+  assert.ok(result.matches.some(m=>m.kind==='username_substring_mention' && m.record==='line 2'));
+  assert.doesNotMatch(JSON.stringify(result),/secret-|-value/);
+}));
+test('unreadable or oversized TSV cannot claim a completed raw search', fixture(async () => {
+  fs.unlinkSync('accounts.tsv'); fs.symlinkSync('/etc/passwd','accounts.tsv');
+  let raw=search({accountId:owner}).scope['accounts.tsv'].rawSearch;
+  assert.equal(raw.status,'incomplete'); assert.equal(raw.accountIdSubstring,'unknown'); assert.equal(raw.usernameSubstringCaseInsensitive,'unknown');
+  fs.unlinkSync('accounts.tsv'); fs.writeFileSync('accounts.tsv','x'.repeat(1024*1024+1));
+  raw=search({accountId:owner}).scope['accounts.tsv'].rawSearch;
+  assert.equal(raw.status,'incomplete'); assert.equal(raw.accountIdSubstring,'unknown');
+}));
+test('TSV raw findings remain visible through survey ownership conflict', fixture(async ({put}) => {
+  put('accounts/discord:test.json',{accountId:'different',email:'different@example',token:'PRIVATE',servers:['11'],freeServers:0});
+  put('servers/11/server.json',{accountId:owner,allowedAccounts:''});
+  fs.writeFileSync('accounts.tsv', '\nunknown\tx\ny\tSECRET_EMMONTO_VALUE\n');
+  const result=await survey({id:'11',accountName:'discord:test',config:{mode:'provider'},stripe:{},inputs:{}});
+  const raw=result.ownershipConflict.evidence.scope['accounts.tsv'].rawSearch;
+  assert.equal(raw.status,'complete'); assert.equal(raw.accountIdSubstring,'not_found'); assert.equal(raw.usernameSubstringCaseInsensitive,'found');
+  assert.doesNotMatch(JSON.stringify(result),/PRIVATE|SECRET_/);
+}));
+
+
+test('a short or changed read reports the raw TSV search as incomplete', fixture(async () => {
+  fs.writeFileSync('accounts.tsv','x'.repeat(300));
+  const original=fs.readSync;
+  try {
+    fs.readSync=function(fd,buffer,offset,length,position) {
+      const count=original.call(fs,fd,buffer,offset,length,position);
+      return length === 301 ? count - 1 : count;
+    };
+    const result=search({accountId:owner});
+    assert.equal(result.scope['accounts.tsv'].status,'incomplete');
+    assert.equal(result.scope['accounts.tsv'].rawSearch.status,'incomplete');
+    assert.equal(result.scope['accounts.tsv'].rawSearch.accountIdSubstring,'unknown');
+    assert.ok(result.scope['accounts.tsv'].reasons.includes('changed_during_read'));
+  } finally { fs.readSync=original; }
 }));

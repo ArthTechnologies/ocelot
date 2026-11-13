@@ -196,6 +196,7 @@ test('creation survey is directly available through authenticated read-only MCP'
       assert.equal(fs.existsSync('servers/7'), false);
       fs.mkdirSync('servers/7');
       fs.writeFileSync('servers/7/server.json', JSON.stringify({ id:'7', accountId:'acc_dXMtZGFsbGFzLTEqZW1haWw6ZW1tb250bw', allowedAccounts:'' }));
+      fs.writeFileSync('accounts.tsv', '\nunknown\tfields\nother\tsynthetic-token\n');
       const conflictResponse = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
         method:'POST', headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
         body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'survey_server_creation',arguments:{id:'7',account:'email:test'}}})
@@ -204,6 +205,11 @@ test('creation survey is directly available through authenticated read-only MCP'
       const surveyed = JSON.parse(conflict.result.content[0].text);
       assert.equal(surveyed.ownershipConflict.evidence.exactAccountRecord,'not_found');
       assert.equal(surveyed.ownershipConflict.evidence.decoded.usernamePrefix,'emmonto');
+      const rawSearch = surveyed.ownershipConflict.evidence.scope['accounts.tsv'].rawSearch;
+      assert.equal(rawSearch.status,'complete'); assert.equal(rawSearch.accountIdSubstring,'not_found');
+      assert.equal(rawSearch.usernameSubstringCaseInsensitive,'not_found');
+      assert.equal(surveyed.ownershipConflict.evidence.scope['accounts.tsv'].interpretation.status,'incomplete');
+      assert.equal(JSON.stringify(surveyed).includes('synthetic-token'),false);
       assert.equal(JSON.stringify(surveyed).includes('secret-fixture'),false);
     } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
   } finally { process.chdir(cwd); fs.rmSync(tmp,{recursive:true,force:true}); }
