@@ -1,14 +1,6 @@
-// Shared predicates deliberately retain the creation route's current comparisons.
+const { decide } = require('./serverCreationDecision.js');
 const fs = require('fs');
 const path = require('path');
-function ownsSlot(account, id) { return JSON.stringify(account.servers).includes(id); }
-function creationBranch(mode, account, max, count) {
-  if ((mode === 'solo' || (account.servers.length == account.freeServers && account.freeServers > 0)) &&
-      (max > count || max == undefined || count == undefined)) return 'free';
-  if (max < count) return 'capacity';
-  return 'stripe';
-}
-function stripeEligible(subs, free, full) { return subs + free > full; }
 function isAllowed(server, id) { return !!id && typeof server.allowedAccounts === 'string' && server.allowedAccounts.split(',').includes(id); }
 function readJson(file, optional = false) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -30,13 +22,13 @@ async function survey({ id, accountName, config, stripe, inputs }) {
   if (config.mode === 'solo' && accountName !== 'noemail') { const e = new Error('Solo mode uses the noemail account.'); e.status = 400; throw e; }
   const account = readJson(path.join('accounts', accountName + '.json'), true);
   if (!account) { const e = new Error('Account not found.'); e.status = 404; throw e; }
-  if (!Array.isArray(account.servers)) throw new Error('Account server list is missing or invalid.');
+  const infoEntries = Array.isArray(account.servers) ? account.servers : [];
   const targetPath = `servers/${id}/server.json`;
   const targetExists = exists(targetPath);
   const server = readJson(targetPath, true);
   if (targetExists && (!server || typeof server !== 'object' || Array.isArray(server))) throw new Error('Server evidence is invalid.');
   let linked = [];
-  let infoUncertain = false;
+  let infoUncertain = !Array.isArray(account.servers);
   // A bad linked account prevents a reliable info/list verdict, but should
   // not conceal independently observable existence or creation evidence.
   try {
@@ -49,7 +41,7 @@ async function survey({ id, accountName, config, stripe, inputs }) {
   const linkedNames = linked.map(x => x.file.replace(/\.json$/, ''));
   let trash = false;
   try { trash = linkedNames.some(name => exists(`trashbin/${id}-${name}`)); } catch (_) { infoUncertain = true; }
-  const entry = account.servers.find(x => String(x) === id || String(x) === `${id}:freed`);
+  const entry = infoEntries.find(x => String(x) === id || String(x) === `${id}:freed`);
   const cloneListed = !!(server && server.staffClone === true && server.adminServer === true && account.adminAccess === true && isAllowed(server, account.accountId));
   const soloAutoListed = config.mode === 'solo' && !server && exists(`servers/${id}`);
   const listed = entry !== undefined || cloneListed || soloAutoListed;
@@ -100,59 +92,61 @@ async function survey({ id, accountName, config, stripe, inputs }) {
     (typeof account.token === 'string' && (server.accountId == account.accountId || (server.allowedAccounts !== undefined && String(server.allowedAccounts).includes(account.accountId))));
   const result = { id, account: accountName, created: !!server, info: { code: infoCode, listed, billing: infoUncertain ? null : { ...billing } }, directAccess, creation: null,
     caveats: ['Snapshot only: account, slot, capacity and Stripe data can change before a customer request.', 'Direct access describes authorization assuming a successful login; the route may still fail while loading server data.'] };
-  if (server) {
-    if (typeof server.accountId === 'string' && server.accountId && server.accountId !== account.accountId && !isAllowed(server, account.accountId)) {
-      try {
-        result.ownershipConflict = { ownerId: server.accountId, evidence: require('./ownershipRecordSearch').search({ accountId: server.accountId }) };
-      } catch (_) {
-        result.ownershipConflict = { ownerId: server.accountId, evidence: { complete: false, exactAccountRecord: 'unknown', error: 'Ownership evidence could not be searched.' } };
-      }
-    }
-    result.creation = { outcome: 'blocked', message: `There's already a server using (ID: ${id}). Contact support if you think this is a mistake.` }; return result;
+  // Model an authenticated request to the selected login; its secret is not returned.
+  function creationResult(decision) {
+    return { outcome: decision.status === 502 ? 'unknown' : 'blocked',
+      status: decision.status, message: decision.body.msg };
   }
-  if (!ownsSlot(account, id)) { result.creation = { outcome: 'blocked', message: `You don't own (ID: ${id}).` }; return result; }
-  let folders, count = 0, full = 0;
+  const authDecision = decide('auth', { token: account.token, account, mode: config.mode });
+  if (authDecision.outcome !== 'continue') { result.creation = creationResult(authDecision); return result; }
+  const slotDecision = decide('slot', { id, exists: !!server });
+  if (slotDecision.outcome !== 'continue') { result.creation = creationResult(slotDecision); return result; }
+  const ownerDecision = decide('ownership', { account, id });
+  if (ownerDecision.outcome !== 'continue') { result.creation = creationResult(ownerDecision); return result; }
+  let folders, count, full;
   try {
+    for (const value of account.servers) if (!/^\d{1,9}(?::freed)?$/.test(String(value))) throw new Error('Invalid server entry');
+    full = decide('fullCount', { account, exists }).full;
     folders = fs.readdirSync('servers');
-    // The creation route loops over indices, not folder names; retain that behavior.
-    for (let i = 0; i < folders.length; i++) if (exists(`servers/${i}/server.json`)) count++;
-    for (const value of account.servers) {
-      if (!/^\d{1,9}(?::freed)?$/.test(String(value))) throw new Error('Invalid server entry');
-      if (exists(`servers/${value}/server.json`)) full++;
-    }
+    count = decide('nodeCount', { folders, exists }).count;
   } catch (_) { result.creation = { outcome: 'unknown', message: 'Capacity or account slot evidence unavailable.' }; return result; }
-  const branch = creationBranch(config.mode, account, config.maxServers, count);
+  const capacityDecision = decide('capacity', { mode: config.mode, account, max: config.maxServers, count });
+  const branch = capacityDecision.outcome;
   const beforeStripe = JSON.stringify({ account, target: server, folders: folders.slice().sort(), count, full });
-  if (branch === 'capacity') { result.creation = { outcome: 'blocked', message: 'Maximum servers reached.' }; return result; }
+  if (branch === 'blocked') { result.creation = creationResult(capacityDecision); return result; }
   let subs = null, stripeDecision = null;
   if (branch === 'stripe') {
     try {
-      const customers = await listStripe(stripe.customers, { limit: 100, email: account.email });
-      if (!customers || !Array.isArray(customers.data)) throw new Error('Invalid customers response');
-      if (!customers.data.length) stripeDecision = { outcome: 'blocked', message: 'You need to subscribe first.' };
+      let customers, customerError;
+      try { customers = await listStripe(stripe.customers, { limit: 100, email: account.email }); } catch (error) { customerError = error; }
+      const customersDecision = decide('customers', { error: customerError, customers });
+      if (customersDecision.outcome !== 'continue') stripeDecision = customersDecision;
       else {
-        const subscriptions = await listStripe(stripe.subscriptions, { customer: customers.data[0].id, limit: 100 });
-        if (!subscriptions || !Array.isArray(subscriptions.data)) throw new Error('Invalid subscriptions response');
-        if (subscriptions.data.some(item => !item || !item.plan || item.plan.product === undefined)) throw new Error('Subscription lacks the plan required by the creation route');
-        subs = subscriptions.data.length;
-        if (!stripeEligible(subs, account.freeServers === undefined ? 0 : parseInt(account.freeServers), full)) stripeDecision = { outcome: 'blocked', message: 'If you want another server, please make a new subscription.' };
+        let subscriptions, subscriptionError;
+        try { subscriptions = await listStripe(stripe.subscriptions, { customer: customersDecision.customerId, limit: 100 }); } catch (error) { subscriptionError = error; }
+        const subscriptionDecision = decide('subscriptions', { error: subscriptionError, subscriptions, account, full });
+        subs = subscriptionDecision.subs;
+        if (subscriptionDecision.outcome !== 'continue') stripeDecision = subscriptionDecision;
       }
-    } catch (_) { stripeDecision = { outcome: 'unknown', message: 'Could not verify subscription. Please try again.' }; }
+    } catch (_) {
+      result.creation = { outcome: 'unknown', message: 'Subscription evidence could not be evaluated.' }; return result;
+    }
   }
   const afterAccount = readJson(path.join('accounts', accountName + '.json'));
-  const afterFolders = fs.readdirSync('servers'); let afterCount = 0, afterFull = 0;
-  for (let i = 0; i < afterFolders.length; i++) if (exists(`servers/${i}/server.json`)) afterCount++;
-  for (const value of afterAccount.servers || []) { if (!/^\d{1,9}(?::freed)?$/.test(String(value))) throw new Error('Account changed during survey.'); if (exists(`servers/${value}/server.json`)) afterFull++; }
+  const afterFolders = fs.readdirSync('servers');
+  for (const value of afterAccount.servers || []) if (!/^\d{1,9}(?::freed)?$/.test(String(value))) throw new Error('Account changed during survey.');
+  const afterCount = decide('nodeCount', { folders: afterFolders, exists }).count;
+  const afterFull = decide('fullCount', { account: afterAccount, exists }).full;
   if (beforeStripe !== JSON.stringify({ account: afterAccount, target: readJson(targetPath, true), folders: afterFolders.slice().sort(), count: afterCount, full: afterFull })) {
     result.created = null; result.info = { code: 'unknown', listed: null, billing: null }; result.directAccess = null;
     result.creation = { outcome: 'unknown', message: 'Evidence changed during the survey; retry.' }; return result;
   }
-  if (stripeDecision) { result.creation = stripeDecision; return result; }
+  if (stripeDecision) { result.creation = creationResult(stripeDecision); return result; }
   const missing = ['software','version','name'].filter(key => inputs[key] === undefined);
-  const literal = ['software','version','name'].filter(key => inputs[key] === 'undefined');
+  const inputDecision = decide('inputs', { branch, username: accountName, body: inputs });
   if (missing.length) result.creation = { outcome: 'unknown', message: 'Creation parameters not supplied.', missingInputs: missing, branch, subscriptions: subs };
-  else if (literal.length || (branch === 'stripe' && accountName === 'noemail')) result.creation = { outcome: 'not_created', message: 'The creation route skips writing server.json for these inputs, but may still report success.', branch };
+  else if (!inputDecision.writeServer) result.creation = { outcome: 'not_created', message: 'The creation route skips writing server.json for these inputs, but may still report success.', branch };
   else result.creation = { outcome: 'eligible', branch, subscriptions: subs };
   return result;
 }
-module.exports = { ownsSlot, creationBranch, stripeEligible, isAllowed, survey };
+module.exports = { isAllowed, survey };
