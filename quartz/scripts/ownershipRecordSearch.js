@@ -50,7 +50,9 @@ function search({ accountId, username } = {}) {
     if (kind) hit(loc, record, field, kind);
   }
   function inspectId(loc, record, field, value) {
-    if (accountId && typeof value === 'string' && value === accountId) hit(loc, record, field, 'exact_account_id');
+    if (value == null) return;
+    if (typeof value !== 'string') { mark(loc, 'invalid_identifier'); return; }
+    if (accountId && value === accountId) hit(loc, record, field, 'exact_account_id');
   }
   function read(file, loc) {
     if (fileCount >= MAX_FILES) { limited = true; mark(loc, 'file_limit'); return null; }
@@ -105,7 +107,14 @@ function search({ accountId, username } = {}) {
   function serverData(loc, record, file) {
     const data = json(file, loc); if (!data) return;
     inspectId(loc, record, 'accountId', data.accountId);
-    if (typeof data.allowedAccounts === 'string') for (const value of data.allowedAccounts.split(',')) inspectId(loc, record, 'allowedAccounts', value);
+    if (data.allowedAccounts != null) {
+      const allowed = typeof data.allowedAccounts === 'string' ? data.allowedAccounts.split(',') : data.allowedAccounts;
+      if (!Array.isArray(allowed)) mark(loc, 'invalid_allowed_accounts');
+      else for (const value of allowed) {
+        if (typeof value !== 'string') mark(loc, 'invalid_allowed_accounts');
+        else inspectId(loc, record, 'allowedAccounts', value);
+      }
+    }
   }
   folder('servers', 'servers', entry => {
     if (!/^\d{1,9}$/.test(entry.name)) return;
@@ -135,11 +144,22 @@ function search({ accountId, username } = {}) {
     }
   });
   single('servers.tsv', 'servers.tsv', raw => {
-    for (const line of raw.split(/\r?\n/).slice(1)) { if (!line) continue; const cols=line.split('\t'); if (cols.length < 2) { mark('servers.tsv','invalid_record'); continue; } inspectId('servers.tsv',cols[0],'accountId',cols[1]); }
+    const lines = raw.split(/\r?\n/), header = lines.shift().split('\t');
+    const idColumn = header.indexOf('id'), ownerColumn = header.indexOf('owner'), allowedColumn = header.indexOf('allowedAccounts');
+    if (idColumn < 0 || ownerColumn < 0 || allowedColumn < 0) { mark('servers.tsv', 'invalid_header'); return; }
+    for (const line of lines) {
+      if (!line) continue;
+      const cols = line.split('\t');
+      if (cols.length <= Math.max(idColumn, ownerColumn, allowedColumn)) { mark('servers.tsv','invalid_record'); continue; }
+      inspectId('servers.tsv', cols[idColumn], 'accountId', cols[ownerColumn]);
+      for (const value of cols[allowedColumn].split(',')) inspectId('servers.tsv', cols[idColumn], 'allowedAccounts', value);
+    }
   });
   if (exactAccount) scope['accounts.tsv'] = { status: 'skipped', reasons: ['exact_account_already_found'] };
   else single('accounts.tsv', 'accounts.tsv', raw => {
-    for (const line of raw.split(/\r?\n/).slice(1)) {
+    const lines = raw.split(/\r?\n/), header = lines.shift().split('\t');
+    if (header[0] !== 'id' || header[1] !== 'username') { mark('accounts.tsv', 'invalid_header'); return; }
+    for (const line of lines) {
       if (!line) continue; const cols=line.split('\t');
       if (cols.length < 2) { mark('accounts.tsv','invalid_record'); continue; }
       // Only id and username: TSV contains token, salt and password columns.
@@ -149,7 +169,7 @@ function search({ accountId, username } = {}) {
   });
   const complete = !limited && Object.values(scope).every(x => x.status !== 'incomplete' && x.status !== 'skipped');
   if (decoded) notes.push('The encoded username can be truncated to seven characters; decoded-prefix matches are candidates and account IDs can collide.');
-  return { decoded, matches, scope, complete, exactIdentifierFound: exactIdentifier,
+  return { decoded, matches, scope, complete, exactIdentifierFound: accountId ? (exactIdentifier ? true : complete ? false : null) : null,
     exactAccountRecord: accountId ? (exactAccount ? 'found' : complete ? 'not_found' : 'unknown') : 'not_requested',
     exactAccountRecordsMatched: exactAccountRecords.size, notes };
 }

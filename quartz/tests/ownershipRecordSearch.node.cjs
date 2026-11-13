@@ -14,7 +14,7 @@ function fixture(fn) {
       for (const dir of ['accounts','servers','trashbin','logs']) fs.mkdirSync(dir);
       const put=(file,data)=>{ fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(data)); };
       fs.writeFileSync('logs/subscriptions.json','[]');
-      fs.writeFileSync('servers.tsv','id\towner\n');
+      fs.writeFileSync('servers.tsv','id\towner\tstage\tname\tsoftware\tversion\tproductID\tallowedAccounts\tspecialDatapacks\tspecialPlugins\n');
       fs.writeFileSync('accounts.tsv','id\tusername\tbillingEmail\tservers\tstripeServers\tfreeServers\tlastSignin\ttoken\tsalt\tpassword\tresetAttempts\n');
       await fn({tmp,put});
     } finally { process.chdir(old); fs.rmSync(tmp,{recursive:true,force:true}); }
@@ -100,4 +100,32 @@ test('search performs no filesystem writes', fixture(async ({put}) => {
     methods.forEach(name=>{fs[name]=()=>{throw Error('unexpected write');};});
     assert.ok(search({accountId:owner}).matches.some(m=>m.source==='servers'));
   } finally { methods.forEach((name,i)=>{fs[name]=originals[i];}); }
+}));
+
+
+test('finds an ID appearing only in live and archived array and legacy string grants', fixture(async ({put}) => {
+  put('servers/20/server.json',{accountId:'other',allowedAccounts:['unrelated',owner]});
+  put('trashbin/21-email:another/server.json',{accountId:'another',allowedAccounts:[owner]});
+  put('servers/22/server.json',{accountId:'other',allowedAccounts:`other,${owner}`});
+  const found=search({accountId:owner});
+  for (const [source,record] of [['servers','20'],['trashbin','21-email:another'],['servers','22']]) {
+    assert.ok(found.matches.some(m=>m.source===source && m.record===record && m.field==='allowedAccounts' && m.kind==='exact_account_id'));
+  }
+  assert.equal(found.exactIdentifierFound,true); assert.equal(found.exactAccountRecord,'not_found');
+}));
+test('finds exact grants in servers.tsv', fixture(async () => {
+  fs.appendFileSync('servers.tsv',`23\tother\tcreated\tWorld\tpaper\t1\tplan\tother,${owner}\t\t\n`);
+  const found=search({accountId:owner});
+  assert.ok(found.matches.some(m=>m.source==='servers.tsv' && m.record==='23' && m.field==='allowedAccounts' && m.kind==='exact_account_id'));
+  assert.equal(found.exactIdentifierFound,true);
+}));
+test('unknown grant shapes and TSV headers cannot produce a confident negative', fixture(async ({put}) => {
+  put('accounts/email:malformed.json',{accountId:[owner]});
+  put('servers/20/server.json',{accountId:'other',allowedAccounts:{accountId:owner}});
+  put('trashbin/21-email:another/server.json',{accountId:'other',allowedAccounts:[42]});
+  fs.writeFileSync('servers.tsv','id\towner\n23\tother\n');
+  fs.writeFileSync('accounts.tsv','username\tid\nexample\tother\n');
+  const found=search({accountId:owner});
+  assert.equal(found.complete,false); assert.equal(found.exactIdentifierFound,null); assert.equal(found.exactAccountRecord,'unknown');
+  for (const source of ['accounts','servers','trashbin','servers.tsv','accounts.tsv']) assert.equal(found.scope[source].status,'incomplete');
 }));
