@@ -75,6 +75,8 @@ test('admin claims idempotently; list and ordinary Files/Terminal/settings/lifec
   for(let i=0;i<2;i++) assert.equal((await request('/server/51000/clone/claim','POST',{})).status,200);
   assert.equal(utils.readJSON('servers/51000/server.json').allowedAccounts,'admin');
   const list=await (await request('/info/servers')).json();assert.equal(list.length,1);assert.equal(list[0].id,'51000');assert.equal(list[0].isStandard,true);
+  const survey = await require('../scripts/serverCreationSurvey').survey({id:'51000',accountName:'email:admin',config:{mode:'provider'},stripe:{},inputs:{}});
+  assert.equal(survey.info.code,null); assert.equal(survey.directAccess,true); assert.equal(survey.created,true);
   assert.equal((await request('/server/51000/files')).status,200);
   assert.equal((await (await request('/server/51000/files/read/config*example.properties')).json()).content,'port=61033\n');
   assert.equal((await request('/server/51000/files/write/config*example.properties','POST',{content:'port=61033\nchanged=true\n'})).status,200);
@@ -154,3 +156,18 @@ test('Observer rejects credential-bearing/unknown node URLs and selects the norm
   assert.equal(selectClone(storage,{id:'51000',software:'fabric',version:'26.2',name:'Clone'}),'/server/61000');
   assert.equal(stored.get('serverID'),'51000');assert.equal(stored.has('pendingCloneAccess'),false);assert.equal(stored.has('serverSubdomain'),false);
 });
+
+test('survey matches the real info and direct access routes for denied and expired customers', fixture(async ({request,put}) => {
+  const survey = require('../scripts/serverCreationSurvey').survey;
+  const input = {id:'5',accountName:'email:other',config:{mode:'provider'},stripe:{},inputs:{}};
+  const headers={username:'email:other',token:'other-fixture'};
+  put('servers/5/server.json',{id:'5',name:'Customer',accountId:'third',allowedAccounts:'',software:'fabric',version:'26.2'});
+  let list=await (await request('/info/servers','GET',undefined,headers)).json();
+  let result=await survey(input); assert.equal(list[0].error.code,102); assert.equal(result.info.code,102);
+  assert.equal((await request('/server/5','GET',undefined,headers)).status,401); assert.equal(result.directAccess,false);
+  put('servers/5/server.json',{id:'5',name:'Customer',accountId:'third',allowedAccounts:'other',software:'fabric',version:'26.2'});
+  put('logs/subscriptions.json',[{owner:'email:other.json',subscriptions:[{status:'canceled',current_period_end:1}]}]);
+  list=await (await request('/info/servers','GET',undefined,headers)).json(); result=await survey(input);
+  assert.equal(list[0].error.code,106); assert.equal(result.info.code,106);
+  assert.equal((await request('/server/5','GET',undefined,headers)).status,200); assert.equal(result.directAccess,true);
+}));

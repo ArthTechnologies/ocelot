@@ -881,3 +881,7 @@ Focused regression check: `node --test quartz/tests/voiceChat.node.cjs` from the
 ### Direct stale-start kill
 
 `server.killStaleStarting` / MCP `kill_stale_starting_server` uses the ordinary panel kill only when state is `starting` and the newest readable server log is over 24 hours old. Missing or unreadable evidence refuses; Quilt logs are read from its server subdirectory. Checks run again immediately before kill. A quiet live server can have an old log and may be interrupted. The action reports that kill was requested, not that it succeeded.
+
+#### Read-only server creation survey
+
+`survey_server_creation` is exposed through the authenticated `/agent/server/:id/creationSurvey` GET and MCP catalog. Supply the numeric slot ID and the exact account file stem for the login being examined; optional `name`, `software`, and `version` describe the creation request. The response separates slot existence, `/info/servers` visibility/billing, direct server-route authorization, and the `/server/new/:id` decision. Unknown inputs or unavailable evidence produce uncertainty. No customer files are created or repaired. This is a snapshot, not a reservation; a concurrent change can invalidate it. The survey intentionally mirrors the creation route's current first-Stripe-customer, substring slot ownership and capacity-count behavior, which can differ from the linked-account treatment in the server list.

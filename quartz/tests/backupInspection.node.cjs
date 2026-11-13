@@ -24,6 +24,7 @@ function loadAgent(logs) {
       if (name === 'stripe') return () => ({});
       if (name.endsWith('/utils.js')) return utils;
       if (name.endsWith('/backupInspection.js')) return inspection;
+      if (name.endsWith('/serverCreationSurvey.js')) return require('../scripts/serverCreationSurvey.js');
       if (name.endsWith('/agentCatalog.js')) return catalog;
       if (name.endsWith('/package.json')) return { version: 'test' };
       return {};
@@ -172,4 +173,27 @@ test('backup metadata is bounded, credential-free and read-only; real routes enf
     process.chdir(cwd);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+
+test('creation survey is directly available through authenticated read-only MCP', async () => {
+  const cwd = process.cwd(), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ocelot-creation-mcp-'));
+  process.chdir(tmp);
+  try {
+    for (const dir of ['accounts', 'servers', 'logs', 'trashbin']) fs.mkdirSync(dir);
+    fs.writeFileSync('accounts/email:test.json', JSON.stringify({ accountId:'a', email:'test@example', token:'secret-fixture', servers:['7'], freeServers:1 }));
+    fs.writeFileSync('logs/subscriptions.json', '[]');
+    const agent = loadAgent([]), app = express(); app.use(express.json()); app.use('/mcp', loadMcp(agent));
+    const server = http.createServer(app); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
+        method:'POST', headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'survey_server_creation',arguments:{id:'7',account:'email:test',name:'World',software:'paper',version:'1'}}})
+      });
+      const body = await response.json(); assert.equal(body.result.isError, false);
+      const result = JSON.parse(body.result.content[0].text); assert.equal(result.created, false); assert.equal(result.creation.outcome, 'eligible');
+      assert.equal(JSON.stringify(result).includes('secret-fixture'), false);
+      assert.equal(fs.existsSync('servers/7'), false);
+    } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } finally { process.chdir(cwd); fs.rmSync(tmp,{recursive:true,force:true}); }
 });

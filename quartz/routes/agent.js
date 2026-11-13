@@ -339,6 +339,20 @@ function getPlayerCount(dir) {
   return 0;
 }
 
+// Read-only snapshot of the customer server list and creation decisions.
+// UI: "Server > Creation Failure Survey"
+router.get("/server/:id/creationSurvey", async (req, res) => {
+  try {
+    const result = await require("../scripts/serverCreationSurvey.js").survey({
+      id: req.params.id, accountName: req.query.account || "", config, stripe,
+      inputs: { name: req.query.name, software: req.query.software, version: req.query.version },
+    });
+    res.json(result);
+  } catch (error) {
+    res.status(error.status || 503).json({ error: error.status ? error.message : "Survey evidence unavailable or invalid.", outcome: "unknown" });
+  }
+});
+
 // GET /agent/stripe/subscriptions?email=... or ?accountId=... or ?customerId=...
 // UI: "Billing > Get Stripe Subscriptions" - a person's complete Stripe
 // subscription history (active, cancelled, past_due, etc) across EVERY Stripe
