@@ -1,0 +1,156 @@
+// Bounded metadata-only search. Never traverses worlds or returns record contents.
+const fs = require('fs');
+const path = require('path');
+const MAX_FILES = 4000, MAX_BYTES = 8 * 1024 * 1024, MAX_FILE = 1024 * 1024, MAX_MATCHES = 100;
+
+function decodeAccountId(id) {
+  if (typeof id !== 'string' || !/^acc_[A-Za-z0-9_-]+$/.test(id)) return null;
+  try {
+    const encoded = id.slice(4), raw = Buffer.from(encoded, 'base64url');
+    if (raw.toString('base64url') !== encoded) return null;
+    const text = raw.toString('utf8');
+    if (Buffer.from(text, 'utf8').compare(raw) !== 0) return null;
+    const separator = text.indexOf('*');
+    if (separator < 1) return null;
+    const stem = text.slice(separator + 1);
+    const match = /^(email|google|discord):([^\x00-\x1f]{1,256})$/i.exec(stem);
+    if (!match) return null;
+    return { node: text.slice(0, separator), provider: match[1].toLowerCase(), usernamePrefix: match[2] };
+  } catch (_) { return null; }
+}
+
+function search({ accountId, username } = {}) {
+  if (accountId !== undefined && (typeof accountId !== 'string' || !accountId || accountId.length > 256)) throw new TypeError('Invalid account ID');
+  if (username !== undefined && (typeof username !== 'string' || !username || username.length > 256)) throw new TypeError('Invalid username');
+  if (!accountId && !username) throw new TypeError('Supply an account ID or username');
+  const decoded = accountId ? decodeAccountId(accountId) : null;
+  const needle = String(username || decoded?.usernamePrefix || '').replace(/^(email|discord|google):/i, '').toLowerCase();
+  const matches = [], scope = {}, notes = [];
+  let fileCount = 0, bytes = 0, limited = false, exactAccount = false, exactIdentifier = false;
+  const exactAccountRecords = new Set();
+  const mark = (loc, reason) => { scope[loc].status = 'incomplete'; if (!scope[loc].reasons.includes(reason)) scope[loc].reasons.push(reason); };
+  function hit(loc, record, field, kind) {
+    if (kind === 'exact_account_id') exactIdentifier = true;
+    if ((loc === 'accounts' || loc === 'accounts.tsv') && field === 'accountId' && kind === 'exact_account_id') { exactAccount = true; exactAccountRecords.add(loc + ':' + record); }
+    if (matches.length >= MAX_MATCHES) { limited = true; mark(loc, 'match_limit'); return; }
+    matches.push({ source: loc, record, field, kind });
+  }
+  function usernameMatch(value) {
+    if (!needle || typeof value !== 'string') return null;
+    const v = value.toLowerCase();
+    // Decoded IDs are generated from at most seven characters: always label
+    // these as possible prefixes, even when the record's name is exactly that.
+    if (!username) return v.startsWith(needle) ? 'decoded_prefix_candidate' : null;
+    return v === needle ? 'exact_username' : v.includes(needle) ? 'partial_username' : null;
+  }
+  function inspectName(loc, record, field, value) {
+    if (typeof value !== 'string') return;
+    const bare = value.replace(/\.json$/, '').replace(/^(email|discord|google):/i, '');
+    const kind = usernameMatch(bare);
+    if (kind) hit(loc, record, field, kind);
+  }
+  function inspectId(loc, record, field, value) {
+    if (accountId && typeof value === 'string' && value === accountId) hit(loc, record, field, 'exact_account_id');
+  }
+  function read(file, loc) {
+    if (fileCount >= MAX_FILES) { limited = true; mark(loc, 'file_limit'); return null; }
+    fileCount++;
+    let fd;
+    try {
+      fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) { mark(loc, 'not_regular_file'); return null; }
+      if (stat.size > MAX_FILE || bytes + stat.size > MAX_BYTES) { limited = true; mark(loc, stat.size > MAX_FILE ? 'file_too_large' : 'byte_limit'); return null; }
+      const buffer = Buffer.alloc(stat.size + 1), n = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      bytes += n;
+      const after = fs.fstatSync(fd);
+      if (n !== stat.size || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs) { mark(loc, 'changed_during_read'); return null; }
+      return buffer.subarray(0,n).toString('utf8');
+    } catch (e) { if (e.code !== 'ENOENT') mark(loc, 'unreadable_or_unsafe'); else mark(loc, 'changed_during_read'); return null; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  function json(file, loc) {
+    const raw = read(file, loc); if (raw === null) return null;
+    try { const data = JSON.parse(raw); if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error(); return data; }
+    catch (_) { mark(loc, 'invalid_json'); return null; }
+  }
+  function folder(loc, dir, visit) {
+    scope[loc] = { status: 'complete', reasons: [] };
+    let d;
+    try {
+      const stat = fs.lstatSync(dir); if (!stat.isDirectory() || stat.isSymbolicLink()) { mark(loc, 'unreadable_or_unsafe'); return; }
+      d = fs.opendirSync(dir);
+      let entry, count = 0;
+      while ((entry = d.readSync())) {
+        if (++count > MAX_FILES || fileCount >= MAX_FILES || bytes >= MAX_BYTES) { limited = true; mark(loc, 'scan_limit'); break; }
+        visit(entry);
+      }
+    } catch (e) { if (!d && e.code === 'ENOENT') scope[loc].status = 'absent'; else mark(loc, 'unreadable_or_unsafe'); }
+    finally { if (d) d.closeSync(); }
+  }
+  function single(loc, file, cb) {
+    scope[loc] = { status: 'complete', reasons: [] };
+    try { fs.lstatSync(file); } catch (e) { if (e.code === 'ENOENT') { scope[loc].status = 'absent'; return; } mark(loc, 'unreadable_or_unsafe'); return; }
+    const raw = read(file, loc); if (raw !== null) cb(raw);
+  }
+  folder('accounts', 'accounts', entry => {
+    if (!entry.name.endsWith('.json')) return;
+    if (!entry.isFile()) { mark('accounts', 'unreadable_or_unsafe'); return; }
+    const stem = entry.name.slice(0, -5), data = json(path.join('accounts',entry.name), 'accounts');
+    if (!data) return;
+    inspectId('accounts', stem, 'accountId', data.accountId);
+    inspectName('accounts', stem, 'account', stem);
+    inspectName('accounts', stem, 'email', data.email);
+  });
+  function serverData(loc, record, file) {
+    const data = json(file, loc); if (!data) return;
+    inspectId(loc, record, 'accountId', data.accountId);
+    if (typeof data.allowedAccounts === 'string') for (const value of data.allowedAccounts.split(',')) inspectId(loc, record, 'allowedAccounts', value);
+  }
+  folder('servers', 'servers', entry => {
+    if (!/^\d{1,9}$/.test(entry.name)) return;
+    if (!entry.isDirectory()) { mark('servers', 'unreadable_or_unsafe'); return; }
+    const file = path.join('servers', entry.name, 'server.json');
+    try { fs.lstatSync(file); } catch (e) { if (e.code !== 'ENOENT') mark('servers','unreadable_or_unsafe'); return; }
+    serverData('servers', entry.name, file);
+  });
+  folder('trashbin', 'trashbin', entry => {
+    const match = /^(\d{1,9})-(.+)$/.exec(entry.name); if (!match) return;
+    if (!entry.isDirectory()) { mark('trashbin', 'unreadable_or_unsafe'); return; }
+    inspectId('trashbin', entry.name, 'archive_owner', match[2]);
+    inspectName('trashbin', entry.name, 'archive_owner', match[2]);
+    const file = path.join('trashbin', entry.name, 'server.json');
+    try { fs.lstatSync(file); } catch (e) { if (e.code !== 'ENOENT') mark('trashbin','unreadable_or_unsafe'); return; }
+    serverData('trashbin', entry.name, file);
+  });
+  single('subscriptions', 'logs/subscriptions.json', raw => {
+    let entries; try { entries = JSON.parse(raw); if (!Array.isArray(entries)) throw Error(); } catch (_) { mark('subscriptions','invalid_json'); return; }
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') { mark('subscriptions','invalid_record'); continue; }
+      const record = /^\d{1,9}$/.test(String(entry.serverId)) ? String(entry.serverId) : '(unknown server)';
+      inspectId('subscriptions', record, 'accountId', entry.accountId);
+      inspectId('subscriptions', record, 'owner', entry.owner);
+      inspectName('subscriptions', record, 'owner', entry.owner);
+      inspectName('subscriptions', record, 'email', entry.email);
+    }
+  });
+  single('servers.tsv', 'servers.tsv', raw => {
+    for (const line of raw.split(/\r?\n/).slice(1)) { if (!line) continue; const cols=line.split('\t'); if (cols.length < 2) { mark('servers.tsv','invalid_record'); continue; } inspectId('servers.tsv',cols[0],'accountId',cols[1]); }
+  });
+  if (exactAccount) scope['accounts.tsv'] = { status: 'skipped', reasons: ['exact_account_already_found'] };
+  else single('accounts.tsv', 'accounts.tsv', raw => {
+    for (const line of raw.split(/\r?\n/).slice(1)) {
+      if (!line) continue; const cols=line.split('\t');
+      if (cols.length < 2) { mark('accounts.tsv','invalid_record'); continue; }
+      // Only id and username: TSV contains token, salt and password columns.
+      inspectId('accounts.tsv',cols[1], 'accountId',cols[0]);
+      inspectName('accounts.tsv',cols[1], 'account',cols[1]);
+    }
+  });
+  const complete = !limited && Object.values(scope).every(x => x.status !== 'incomplete' && x.status !== 'skipped');
+  if (decoded) notes.push('The encoded username can be truncated to seven characters; decoded-prefix matches are candidates and account IDs can collide.');
+  return { decoded, matches, scope, complete, exactIdentifierFound: exactIdentifier,
+    exactAccountRecord: accountId ? (exactAccount ? 'found' : complete ? 'not_found' : 'unknown') : 'not_requested',
+    exactAccountRecordsMatched: exactAccountRecords.size, notes };
+}
+module.exports = { decodeAccountId, search };
