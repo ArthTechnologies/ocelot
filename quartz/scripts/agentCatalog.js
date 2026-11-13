@@ -69,6 +69,13 @@ const TOOLS = [
       version: { type: "string", description: "Proposed server version." }
     }, required: ["id", "account"] },
   },
+  {
+    id: "server-joinability-survey", name: "survey_server_joinability",
+    title: "Server > Joinability Survey",
+    description: "Read-only Java status-ping and best-effort Bedrock RakNet Unconnected Ping evidence for one server, plus whitelist/Geyser config facts. Runs from this node itself (vantage: node-local) and CANNOT establish public/customer-side reachability. Never sends a login packet on either edition; never probes anything but this server's own port on 127.0.0.1. A SUCCESS result is not proof a player can join; a NO_RESPONSE result on UDP is not proof the port is closed. See the response's own `limitations` array.",
+    route: "/server/{id}/joinabilitySurvey",
+    inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
+  },
   // -------------------------------------------------------------------------
   // Billing
   // -------------------------------------------------------------------------
