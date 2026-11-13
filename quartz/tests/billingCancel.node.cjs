@@ -42,6 +42,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
     '../scripts/mc.js': { getServersOnThreads: () => [] },
     '../scripts/files.js': {}, '../scripts/security/rce.js': {},
     '../scripts/freeSlots.js': {},
+    '../scripts/serverCreationSurvey.js': require('../scripts/serverCreationSurvey.js'),
     '../scripts/commands.js': {
       getPerCoreUsage: () => [], getMemoryUsage: () => 0,
       getCpuUsage: () => 0, getCpuName: () => 'test',

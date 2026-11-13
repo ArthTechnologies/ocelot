@@ -31,6 +31,7 @@ const schedules = require("../../scripts/schedules.js");
 const checkSubscriptions = require("../../scripts/utils.js").checkSubscriptions;
 
 const { detectJavaVersion } = require("../../scripts/serverJavaVersion.js");
+const creationSurvey = require("../../scripts/serverCreationSurvey.js");
 
 // Creating a server only prepares it; it is not booted. The choices made on the
 // create page are kept in server.json and mc.run() applies them as a brand-new
@@ -902,7 +903,7 @@ router.post(`/new/:id`, function (req, res) {
       if (!fs.existsSync("servers/" + id + "/server.json")) {
         console.log(id);
         console.log(account.servers);
-        if (JSON.stringify(account.servers).includes(id)) {
+        if (creationSurvey.ownsSlot(account, id)) {
           console.log("debug: " + email + req.headers.username);
           if (account.servers == undefined) account.servers = [];
           let fullServers = 0;
@@ -932,12 +933,7 @@ router.post(`/new/:id`, function (req, res) {
           let cid = "";
           console.log("debug: " + email + req.headers.username + em);
           if (
-            (mode === "solo" ||
-              (account.servers.length == account.freeServers &&
-                account.freeServers > 0)) &&
-            (config.maxServers > datajson.numServers ||
-              config.maxServers == undefined ||
-              datajson.numServers == undefined)
+            creationSurvey.creationBranch(mode, account, config.maxServers, datajson.numServers) === 'free'
           ) {
             console.log("debug");
             if (
@@ -986,7 +982,7 @@ router.post(`/new/:id`, function (req, res) {
             res
               .status(202)
               .json({ success: true, msg: `Success. Server created.` });
-          } else if (config.maxServers < datajson.numServers) {
+          } else if (creationSurvey.creationBranch(mode, account, config.maxServers, datajson.numServers) === 'capacity') {
             console.log(
               "max servers reached, " +
                 config.maxServers +
@@ -1042,7 +1038,7 @@ router.post(`/new/:id`, function (req, res) {
                         if (account.freeServers != undefined) {
                           freeServers = parseInt(account.freeServers);
                         }
-                        let canCreateServer = subs + freeServers > fullServers;
+                        let canCreateServer = creationSurvey.stripeEligible(subs, freeServers, fullServers);
                         console.log(
                           "canCreateServer: " +
                             subs +

@@ -49,6 +49,11 @@ test('creating a server saves the create-page choices and does not start it', as
     try {
       const body = { name: 'My world', software: 'fabric', version: '1.21', addons: ['nullscape'], cmd: ['op me'],
         modpackURL: 'https://example.invalid/pack.zip', modpackID: '123', modpackVersionID: '456' };
+      const check = await require('../scripts/serverCreationSurvey').survey({
+        id:'7', accountName:'noemail', config:{mode:'solo',maxServers:'8'}, stripe:{}, inputs:body
+      });
+      assert.equal(check.creation.outcome, 'eligible');
+      assert.equal(fs.existsSync('servers/7/server.json'), false, 'survey must not create the server');
       const res = await fetch(`http://127.0.0.1:${server.address().port}/server/new/7`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', username: 'noemail', token: 'x' }, body: JSON.stringify(body) });
       assert.equal(res.status, 202);

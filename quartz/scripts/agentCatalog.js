@@ -57,6 +57,18 @@ const ACCOUNT_LOOKUP_NOTE =
   "Identify the account by any one of email, accountId or account.";
 
 const TOOLS = [
+  {
+    id: "server-creation-survey", name: "survey_server_creation",
+    title: "Server > Creation Failure Survey",
+    description: "Read-only snapshot of server existence, customer access and creation blockers for the exact login account. No credentials or customer files are changed. Omitting creation inputs yields uncertainty when they matter.",
+    route: "/server/{id}/creationSurvey",
+    inputSchema: { type: "object", properties: { id: SERVER_ID,
+      account: { type: "string", description: "Exact account file stem for the login being tested, e.g. email:person@example.com." },
+      name: { type: "string", description: "Proposed server name." },
+      software: { type: "string", description: "Proposed server software." },
+      version: { type: "string", description: "Proposed server version." }
+    }, required: ["id", "account"] },
+  },
   // -------------------------------------------------------------------------
   // Billing
   // -------------------------------------------------------------------------

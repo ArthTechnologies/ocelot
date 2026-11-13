@@ -17,10 +17,7 @@ const { freeSlotCoveredServers } = require("../scripts/freeSlots.js");
 
 // server.allowedAccounts is a comma-separated string of accountIds
 // (see /server/:id/allowAccount).
-function isAllowedAccount(server, accountId) {
-  if (!accountId || typeof server.allowedAccounts !== "string") return false;
-  return server.allowedAccounts.split(",").includes(accountId);
-}
+const { isAllowed: isAllowedAccount } = require("../scripts/serverCreationSurvey.js");
 
 // Account files sharing this account's billing email, including itself.
 // Subscriptions are logged against the account file that owns each server, so
