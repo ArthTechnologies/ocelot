@@ -84,6 +84,7 @@ test('approval-only version change preserves the world and rejects unsafe or sta
       if (name === './voiceChatPortAction.js') return require('../scripts/voiceChatPortAction.js');
       if (name === './geyserProbe.js') return require('../scripts/geyserProbe.js');
       if (name === './staffCloneAction.js') return { createCloneAction: () => ({}) };
+      if (name === './staleStartKillAction.js') return require('../scripts/staleStartKillAction.js');
       return {};
     }};
     vm.runInNewContext(fs.readFileSync(registryFile, 'utf8'), sandbox);

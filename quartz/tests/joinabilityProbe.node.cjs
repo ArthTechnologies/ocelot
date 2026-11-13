@@ -110,7 +110,7 @@ test('geyserInstalled and scanGeyserConfigForTransportHints report presence with
   write('servers/1/plugins/Geyser-Spigot/config.yml', 'bedrock:\n  port: 19132\n  nethernet-signaling: builtin\n');
   const hints = probe.scanGeyserConfigForTransportHints(root);
   assert.equal(hints.status, 'keys_found');
-  assert.equal(hints.lines.length, 1);
+  assert.equal(hints.count, 1);
 }));
 
 test('geyserInstalled reports unreadable (not not_detected) when a jar path cannot be stat-ed for permission reasons', () => fixture(function () {
@@ -134,11 +134,11 @@ test('scanLatestLogForSignalingAnnouncement is a bounded log read, not a network
 
   write('servers/1/logs/latest.log', '[INFO] Server started\n[INFO] nothing relevant here\n');
   const none = probe.scanLatestLogForSignalingAnnouncement(root);
-  assert.equal(none.status, 'no_announcement_found');
-  assert.match(none.note, /Does not prove signaling is absent/);
+  assert.equal(none.status, 'no_hints_found');
+  assert.match(none.note, /does not prove absence/);
 
   write('servers/1/logs/latest.log', '[INFO] Geyser NetherNet signaling channel ready\n');
-  assert.equal(probe.scanLatestLogForSignalingAnnouncement(root).status, 'announcement_found');
+  assert.equal(probe.scanLatestLogForSignalingAnnouncement(root).status, 'hints_found');
 }));
 
 test('scanLatestLogForSignalingAnnouncement reports unreadable, and does not throw, when the log exists but cannot be read', () => fixture(function () {
@@ -349,7 +349,7 @@ test('survey refuses a non-numeric id without touching the network', () => fixtu
 }));
 
 test('survey reports server_not_found for an id with no server.json', () => fixture(async () => {
-  const result = await probe.survey({ id: '424242', getState: () => 'true' });
+  const result = await probe.survey({ id: '4242', getState: () => 'true' });
   assert.equal(result.error, 'server_not_found');
 }));
 
@@ -396,7 +396,7 @@ test('survey against a live mock Java server discloses node-local vantage and st
     assert.equal(result.configFacts.enforceWhitelist.value, true);
     assert(result.limitations.some((l) => /does NOT establish public\/external reachability/.test(l)));
     assert(result.limitations.some((l) => /does not implement the RakNet connection-negotiation/.test(l)));
-    assert(result.limitations.some((l) => /regardless of configFacts\.geyserInstalled/.test(l)));
+    assert(result.limitations.some((l) => /Jar detection does not gate/.test(l)));
     assert.doesNotMatch(JSON.stringify(result), /NEVER_EXPOSE/);
   } finally {
     server.close();
@@ -437,3 +437,122 @@ test('survey attempts and reports SUCCESS on a live mock Bedrock responder even 
     udp.close();
   }
 }));
+
+test('Java sends exactly a status handshake and status request, never a login packet', async () => {
+  let captured = Buffer.alloc(0);
+  const server = net.createServer(socket => socket.on('data', data => {
+    captured = Buffer.concat([captured, data]);
+    socket.end(Buffer.from([4,0,2,0x7b,0x7d])); // status packet containing {}
+  }));
+  await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject));
+  try {
+    const port = server.address().port;
+    const result=await probe.javaProbe('127.0.0.1',port);
+    assert.equal(result.statusPing.verdict,'SUCCESS');
+    const host=Buffer.from('127.0.0.1'); const portBytes=Buffer.alloc(2);portBytes.writeUInt16BE(port);
+    const body=Buffer.concat([Buffer.from([0,0xff,0xff,0xff,0xff,0x0f,host.length]),host,portBytes,Buffer.from([1])]);
+    assert.deepEqual(captured,Buffer.concat([Buffer.from([body.length]),body,Buffer.from([1,0])]));
+  } finally { await new Promise(resolve=>server.close(resolve)); }
+});
+
+test('Bedrock sends only one unauthenticated Unconnected Ping when answered', async () => {
+  const socket=dgram.createSocket('udp4'); let captured;
+  socket.on('message',(msg,peer)=>{
+    captured=Buffer.from(msg);
+    const pong=Buffer.concat([Buffer.from([0x1c]),msg.subarray(1,9),Buffer.alloc(8),RAKNET_MAGIC,Buffer.from([0,0])]);
+    socket.send(pong,peer.port,peer.address);
+  });
+  await new Promise((resolve,reject)=>socket.bind(0,'127.0.0.1',resolve).once('error',reject));
+  try {
+    assert.equal((await probe.bedrockPingProbe('127.0.0.1',socket.address().port)).verdict,'SUCCESS');
+    assert.equal(captured.length,33); assert.equal(captured[0],1); assert.deepEqual(captured.subarray(9,25),RAKNET_MAGIC);
+  } finally { socket.close(); }
+});
+
+test('Java rejects status JSON extending beyond the declared packet frame', async () => {
+  const server=net.createServer(socket=>socket.once('data',()=>socket.end(Buffer.from([2,0,2,0x7b,0x7d]))));
+  await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject));
+  try { const result=await probe.javaProbe('127.0.0.1',server.address().port); assert.equal(result.statusPing.verdict,'TRANSPORT_ERROR'); }
+  finally { await new Promise(resolve=>server.close(resolve)); }
+});
+
+test('Java rejects overlong VarInts and reports fragmented valid packets', async () => {
+  assert.throws(()=>probe.readVarInt(Buffer.from([0x80,0x80,0x80,0x80,0x80,0]),0),/varint/);
+  assert.throws(()=>probe.readVarInt(Buffer.from([0xff,0xff,0xff,0xff,0x1f]),0),/varint/);
+  const server=net.createServer(socket=>socket.once('data',()=>{
+    const data=Buffer.from([4,0,2,0x7b,0x7d]); socket.write(data.subarray(0,2)); setTimeout(()=>socket.end(data.subarray(2)),10);
+  }));
+  await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject));
+  try { assert.equal((await probe.javaProbe('127.0.0.1',server.address().port)).statusPing.verdict,'SUCCESS'); }
+  finally { await new Promise(resolve=>server.close(resolve)); }
+});
+
+test('config and log hints never return secrets and linked or oversized files are refused', () => fixture(() => {
+  const root=path.resolve('servers/10');
+  write('servers/10/server.json','{}');
+  write('servers/10/plugins/Geyser-Spigot/config.yml','bedrock:\n  signaling-secret: PRIVATE_CONFIG_VALUE\n');
+  write('servers/10/logs/latest.log','[nethernet] token=PRIVATE_LOG_VALUE\n');
+  const facts=probe.configFacts(root);
+  assert.equal(facts.transportHints.status,'keys_found'); assert.equal(facts.netherNetSignalingLog.status,'hints_found');
+  assert.doesNotMatch(JSON.stringify(facts),/PRIVATE_CONFIG_VALUE|PRIVATE_LOG_VALUE/);
+  fs.unlinkSync('servers/10/plugins/Geyser-Spigot/config.yml');
+  fs.symlinkSync(path.resolve('servers/10/logs'), 'servers/10/plugins/Geyser-Spigot/config.yml');
+  assert.equal(probe.scanGeyserConfigForTransportHints(root).status,'unsafe');
+  write('servers/10/server.properties','x'.repeat(256*1024+1));
+  assert.equal(probe.readBoolProperty(root,'white-list').status,'unsafe');
+}));
+
+test('Bedrock port selection respects +33/+66 and refuses ambiguous or unowned targets', () => fixture(() => {
+  const root=path.resolve('servers/11'); write('servers/11/server.json','{}');
+  const config='servers/11/plugins/Geyser-Spigot/config.yml';
+  write(config,'bedrock:\n  port: 10044\n  clone-remote-port: false\nremote:\n  port: 10011\n');
+  assert.equal(probe.bedrockTarget(root,{software:'paper',differentGeyserPort:1},10011).port,10044);
+  write(config,'bedrock:\n  port: 10077\n');
+  assert.equal(probe.bedrockTarget(root,{software:'paper',differentGeyserPort:2},10011).port,10077);
+  write(config,'bedrock:\n  port: 10044\n  port: invalid\n');
+  assert.equal(probe.bedrockTarget(root,{software:'paper'},10011).port,null);
+  write(config,'bedrock:\n  port: 12345\n');
+  assert.equal(probe.bedrockTarget(root,{software:'paper'},10011).port,null);
+  write(config,'bedrock:\n  port: 10044\n  clone-remote-port: true\n');
+  assert.equal(probe.bedrockTarget(root,{software:'paper'},10011).port,null);
+  assert.equal(probe.bedrockTarget(root,{software:'paper',startupFlags:'-DgeyserUdpPort=12345'},10011).port,null);
+}));
+
+test('survey sends Bedrock ping to configured +33 port and never attempts login', () => fixture(async () => {
+  const id='40521', base=10000+Number(id), bedrock=base+33;
+  write(`servers/${id}/server.json`,JSON.stringify({software:'paper',differentGeyserPort:1}));
+  write(`servers/${id}/plugins/Geyser-Spigot/config.yml`,`bedrock:\n  port: ${bedrock}\n  clone-remote-port: false\n`);
+  const tcp=net.createServer(s=>s.once('data',()=>s.end(Buffer.from([4,0,2,0x7b,0x7d]))));
+  const udp=dgram.createSocket('udp4');let packet;
+  udp.on('message',(msg,peer)=>{packet=Buffer.from(msg);udp.send(Buffer.concat([Buffer.from([0x1c]),msg.subarray(1,9),Buffer.alloc(8),RAKNET_MAGIC,Buffer.from([0,0])]),peer.port,peer.address);});
+  await new Promise((resolve,reject)=>tcp.listen(base,'127.0.0.1',resolve).once('error',reject));
+  await new Promise((resolve,reject)=>udp.bind(bedrock,'127.0.0.1',resolve).once('error',reject));
+  try {
+    const result=await probe.survey({id,getState:()=> 'true'});
+    assert.equal(result.bedrock.port.port,bedrock); assert.equal(result.bedrock.unconnectedPing.verdict,'SUCCESS');
+    assert.equal(packet[0],1); assert.equal(packet.length,33);
+  } finally { await new Promise(resolve=>tcp.close(resolve)); udp.close(); }
+}));
+
+test('survey refuses invalid port IDs and symlinked metadata without network probing', () => fixture(async () => {
+  assert.equal((await probe.survey({id:'99999',getState:()=> 'true'})).error,'invalid_id');
+  write('outside.json','{}'); fs.mkdirSync('servers/3',{recursive:true});
+  fs.symlinkSync(path.resolve('outside.json'),'servers/3/server.json');
+  assert.equal((await probe.survey({id:'3',getState:()=> 'true'})).error,'server_metadata_unsafe');
+}));
+
+
+test('Java status has an absolute deadline even if a peer keeps sending fragments', async () => {
+  let interval;
+  const server=net.createServer(socket=>socket.once('data',()=>{
+    socket.write(Buffer.from([0xc0,0xb8,0x02,0])); // declared frame length 40000
+    interval=setInterval(()=>socket.write(Buffer.from([0x20])),100);
+    socket.once('close',()=>clearInterval(interval));
+  }));
+  await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject));
+  try {
+    const started=Date.now(), result=await probe.javaProbe('127.0.0.1',server.address().port);
+    assert.equal(result.statusPing.verdict,'NO_RESPONSE'); assert.match(result.statusPing.detail,/total deadline/);
+    assert.ok(Date.now()-started < 4000);
+  } finally { clearInterval(interval); await new Promise(resolve=>server.close(resolve)); }
+});

@@ -4,8 +4,8 @@
 // reach this server", without ever completing a login on either edition and
 // without ever accepting a caller-supplied network target. The only host
 // this module will ever contact is 127.0.0.1 at THIS server's own derived
-// game port (see voiceChat.js's GAME_PORT_BASE convention, shared with
-// mc.js) - there is no code path from this module to any other address, so
+// game port or a configured published Bedrock offset (see voiceChat.js's
+// GAME_PORT_BASE convention, shared with mc.js). No other host is used, so
 // it cannot become a general network scanner.
 //
 // Design note and its own known gap: every probe here runs *inside* Quartz,
@@ -53,6 +53,31 @@ const UDP_TIMEOUT_MS = 800;
 const UDP_RETRIES = 3;
 const MAX_STATUS_RESPONSE_BYTES = 65536;
 const MAX_LOG_SCAN_BYTES = 1024 * 1024;
+const MAX_CONFIG_BYTES = 256 * 1024;
+
+// Open each path component without following links. Never return file contents
+// to callers; bounded reads also reject hard-linked customer-controlled files.
+function readSafe(root, relative, tail = false) {
+  const fds = [];
+  try {
+    let dir = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW); fds.push(dir);
+    const parts = relative.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const last = i === parts.length - 1;
+      const fd = fs.openSync(`/proc/self/fd/${dir}/${parts[i]}`, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (last ? fs.constants.O_NONBLOCK : fs.constants.O_DIRECTORY));
+      fds.push(fd);
+      if (!last) { dir = fd; continue; }
+      const st = fs.fstatSync(fd), limit = tail ? MAX_LOG_SCAN_BYTES : MAX_CONFIG_BYTES;
+      if (!st.isFile() || st.nlink !== 1 || (!tail && st.size > limit)) return { status: 'unsafe' };
+      const length = Math.min(st.size, limit), start = st.size - length;
+      const data = Buffer.alloc(length); let offset = 0;
+      while (offset < length) { const n = fs.readSync(fd, data, offset, length - offset, start + offset); if (!n) return { status: 'unreadable' }; offset += n; }
+      return { status: 'ok', text: data.toString('utf8'), scannedBytes: length, truncatedStart: start > 0 };
+    }
+  } catch (err) { return { status: err.code === 'ENOENT' ? 'missing' : ['ELOOP','ENOTDIR'].includes(err.code) ? 'unsafe' : 'unreadable' }; }
+  finally { for (const fd of fds.reverse()) fs.closeSync(fd); }
+}
+
 
 const GEYSER_JAR_NAMES = [
   "plugins/cx_geyser-spigot_Geyser.jar",
@@ -72,14 +97,9 @@ const GEYSER_CONFIG_PATHS = [
 // properties this survey needs, which property() does not parse (it only
 // recognises a bare numeric value).
 function readBoolProperty(root, key) {
-  const file = path.join(root, "server.properties");
-  let text;
-  try {
-    if (fs.lstatSync(file).isSymbolicLink()) return { status: "unsafe", value: null };
-    text = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    return { status: err.code === "ENOENT" ? "missing" : "unreadable", value: null };
-  }
+  const file = readSafe(root, 'server.properties');
+  if (file.status !== 'ok') return { status: file.status, value: null };
+  const text = file.text;
   const lines = text.split(/\r?\n/).filter((l) => !/^\s*[#;]/.test(l));
   const keyPattern = new RegExp("^\\s*" + key + "\\s*=");
   const matching = lines.filter((l) => keyPattern.test(l));
@@ -95,10 +115,8 @@ function readBoolProperty(root, key) {
 // server rather than on the server itself, or a future Bedrock-native server
 // are all invisible to a filename check. For that reason this result is
 // informational evidence only (see configFacts.caveat) and does NOT gate
-// bedrockPingProbe - the survey below attempts the UDP ping against every
-// running server's derived port regardless of what this function reports, so
-// a manual/unrecognised Bedrock setup still gets a best-effort answer instead
-// of being silently skipped. "unreadable" (as opposed to "not_detected") is
+// bedrockPingProbe - the survey attempts the UDP ping when it can identify a
+// safe derived port, even if the jar is not detected. "unreadable" is
 // reported separately so a permissions problem is never misread as "Geyser
 // isn't installed".
 function geyserInstalled(root) {
@@ -106,8 +124,9 @@ function geyserInstalled(root) {
   for (const rel of GEYSER_JAR_NAMES) {
     const full = path.join(root, rel);
     try {
-      fs.lstatSync(full);
-      return { status: "detected", evidence: rel };
+      const stat = fs.lstatSync(full);
+      if (stat.isFile() && !stat.isSymbolicLink()) return { status: "detected", evidence: rel };
+      unreadable = true;
     } catch (err) {
       if (err.code !== "ENOENT") unreadable = true;
     }
@@ -123,21 +142,13 @@ function geyserInstalled(root) {
 // only as "this file doesn't name it, under this exact filter".
 function scanGeyserConfigForTransportHints(root) {
   for (const rel of GEYSER_CONFIG_PATHS) {
-    const full = path.join(root, rel);
-    let text;
-    try {
-      if (fs.lstatSync(full).isSymbolicLink()) continue;
-      text = fs.readFileSync(full, "utf8");
-    } catch {
-      continue;
-    }
-    const hits = text
-      .split(/\r?\n/)
-      .filter((l) => /nethernet|warden|signal|transport/i.test(l) && !/^\s*#/.test(l))
-      .slice(0, 10);
-    return { status: hits.length ? "keys_found" : "no_keys_found", file: rel, lines: hits };
+    const file = readSafe(root, rel);
+    if (file.status === 'missing') continue;
+    if (file.status !== 'ok') return { status: file.status, file: rel };
+    const count = file.text.split(/\r?\n/).filter(line => /nethernet|warden|signal|transport/i.test(line) && !/^\s*#/.test(line)).length;
+    return { status: count ? 'keys_found' : 'no_keys_found', file: rel, count };
   }
-  return { status: "no_geyser_config_found" };
+  return { status: 'no_geyser_config_found' };
 }
 
 // Bounded tail-read of logs/latest.log (same offset math as routes/agent.js's
@@ -148,45 +159,13 @@ function scanGeyserConfigForTransportHints(root) {
 // what Geyser printed about itself, never that a remote client can actually
 // complete that signaling exchange. Rotated/.gz logs are not scanned.
 function scanLatestLogForSignalingAnnouncement(root) {
-  const file = path.join(root, "logs/latest.log");
-  let stat;
-  try {
-    stat = fs.lstatSync(file);
-    if (stat.isSymbolicLink() || !stat.isFile()) return { status: "unsafe" };
-  } catch (err) {
-    return { status: err.code === "ENOENT" ? "missing" : "unreadable" };
-  }
-  const readLen = Math.min(stat.size, MAX_LOG_SCAN_BYTES);
-  const start = stat.size > MAX_LOG_SCAN_BYTES ? stat.size - MAX_LOG_SCAN_BYTES : 0;
-  const buf = Buffer.alloc(readLen);
-  // A successful lstat does not guarantee the following open/read succeeds
-  // (permissions can differ from stat, the file can be removed or replaced
-  // in between, or the read can hit an I/O error) - without this guard any
-  // of those would throw out of configFacts() and take the whole survey down
-  // with it, rather than reporting this one fact as unreadable.
-  try {
-    const fd = fs.openSync(file, "r");
-    try {
-      fs.readSync(fd, buf, 0, readLen, start);
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch (err) {
-    return { status: "unreadable" };
-  }
-  const lines = buf
-    .toString("utf8")
-    .split(/\r?\n/)
-    .filter((l) => /nethernet|warden/i.test(l));
-  if (!lines.length) {
-    return {
-      status: "no_announcement_found",
-      scannedBytes: readLen,
-      truncatedStart: start > 0,
-      note: "Does not prove signaling is absent - may be outside the scanned window, at a log level not captured here, or not yet started.",
-    };
-  }
-  return { status: "announcement_found", scannedBytes: readLen, truncatedStart: start > 0, lines: lines.slice(-10) };
+  const file = readSafe(root, 'logs/latest.log', true);
+  if (file.status !== 'ok') return { status: file.status };
+  const count = file.text.split(/\r?\n/).filter(line => /nethernet|warden/i.test(line)).length;
+  return { status: count ? 'hints_found' : 'no_hints_found',
+    scannedBytes: file.scannedBytes, truncatedStart: file.truncatedStart, count,
+    note: 'Matching lines are not returned; a match is not proof of a working signaling service, and no match does not prove absence.' };
+
 }
 
 function configFacts(root) {
@@ -214,9 +193,8 @@ function configFacts(root) {
       "A server can also have its live, in-memory white-list state changed by a console command or plugin without the " +
       "matching server.properties write happening first; Ocelot's own panel always writes both together, but a plugin " +
       "or raw console command is not guaranteed to. " +
-      "geyserInstalled is evidence from known jar filenames only - a manual install, a proxy-fronted Geyser, or a " +
-      "native-Bedrock server are all invisible to it. This fact is informational and does NOT gate the Bedrock network " +
-      "probe below, which is attempted on every running server's derived port regardless of what geyserInstalled reports.",
+      "geyserInstalled is evidence from known jar filenames only; it does NOT gate the Bedrock network probe. " +
+      "The probe can be skipped if its target port cannot be determined safely.",
   };
 }
 
@@ -249,16 +227,15 @@ function writePacket(id, ...fields) {
 
 // Returns {value, next} or null if buf doesn't yet hold a complete VarInt.
 function readVarInt(buf, offset) {
-  let value = 0, shift = 0, pos = offset;
-  for (;;) {
-    if (pos >= buf.length) return null;
-    const b = buf[pos++];
-    value |= (b & 0x7f) << shift;
-    if ((b & 0x80) === 0) break;
-    shift += 7;
-    if (shift > 35) throw new Error("varint_too_long");
+  let value = 0;
+  for (let i = 0; i < 5; i++) {
+    if (offset + i >= buf.length) return null;
+    const byte = buf[offset + i];
+    if (i === 4 && (byte & 0xf0)) throw new Error('varint_too_long');
+    value |= (byte & 0x7f) << (7 * i);
+    if ((byte & 0x80) === 0) return { value: value >>> 0, next: offset + i + 1 };
   }
-  return { value: value >>> 0, next: pos };
+  throw new Error('varint_too_long');
 }
 
 function javaProbe(host, port) {
@@ -271,10 +248,12 @@ function javaProbe(host, port) {
     let buf = Buffer.alloc(0);
     let settled = false;
     let connected = false;
+    let deadlineTimer = null;
 
     const finish = () => {
       if (settled) return;
       settled = true;
+      if (deadlineTimer) clearTimeout(deadlineTimer);
       try { socket.destroy(); } catch { /* already closed */ }
       resolve(result);
     };
@@ -304,6 +283,10 @@ function javaProbe(host, port) {
       connected = true;
       result.tcpConnect = { verdict: "SUCCESS", detail: null };
       socket.setTimeout(TCP_STATUS_TIMEOUT_MS);
+      deadlineTimer = setTimeout(() => {
+        result.statusPing = { verdict: "NO_RESPONSE", detail: "status response exceeded the total deadline" };
+        finish();
+      }, TCP_STATUS_TIMEOUT_MS);
       const portBuf = Buffer.alloc(2);
       portBuf.writeUInt16BE(port, 0);
       // protocolVersion = -1: the conventional "unknown/any" value for a
@@ -324,14 +307,16 @@ function javaProbe(host, port) {
         const lenR = readVarInt(buf, 0);
         if (!lenR) return; // wait for more bytes
         const total = lenR.next + lenR.value;
+        if (lenR.value === 0 || total > MAX_STATUS_RESPONSE_BYTES) throw new Error("invalid packet length");
         if (buf.length < total) return;
-        const idR = readVarInt(buf, lenR.next);
+        const packet = buf.subarray(0, total);
+        const idR = readVarInt(packet, lenR.next);
         if (!idR) throw new Error("malformed packet id");
         if (idR.value !== 0x00) throw new Error("unexpected packet id " + idR.value);
-        const strR = readVarInt(buf, idR.next);
+        const strR = readVarInt(packet, idR.next);
         if (!strR) throw new Error("malformed string length");
-        const jsonBuf = buf.slice(strR.next, strR.next + strR.value);
-        if (jsonBuf.length < strR.value) throw new Error("truncated status json");
+        if (strR.next + strR.value !== total) throw new Error("invalid status json length");
+        const jsonBuf = packet.subarray(strR.next, total);
         const parsed = JSON.parse(jsonBuf.toString("utf8"));
         result.statusPing = {
           verdict: "SUCCESS",
@@ -399,10 +384,10 @@ function bedrockPingProbe(host, port) {
       pingTime.writeBigInt64BE(BigInt(Date.now()));
       sentPingTimes.push(pingTime);
       const packet = Buffer.concat([Buffer.from([0x01]), pingTime, RAKNET_MAGIC, clientGuid]);
+      timer = setTimeout(retryOrGiveUp, UDP_TIMEOUT_MS);
       socket.send(packet, port, host, (err) => {
         if (err) finish({ verdict: "TRANSPORT_ERROR", detail: err.code || String(err) });
       });
-      timer = setTimeout(retryOrGiveUp, UDP_TIMEOUT_MS);
     }
     function retryOrGiveUp() {
       attempt += 1;
@@ -460,9 +445,41 @@ function bedrockPingProbe(host, port) {
 // Only ever probes servers/{id} on 127.0.0.1. Trashed/non-live servers and
 // any caller-supplied host/port are refused - there is no parameter that
 // reaches the network layer except the id, and the id only ever selects
-// this node's own derived port.
+// this node's own derived game port or known published Bedrock offset.
+function bedrockTarget(root, server, base) {
+  const rel = server.software === 'velocity' ? 'plugins/Geyser-Velocity/config.yml' : 'plugins/Geyser-Spigot/config.yml';
+  const file = readSafe(root, rel);
+  if (typeof server.startupFlags === 'string' && /(?:^|\s)-D(?:geyserUdpPort|pluginUdpPort|geyserRaknetPort)=/i.test(server.startupFlags))
+    return { port: null, source: 'unknown', reason: 'Geyser startup flags may override the configured listener.' };
+  if (file.status === 'ok') {
+    let inBedrock = false, sections = 0, ports = [], clones = [];
+    for (const line of file.text.split(/\r?\n/)) {
+      if (/^bedrock\s*:\s*(?:#.*)?$/.test(line)) { sections++; inBedrock = true; continue; }
+      if (inBedrock && /^\S/.test(line) && !/^#/.test(line)) inBedrock = false;
+      if (!inBedrock) continue;
+      if (/^  port\s*:/.test(line)) {
+        const portLine = line.match(/^  port\s*:\s*(\d+)\s*(?:#.*)?$/);
+        ports.push(portLine ? Number(portLine[1]) : null);
+      }
+      if (/^  clone-remote-port\s*:/i.test(line)) {
+        const cloneLine = line.match(/^  clone-remote-port\s*:\s*(true|false)\s*(?:#.*)?$/i);
+        clones.push(cloneLine ? cloneLine[1].toLowerCase() === 'true' : null);
+      }
+    }
+    const configured = sections === 1 && ports.length === 1 ? ports[0] : null;
+    const clone = clones.length > 1 || clones.includes(true) || clones.includes(null);
+    if (clone) return { port: null, source: 'unknown', reason: 'clone-remote-port can override the configured listener.' };
+    if (configured && [base, base + 33, base + 66].includes(configured) && configured <= 65535)
+      return { port: configured, source: 'config', reason: 'Config is an observation, not proof of the running listener.' };
+    return { port: null, source: 'unknown', reason: 'Configured Bedrock port is missing, ambiguous or outside this server’s published ports.' };
+  }
+  if (file.status === 'missing' && server.differentGeyserPort !== 1 && server.differentGeyserPort !== 2)
+    return { port: base, source: 'default', reason: 'No managed Geyser config found; this is a best-effort default.' };
+  return { port: null, source: 'unknown', reason: `Bedrock port evidence is ${file.status}.` };
+}
+
 async function survey({ id, getState }) {
-  if (!/^[0-9]+$/.test(String(id))) {
+  if (!/^(0|[1-9][0-9]{0,4})$/.test(String(id)) || voice.gamePortFor(id) > 65535) {
     return { error: "invalid_id" };
   }
   const root = path.resolve("servers", String(id));
@@ -471,14 +488,19 @@ async function survey({ id, getState }) {
     if (fs.lstatSync(root).isSymbolicLink() || !fs.lstatSync(root).isDirectory()) {
       return { id, error: "unsafe_server_directory" };
     }
-    serverJson = JSON.parse(fs.readFileSync(path.join(root, "server.json"), "utf8"));
+    const metadata = readSafe(root, 'server.json');
+    if (metadata.status !== 'ok') return { id, error: metadata.status === 'missing' ? 'server_not_found' : 'server_metadata_' + metadata.status };
+    serverJson = JSON.parse(metadata.text);
+    if (!serverJson || typeof serverJson !== 'object' || Array.isArray(serverJson)) return { id, error: 'server_metadata_invalid' };
   } catch (err) {
     return { id, error: err.code === "ENOENT" ? "server_not_found" : "server_metadata_unreadable" };
   }
 
   const state = typeof getState === "function" ? getState(id) : null;
   const port = voice.gamePortFor(id);
-  const facts = configFacts(root);
+  const gameRoot = serverJson.software === 'quilt' ? path.join(root, 'server') : root;
+  const facts = configFacts(gameRoot);
+  const bedrockPort = bedrockTarget(gameRoot, serverJson, port);
 
   // mc.getState() returns several non-"true" strings and they are not
   // interchangeable: "starting"/"installing" mean the server is on its way
@@ -508,7 +530,7 @@ async function survey({ id, getState }) {
         tcpConnect: { verdict: "SKIPPED", detail: stateNote },
         statusPing: { verdict: "SKIPPED", detail: "depends on tcpConnect" },
       },
-      bedrock: { unconnectedPing: { verdict: "SKIPPED", detail: stateNote } },
+      bedrock: { port: bedrockPort, unconnectedPing: { verdict: "SKIPPED", detail: stateNote } },
       configFacts: facts,
       recordedVersion: serverJson.version || null,
       limitations: [stateNote],
@@ -516,12 +538,11 @@ async function survey({ id, getState }) {
   }
 
   const java = await javaProbe("127.0.0.1", port);
-  // Attempted on every running server regardless of configFacts.geyserInstalled
-  // - that fact only recognises known jar filenames and would otherwise skip
-  // manual installs, native Bedrock support and proxy-fronted setups outright.
-  // This UDP ping is unauthenticated discovery traffic with no side effects,
-  // so there is no cost to always trying it and reporting whatever comes back.
-  const bedrock = { unconnectedPing: await bedrockPingProbe("127.0.0.1", port) };
+  // Jar detection is informational; a configured port is used only when it
+  // is one of this server's published ports and no override is known.
+  const bedrock = { port: bedrockPort, unconnectedPing: bedrockPort.port === null
+    ? { verdict: 'SKIPPED', detail: bedrockPort.reason }
+    : await bedrockPingProbe("127.0.0.1", bedrockPort.port) };
 
   return {
     id,
@@ -535,9 +556,9 @@ async function survey({ id, getState }) {
     limitations: [
       "This probe runs on the same host as the server it tests (vantage: node-local) and reports only that something answered the expected wire protocol on this exact local port, from inside the node. It does NOT establish public/external reachability, and a SUCCESS verdict does not by itself prove the Minecraft/Geyser process itself is the responder - a reverse proxy, an unrelated listener bound to the same port, or a container port remap on this host could produce the same result.",
       "A SUCCESS status_ping or unconnectedPing result is not proof a real player can join: both stop before any login-state packet on either edition (see the module header comment).",
-      "bedrock.unconnectedPing is attempted on every running server regardless of configFacts.geyserInstalled, to cover manual Geyser installs, native Bedrock support and proxy-fronted setups a jar-filename check cannot see; geyserInstalled is informational evidence only and never gates this probe.",
-      "This PR does not implement the RakNet connection-negotiation handshake (Open Connection Request/Reply 1 & 2); bedrock.unconnectedPing is the deepest Bedrock-transport check in this version.",
-      "configFacts.netherNetSignalingLog only scans the uncompressed tail of logs/latest.log; rotated/.gz logs are not read, and an unreadable log is reported as such rather than causing the survey to fail.",
+      "Jar detection does not gate the Bedrock ping. Missing, ambiguous or overridden port evidence can skip it; disk config may differ from the running listener.",
+      "This survey does not implement the RakNet connection-negotiation handshake (Open Connection Request/Reply 1 & 2); bedrock.unconnectedPing is the deepest Bedrock-transport check.",
+      "NetherNet hints do not prove transport or signaling behavior; only the uncompressed log tail is scanned, without returning config or log lines.",
       "A NO_RESPONSE verdict on any UDP stage is never proof the port is closed - UDP silence is ambiguous by protocol design.",
     ],
   };
@@ -556,4 +577,5 @@ module.exports = {
   writeString,
   writePacket,
   readVarInt,
+  bedrockTarget,
 };

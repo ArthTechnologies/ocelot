@@ -357,7 +357,7 @@ router.get("/server/:id/creationSurvey", async (req, res) => {
 // this node itself (vantage: node-local - see the module header comment in
 // scripts/joinabilityProbe.js for why that is NOT proof of public
 // reachability). Never sends a login packet on either edition and never
-// probes anything but this server's own derived port on 127.0.0.1.
+// probes anything but this server's derived game port or known Bedrock offset on 127.0.0.1.
 // UI: "Server > Joinability Survey"
 router.get("/server/:id/joinabilitySurvey", async (req, res) => {
   try {
@@ -365,6 +365,7 @@ router.get("/server/:id/joinabilitySurvey", async (req, res) => {
       id: req.params.id,
       getState: (id) => mc.peekState(id),
     });
+    if (result.error) return res.status(result.error === 'invalid_id' ? 400 : result.error === 'server_not_found' ? 404 : 503).json(result);
     res.json(result);
   } catch (error) {
     res.status(error.status || 503).json({ error: error.status ? error.message : "Joinability evidence unavailable.", outcome: "unknown" });

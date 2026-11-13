@@ -841,6 +841,7 @@ function loadRegistry(engine, mc, logs) {
     if (name === '../scripts/utils.js') return { readJSON, writeJSON };
     if (name === './geyserProbe.js') return require('../scripts/geyserProbe.js');
     if (name === './staffCloneAction.js') return { createCloneAction };
+    if (name === './staleStartKillAction.js') return require('../scripts/staleStartKillAction.js');
     if (name === './staffClone.js') return { getDefault: () => engine };
     if (name === './nodeRefreshAction.js') return { createRefreshAction: () => ({}) };
     if (name === './serverVersionAction.js') return { createVersionAction: () => ({}) };
@@ -902,7 +903,7 @@ test('clone_server is discoverable and works end to end over MCP with no approva
   assert.ok(descriptor);
   assert.equal(descriptor.lowRisk, true);
   assert.equal(JSON.stringify(descriptor.params.map((p) => [p.key, p.required])), JSON.stringify([['serverId', true], ['label', false]]));
-  assert.equal(JSON.stringify(registry.lowRiskActions().map((a) => a.verb).sort()), JSON.stringify(['server.clone', 'server.start']));
+  assert.equal(JSON.stringify(registry.lowRiskActions().map((a) => a.verb).sort()), JSON.stringify(['server.clone', 'server.killStaleStarting', 'server.start']));
   for (const verb of ['server.restart', 'server.stop', 'server.restore', 'server.changeVersion', 'server.setVoiceChatPort', 'node.refreshCode']) {
     const d = registry.descriptors().find((a) => a.verb === verb);
     if (d) assert.equal(d.lowRisk, false, verb);
