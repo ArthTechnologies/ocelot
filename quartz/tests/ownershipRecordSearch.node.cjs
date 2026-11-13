@@ -71,20 +71,17 @@ test('absent sources are reported explicitly and complete negatives remain scope
   const found=search({accountId:owner}); assert.equal(found.exactAccountRecord,'not_found'); assert.equal(found.complete,true);
   assert.equal(found.scope.trashbin.status,'absent'); assert.equal(found.scope['accounts.tsv'].status,'absent');
 }));
-test('creation survey includes owner evidence for conflict, but not a permitted account', fixture(async ({put}) => {
+test('creation survey does not invoke the ownership record search', fixture(async ({put}) => {
   put('accounts/discord:bulbatrainer.json',{accountId:'different',email:'bulba@example',token:'NEVER_RETURN',servers:['11'],freeServers:0});
   put('servers/11/server.json',{id:'11',accountId:owner,allowedAccounts:''});
-  put('accounts/email:emmonton@example.json',{accountId:'else',email:'emmonton@example',servers:[]});
-  const input={id:'11',accountName:'discord:bulbatrainer',config:{mode:'provider'},stripe:{},inputs:{}};
-  let result=await survey(input);
-  assert.equal(result.info.code,102); assert.equal(result.ownershipConflict.ownerId,owner);
-  assert.equal(result.ownershipConflict.evidence.exactAccountRecord,'not_found');
-  assert.ok(result.ownershipConflict.evidence.matches.some(m=>m.kind==='decoded_prefix_candidate'));
-  assert.doesNotMatch(JSON.stringify(result),/NEVER_RETURN/);
-  put('servers/11/server.json',{id:'11',accountId:owner,allowedAccounts:'different'});
-  result=await survey(input); assert.equal(result.ownershipConflict,undefined);
+  const utility=require('../scripts/ownershipRecordSearch'), original=utility.search;
+  try {
+    utility.search=()=>{throw Error('ownership search must not be called');};
+    const result=await survey({id:'11',accountName:'discord:bulbatrainer',config:{mode:'provider'},stripe:{},inputs:{}});
+    assert.equal(result.info.code,102); assert.equal(result.creation.outcome,'blocked');
+    assert.equal(result.ownershipConflict,undefined); assert.doesNotMatch(JSON.stringify(result),/NEVER_RETURN/);
+  } finally { utility.search=original; }
 }));
-
 
 test('colliding IDs return both account records and warn about identity ambiguity', fixture(async ({put}) => {
   put('accounts/email:first.json',{accountId:owner}); put('accounts/email:second.json',{accountId:owner});
@@ -181,18 +178,6 @@ test('unrecognised layouts and truncated or unsafe TSV data do not yield confide
   fs.unlinkSync('accounts.tsv'); fs.symlinkSync('/etc/passwd','accounts.tsv');
   found=search({accountId:owner}); assert.equal(found.scope['accounts.tsv'].status,'incomplete'); assert.equal(found.exactAccountRecord,'unknown');
 }));
-test('creation survey surfaces safe legacy TSV evidence for an ownership conflict', fixture(async ({put}) => {
-  put('accounts/discord:bulbatrainer.json',{accountId:'other',email:'bulba@example',token:'LIVE_TOKEN',servers:['11'],freeServers:0});
-  put('servers/11/server.json',{id:'11',accountId:owner,allowedAccounts:''});
-  fs.writeFileSync('accounts.tsv',`${owner}\temail:emmonton@example.com\temmonton@example.com\t11\t0\t0\t0\tTSV_TOKEN\tTSV_SALT\tTSV_PASSWORD\t0\n`);
-  const result=await survey({id:'11',accountName:'discord:bulbatrainer',config:{mode:'provider'},stripe:{},inputs:{}});
-  const evidence=result.ownershipConflict.evidence;
-  assert.equal(evidence.exactAccountRecord,'found');
-  assert.ok(evidence.matches.some(m=>m.source==='accounts.tsv' && m.kind==='possible_server_slot' && m.candidate==='11'));
-  assert.doesNotMatch(JSON.stringify(result),/LIVE_TOKEN|TSV_TOKEN|TSV_SALT|TSV_PASSWORD/);
-}));
-
-
 test('blank-first-line synthetic TSV reports whole-file absence independently of columns', fixture(async () => {
   const lines = Array.from({length:801}, (_, i) => `acc_test${i}\tname${i}\tmail${i}\t${i}\t0\t0\t0\ttoken${i}\tsalt${i}\tpassword${i}\t0`);
   fs.writeFileSync('accounts.tsv', '\n' + lines.join('\n') + '\n');
@@ -235,17 +220,6 @@ test('unreadable or oversized TSV cannot claim a completed raw search', fixture(
   raw=search({accountId:owner}).scope['accounts.tsv'].rawSearch;
   assert.equal(raw.status,'incomplete'); assert.equal(raw.accountIdSubstring,'unknown');
 }));
-test('TSV raw findings remain visible through survey ownership conflict', fixture(async ({put}) => {
-  put('accounts/discord:test.json',{accountId:'different',email:'different@example',token:'PRIVATE',servers:['11'],freeServers:0});
-  put('servers/11/server.json',{accountId:owner,allowedAccounts:''});
-  fs.writeFileSync('accounts.tsv', '\nunknown\tx\ny\tSECRET_EMMONTO_VALUE\n');
-  const result=await survey({id:'11',accountName:'discord:test',config:{mode:'provider'},stripe:{},inputs:{}});
-  const raw=result.ownershipConflict.evidence.scope['accounts.tsv'].rawSearch;
-  assert.equal(raw.status,'complete'); assert.equal(raw.accountIdSubstring,'not_found'); assert.equal(raw.usernameSubstringCaseInsensitive,'found');
-  assert.doesNotMatch(JSON.stringify(result),/PRIVATE|SECRET_/);
-}));
-
-
 test('a short or changed read reports the raw TSV search as incomplete', fixture(async () => {
   fs.writeFileSync('accounts.tsv','x'.repeat(300));
   const original=fs.readSync;

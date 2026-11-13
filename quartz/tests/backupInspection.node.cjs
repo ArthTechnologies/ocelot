@@ -203,13 +203,7 @@ test('creation survey is directly available through authenticated read-only MCP'
       });
       const conflict = await conflictResponse.json(); assert.equal(conflict.result.isError, false);
       const surveyed = JSON.parse(conflict.result.content[0].text);
-      assert.equal(surveyed.ownershipConflict.evidence.exactAccountRecord,'not_found');
-      assert.equal(surveyed.ownershipConflict.evidence.decoded.usernamePrefix,'emmonto');
-      const rawSearch = surveyed.ownershipConflict.evidence.scope['accounts.tsv'].rawSearch;
-      assert.equal(rawSearch.status,'complete'); assert.equal(rawSearch.accountIdSubstring,'not_found');
-      assert.equal(rawSearch.usernameSubstringCaseInsensitive,'not_found');
-      assert.equal(surveyed.ownershipConflict.evidence.scope['accounts.tsv'].interpretation.status,'incomplete');
-      assert.equal(JSON.stringify(surveyed).includes('synthetic-token'),false);
+      assert.equal(surveyed.ownershipConflict, undefined);
       assert.equal(JSON.stringify(surveyed).includes('secret-fixture'),false);
     } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
   } finally { process.chdir(cwd); fs.rmSync(tmp,{recursive:true,force:true}); }

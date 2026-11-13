@@ -92,7 +92,7 @@ test('survey matches the real creation route across its blocker branches', fixtu
   assert.ok(start>=0 && end>start);
   let handler;
   const sandbox={router:{post:(_path,fn)=>{handler=fn;}},fs,mode:'provider',config,stripe,
-    creationSurvey:require('../scripts/serverCreationSurvey'),console:{log(){}},
+    creationDecision:require('../scripts/serverCreationDecision'),console:{log(){}},
     readJSON:file=>{try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {};}},
     writeJSON:(file,data)=>fs.writeFileSync(file,JSON.stringify(data)),
     schedules:{createTask(){}},security:{refreshKeys(){}},ftp:{startFtpServer(){}},deferFirstRun(){} };
@@ -108,4 +108,12 @@ test('survey matches the real creation route across its blocker branches', fixtu
   stripe.customers.list=(_q,cb)=>cb(new Error('unavailable')); await compare();
   config.maxServers='0';put('servers/0/server.json',{id:'0'}); await compare();
   put('servers/7/server.json',{id:'7',accountId:'owner'}); await compare();
+}));
+
+
+test('survey can evaluate the route for a string slot list while marking info unavailable', fixture(async ({put,account,input}) => {
+  account.servers='7'; account.freeServers=1; put('accounts/email:a.json',account);
+  const result=await survey(input);
+  assert.equal(result.info.code,'unknown');
+  assert.equal(result.creation.outcome,'eligible');
 }));
