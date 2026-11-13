@@ -27,6 +27,7 @@ function search({ accountId, username } = {}) {
   const needle = String(username || decoded?.usernamePrefix || '').replace(/^(email|discord|google):/i, '').toLowerCase();
   const matches = [], scope = {}, notes = [];
   let fileCount = 0, bytes = 0, limited = false, exactAccount = false, exactIdentifier = false;
+  let tsvAccountAmbiguous = false;
   const exactAccountRecords = new Set();
   const mark = (loc, reason) => { scope[loc].status = 'incomplete'; if (!scope[loc].reasons.includes(reason)) scope[loc].reasons.push(reason); };
   function hit(loc, record, field, kind, candidate) {
@@ -160,7 +161,18 @@ function search({ accountId, username } = {}) {
   if (exactAccount) scope['accounts.tsv'] = { status: 'skipped', reasons: ['exact_account_already_found'] };
   else single('accounts.tsv', 'accounts.tsv', raw => {
     const lines = raw.split(/\r?\n/);
-    const columns = lines[0].split('\t').map(x => x.trim().toLowerCase());
+    const firstNonempty = lines.findIndex(line => line.length > 0);
+    const columns = (firstNonempty < 0 ? '' : lines[firstNonempty]).split('\t').map(x => x.trim().toLowerCase());
+    const rawId = accountId ? lines.some(line => line.includes(accountId)) : null;
+    const rawIdInsensitive = accountId ? lines.some(line => line.toLowerCase().includes(accountId.toLowerCase())) : null;
+    const rawUsername = needle ? lines.some(line => line.toLowerCase().includes(needle)) : null;
+    scope['accounts.tsv'].rawSearch = { status: 'complete',
+      accountIdSubstring: accountId ? (rawId ? 'found' : 'not_found') : 'not_requested',
+      accountIdSubstringCaseInsensitive: accountId ? (rawIdInsensitive ? 'found' : 'not_found') : 'not_requested',
+      usernameSubstringCaseInsensitive: needle ? (rawUsername ? 'found' : 'not_found') : 'not_requested' };
+    const interpretation = scope['accounts.tsv'].interpretation = { status: 'complete', reasons: [] };
+    const uncertain = reason => { interpretation.status = 'incomplete'; if (!interpretation.reasons.includes(reason)) interpretation.reasons.push(reason); };
+
     // The current producer uses id, username, billingEmail, servers, ...;
     // named fields may also be reordered. Duplicate names are not reliable.
     const unique = name => columns.indexOf(name) === columns.lastIndexOf(name) ? columns.indexOf(name) : -1;
@@ -177,9 +189,13 @@ function search({ accountId, username } = {}) {
       // returning the matching cell: it may be a password, token or salt.
       const exact = !!accountId && cells.some(cell => cell === accountId);
       const substring = !!accountId && cells.some(cell => cell !== accountId && cell.includes(accountId));
+      const caseVariant = !!accountId && !exact && !substring && line.toLowerCase().includes(accountId.toLowerCase());
+      const rawNameMention = !!needle && line.toLowerCase().includes(needle);
       if (substring) hit('accounts.tsv', record, 'id_mention', 'id_substring_mention');
-      if (hasHeader && index === 0) {
-        if (exact) { hit('accounts.tsv', record, 'id_mention', 'exact_identifier_cell'); mark('accounts.tsv', 'unclassified_id_mention'); }
+      if (caseVariant) hit('accounts.tsv', record, 'id_mention', 'id_case_variant_mention');
+      if (rawNameMention) hit('accounts.tsv', record, 'username_mention', 'username_substring_mention');
+      if (hasHeader && index === firstNonempty) {
+        if (exact) { hit('accounts.tsv', record, 'id_mention', 'exact_identifier_cell'); uncertain('unclassified_id_mention'); tsvAccountAmbiguous = true; }
         continue;
       }
       // Headerless rows matching the current writer's complete positional
@@ -189,20 +205,21 @@ function search({ accountId, username } = {}) {
       const rowIdColumn = hasHeader ? idColumn : canonical ? 0 : -1;
       const rowNameColumn = hasHeader ? usernameColumn : canonical ? 1 : -1;
       const rowServersColumn = hasHeader ? serversColumn : canonical ? 3 : -1;
-      if (!hasHeader && !canonical) mark('accounts.tsv', 'unrecognized_columns');
-      if (hasHeader && (idColumn < 0 || usernameColumn < 0)) mark('accounts.tsv', 'unrecognized_columns');
-      if (hasHeader && cells.length <= Math.max(idColumn, usernameColumn, serversColumn)) mark('accounts.tsv', 'invalid_record');
+      if (!hasHeader && !canonical) uncertain('unrecognized_columns');
+      if (hasHeader && (idColumn < 0 || usernameColumn < 0)) uncertain('unrecognized_columns');
+      if (hasHeader && cells.length <= Math.max(idColumn, usernameColumn, serversColumn)) uncertain('invalid_record');
       if (exact) {
         if (rowIdColumn >= 0 && cells[rowIdColumn] === accountId) hit('accounts.tsv', record, 'accountId', 'exact_account_id');
-        else { hit('accounts.tsv', record, 'id_mention', 'exact_identifier_cell'); mark('accounts.tsv', 'unclassified_id_mention'); }
+        else { hit('accounts.tsv', record, 'id_mention', 'exact_identifier_cell'); uncertain('unclassified_id_mention'); tsvAccountAmbiguous = true; }
       }
+      if ((substring || caseVariant) && rowIdColumn < 0) tsvAccountAmbiguous = true;
       const name = rowNameColumn >= 0 ? cells[rowNameColumn] : null;
       let nameKind = null;
       if (credibleName(name)) {
         const bare = name.replace(/^(email|discord|google):/i, '');
         nameKind = usernameMatch(bare);
         if (nameKind || exact || substring) hit('accounts.tsv', record, 'account', nameKind || 'related_username_candidate', name);
-      } else if (name && rowNameColumn >= 0) mark('accounts.tsv', 'unrecognized_username');
+      } else if (name && rowNameColumn >= 0) uncertain('unrecognized_username');
       // Only a recognised servers column is interpreted; numbers in other
       // fields may be free-slot counts, timestamps, tokens or passwords.
       if ((exact || substring || nameKind) && rowServersColumn >= 0 && cells[rowServersColumn]) {
@@ -212,14 +229,20 @@ function search({ accountId, username } = {}) {
             hit('accounts.tsv', record, 'server_slot', 'possible_server_slot', slot);
             if (matches.length >= MAX_MATCHES) { limited = true; mark('accounts.tsv', 'match_limit'); break; }
           }
-        } else mark('accounts.tsv', 'unrecognized_servers');
+        } else uncertain('unrecognized_servers');
       }
     }
   });
+  if (!scope['accounts.tsv'].rawSearch) {
+    const status = scope['accounts.tsv'].status;
+    scope['accounts.tsv'].rawSearch = { status, accountIdSubstring: accountId ? 'unknown' : 'not_requested',
+      accountIdSubstringCaseInsensitive: accountId ? 'unknown' : 'not_requested',
+      usernameSubstringCaseInsensitive: needle ? 'unknown' : 'not_requested' };
+  }
   const complete = !limited && Object.values(scope).every(x => x.status !== 'incomplete' && x.status !== 'skipped');
   if (decoded) notes.push('The encoded username can be truncated to seven characters; decoded-prefix matches are candidates and account IDs can collide.');
   return { decoded, matches, scope, complete, exactIdentifierFound: accountId ? (exactIdentifier ? true : complete ? false : null) : null,
-    exactAccountRecord: accountId ? (exactAccount ? 'found' : complete ? 'not_found' : 'unknown') : 'not_requested',
+    exactAccountRecord: accountId ? (exactAccount ? 'found' : complete && !tsvAccountAmbiguous ? 'not_found' : 'unknown') : 'not_requested',
     exactAccountRecordsMatched: exactAccountRecords.size, notes };
 }
 module.exports = { decodeAccountId, search };

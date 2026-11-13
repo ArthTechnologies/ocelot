@@ -31,7 +31,7 @@ const schedules = require("../../scripts/schedules.js");
 const checkSubscriptions = require("../../scripts/utils.js").checkSubscriptions;
 
 const { detectJavaVersion } = require("../../scripts/serverJavaVersion.js");
-const creationSurvey = require("../../scripts/serverCreationSurvey.js");
+const creationDecision = require("../../scripts/serverCreationDecision.js");
 
 // Creating a server only prepares it; it is not booted. The choices made on the
 // create page are kept in server.json and mc.run() applies them as a brand-new
@@ -899,48 +899,33 @@ router.post(`/new/:id`, function (req, res) {
     );
     console.log("../accounts/" + email + ".json");
     console.log("account", account);
-    if (token === account.token || mode === "solo") {
-      if (!fs.existsSync("servers/" + id + "/server.json")) {
+    const authDecision = creationDecision.decide('auth', { token, account, mode });
+    if (authDecision.outcome === 'continue') {
+      const slotDecision = creationDecision.decide('slot', { id, exists: fs.existsSync("servers/" + id + "/server.json") });
+      if (slotDecision.outcome === 'continue') {
         console.log(id);
         console.log(account.servers);
-        if (creationSurvey.ownsSlot(account, id)) {
+        const ownershipDecision = creationDecision.decide('ownership', { account, id });
+        if (ownershipDecision.outcome === 'continue') {
           console.log("debug: " + email + req.headers.username);
           if (account.servers == undefined) account.servers = [];
-          let fullServers = 0;
-          for (let i in account.servers) {
-            if (account.servers[i] != undefined) {
-              if (
-                fs.existsSync("servers/" + account.servers[i] + "/server.json")
-              )
-                fullServers++;
-            }
-          }
+          let fullServers = creationDecision.decide('fullCount', { account, exists: fs.existsSync }).full;
           //add cors header
           res.header("Access-Control-Allow-Origin", "*");
 
           const datajson = readJSON("assets/data.json");
           let serverFolders = fs.readdirSync("servers");
-          let numServers = 0;
-          for (let i = 0; i < serverFolders.length; i++) {
-            if (fs.existsSync("servers/" + i + "/server.json")) {
-              numServers++;
-            }
-          }
+          let numServers = creationDecision.decide('nodeCount', { folders: serverFolders, exists: fs.existsSync }).count;
           datajson.numServers = numServers;
           writeJSON("assets/data.json", datajson);
           let em = req.headers.username;
 
           let cid = "";
           console.log("debug: " + email + req.headers.username + em);
-          if (
-            creationSurvey.creationBranch(mode, account, config.maxServers, datajson.numServers) === 'free'
-          ) {
+          const capacityDecision = creationDecision.decide('capacity', { mode, account, max: config.maxServers, count: datajson.numServers });
+          if (capacityDecision.outcome === 'free') {
             console.log("debug");
-            if (
-              req.body.software !== "undefined" &&
-              req.body.version !== "undefined" &&
-              req.body.name !== "undefined"
-            ) {
+            if (creationDecision.decide('inputs', { branch: 'free', username: em, body: req.body }).writeServer) {
               let server = {};
               server.name = req.body.name;
               server.software = req.body.software;
@@ -982,7 +967,7 @@ router.post(`/new/:id`, function (req, res) {
             res
               .status(202)
               .json({ success: true, msg: `Success. Server created.` });
-          } else if (creationSurvey.creationBranch(mode, account, config.maxServers, datajson.numServers) === 'capacity') {
+          } else if (capacityDecision.outcome === 'blocked') {
             console.log(
               "max servers reached, " +
                 config.maxServers +
@@ -990,8 +975,8 @@ router.post(`/new/:id`, function (req, res) {
                 datajson.numServers
             );
             res
-              .status(400)
-              .json({ success: false, msg: "Maximum servers reached." });
+              .status(capacityDecision.status)
+              .json(capacityDecision.body);
           } else {
             console.log("debug: " + email + req.headers.username + em);
             stripe.customers.list(
@@ -1000,15 +985,16 @@ router.post(`/new/:id`, function (req, res) {
                 email: account.email,
               },
               function (err, customers) {
-                if (err) {
+                const customersDecision = creationDecision.decide('customers', { error: err, customers });
+                if (customersDecision.status === 502) {
                   console.log("Error listing Stripe customers for " + account.email);
                   console.log(err);
-                  res.status(502).json({ success: false, msg: `Could not verify subscription. Please try again.` });
+                  res.status(customersDecision.status).json(customersDecision.body);
                 } else {
                   //console.log("debug: " + account.email);
 
-                  if (customers.data.length > 0) {
-                    cid = customers.data[0].id;
+                  if (customersDecision.outcome === 'continue') {
+                    cid = customersDecision.customerId;
 
                     //check the customer's subscriptions and return it
                     stripe.subscriptions.list(
@@ -1017,28 +1003,18 @@ router.post(`/new/:id`, function (req, res) {
                         limit: 100,
                       },
                       function (err, subscriptions) {
-                        if (err) {
+                        const subscriptionsDecision = creationDecision.decide('subscriptions', {
+                          error: err, subscriptions, account, full: fullServers,
+                          beforePlan: () => console.log("plan object"), logPlan: plan => console.log(plan)
+                        });
+                        if (subscriptionsDecision.status === 502) {
                           console.log("Error listing Stripe subscriptions for " + account.email);
                           console.log(err);
-                          res.status(502).json({ success: false, msg: `Could not verify subscription. Please try again.` });
+                          res.status(subscriptionsDecision.status).json(subscriptionsDecision.body);
                           return;
                         }
-                        let subs = 0;
-                        let planId = "";
-                        //go through each item in the subscriptions.data array and if its not undefined, add 1 to the subscriptions variable
-                        for (let i in subscriptions.data) {
-                          console.log("plan object");
-                          console.log(subscriptions.data[i].plan);
-                          planId = subscriptions.data[i].plan.product;
-                          if (subscriptions.data[i] != undefined) {
-                            subs++;
-                          }
-                        }
-                        let freeServers = 0;
-                        if (account.freeServers != undefined) {
-                          freeServers = parseInt(account.freeServers);
-                        }
-                        let canCreateServer = creationSurvey.stripeEligible(subs, freeServers, fullServers);
+                        let { subs, planId, free: freeServers } = subscriptionsDecision;
+                        let canCreateServer = subscriptionsDecision.outcome === 'continue';
                         console.log(
                           "canCreateServer: " +
                             subs +
@@ -1076,12 +1052,7 @@ router.post(`/new/:id`, function (req, res) {
                           } catch (e) {
                             console.log("error writing subscriptions.json: " + e);
                           }
-                          if (
-                            em !== "noemail" &&
-                            req.body.software !== "undefined" &&
-                            req.body.version !== "undefined" &&
-                            req.body.name !== "undefined"
-                          ) {
+                          if (creationDecision.decide('inputs', { branch: 'stripe', username: em, body: req.body }).writeServer) {
                             console.log(
                               "debug: " + email + req.headers.username + em
                             );
@@ -1122,43 +1093,27 @@ router.post(`/new/:id`, function (req, res) {
                             cmds: req.body.cmd,
                           });
                         } else {
-                          res.status(200).json({
-                            success: false,
-                            msg: `If you want another server, please make a new subscription.`,
-                            subscriptions: subs,
-                            isCustomer: true,
-                          });
+                          res.status(subscriptionsDecision.status).json(subscriptionsDecision.body);
                         }
                       }
                     );
                   } else {
                     console.log("No customers found.");
 
-                    res.status(200).json({
-                      success: false,
-                      msg: `You need to subscribe first.`,
-                      subscriptions: 0,
-                      isCustomer: false,
-                    });
+                    res.status(customersDecision.status).json(customersDecision.body);
                   }
                 }
               }
             );
           }
         } else {
-          res.status(401).json({
-            success: false,
-            msg: `You don't own (ID: ${req.params.id}).`,
-          });
+          res.status(ownershipDecision.status).json(ownershipDecision.body);
         }
       } else {
-        res.status(401).json({
-          success: false,
-          msg: `There's already a server using (ID: ${req.params.id}). Contact support if you think this is a mistake.`,
-        });
+        res.status(slotDecision.status).json(slotDecision.body);
       }
     } else {
-      res.status(401).json({ success: false, msg: `Invalid credentials.` });
+      res.status(authDecision.status).json(authDecision.body);
     }
   } catch (err) {
     console.log(err);
