@@ -100,7 +100,16 @@ async function survey({ id, accountName, config, stripe, inputs }) {
     (typeof account.token === 'string' && (server.accountId == account.accountId || (server.allowedAccounts !== undefined && String(server.allowedAccounts).includes(account.accountId))));
   const result = { id, account: accountName, created: !!server, info: { code: infoCode, listed, billing: infoUncertain ? null : { ...billing } }, directAccess, creation: null,
     caveats: ['Snapshot only: account, slot, capacity and Stripe data can change before a customer request.', 'Direct access describes authorization assuming a successful login; the route may still fail while loading server data.'] };
-  if (server) { result.creation = { outcome: 'blocked', message: `There's already a server using (ID: ${id}). Contact support if you think this is a mistake.` }; return result; }
+  if (server) {
+    if (typeof server.accountId === 'string' && server.accountId && server.accountId !== account.accountId && !isAllowed(server, account.accountId)) {
+      try {
+        result.ownershipConflict = { ownerId: server.accountId, evidence: require('./ownershipRecordSearch').search({ accountId: server.accountId }) };
+      } catch (_) {
+        result.ownershipConflict = { ownerId: server.accountId, evidence: { complete: false, exactAccountRecord: 'unknown', error: 'Ownership evidence could not be searched.' } };
+      }
+    }
+    result.creation = { outcome: 'blocked', message: `There's already a server using (ID: ${id}). Contact support if you think this is a mistake.` }; return result;
+  }
   if (!ownsSlot(account, id)) { result.creation = { outcome: 'blocked', message: `You don't own (ID: ${id}).` }; return result; }
   let folders, count = 0, full = 0;
   try {
