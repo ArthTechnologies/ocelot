@@ -10,7 +10,11 @@
 //
 // Design note and its own known gap: every probe here runs *inside* Quartz,
 // on the same host as the Minecraft/Geyser process it is testing. That proves
-// the process is up and speaking the right protocol on the right port; it
+// only that SOMETHING answered the expected wire protocol on this exact local
+// port, from inside the node - it does NOT by itself prove the Minecraft or
+// Geyser process is the thing that answered (a reverse proxy, an unrelated
+// listener that happens to be bound to the same port, or a container port
+// remap on this same host could all produce the same SUCCESS verdict), and it
 // proves NOTHING about whether a real player's packet would actually reach
 // that port from the public internet (host firewall, cloud security group,
 // NAT/port-forwarding and ISP-level blocking are all invisible from here).
@@ -85,12 +89,30 @@ function readBoolProperty(root, key) {
   return m ? { status: "configured", value: m[1].toLowerCase() === "true" } : { status: "invalid", value: null };
 }
 
+// Detects Geyser by the exact installed-plugin jar filenames access.js's own
+// bedrockSupport() already relies on. This is necessarily incomplete: a
+// manually renamed/placed jar, Geyser running on a proxy in front of this
+// server rather than on the server itself, or a future Bedrock-native server
+// are all invisible to a filename check. For that reason this result is
+// informational evidence only (see configFacts.caveat) and does NOT gate
+// bedrockPingProbe - the survey below attempts the UDP ping against every
+// running server's derived port regardless of what this function reports, so
+// a manual/unrecognised Bedrock setup still gets a best-effort answer instead
+// of being silently skipped. "unreadable" (as opposed to "not_detected") is
+// reported separately so a permissions problem is never misread as "Geyser
+// isn't installed".
 function geyserInstalled(root) {
-  try {
-    return GEYSER_JAR_NAMES.some((rel) => fs.existsSync(path.join(root, rel)));
-  } catch {
-    return false;
+  let unreadable = false;
+  for (const rel of GEYSER_JAR_NAMES) {
+    const full = path.join(root, rel);
+    try {
+      fs.lstatSync(full);
+      return { status: "detected", evidence: rel };
+    } catch (err) {
+      if (err.code !== "ENOENT") unreadable = true;
+    }
   }
+  return { status: unreadable ? "unreadable" : "not_detected" };
 }
 
 // Looks for lines that plausibly name a NetherNet-related signaling setting,
@@ -137,11 +159,20 @@ function scanLatestLogForSignalingAnnouncement(root) {
   const readLen = Math.min(stat.size, MAX_LOG_SCAN_BYTES);
   const start = stat.size > MAX_LOG_SCAN_BYTES ? stat.size - MAX_LOG_SCAN_BYTES : 0;
   const buf = Buffer.alloc(readLen);
-  const fd = fs.openSync(file, "r");
+  // A successful lstat does not guarantee the following open/read succeeds
+  // (permissions can differ from stat, the file can be removed or replaced
+  // in between, or the read can hit an I/O error) - without this guard any
+  // of those would throw out of configFacts() and take the whole survey down
+  // with it, rather than reporting this one fact as unreadable.
   try {
-    fs.readSync(fd, buf, 0, readLen, start);
-  } finally {
-    fs.closeSync(fd);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, buf, 0, readLen, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    return { status: "unreadable" };
   }
   const lines = buf
     .toString("utf8")
@@ -168,8 +199,13 @@ function configFacts(root) {
     enforceWhitelist,
     onlineMode,
     geyserInstalled: geyser,
-    transportHints: geyser ? scanGeyserConfigForTransportHints(root) : { status: "not_applicable" },
-    netherNetSignalingLog: geyser ? scanLatestLogForSignalingAnnouncement(root) : { status: "not_applicable" },
+    // Always scanned, regardless of geyserInstalled - both scans already
+    // report their own "nothing found" status (no_geyser_config_found,
+    // missing) when there is nothing to read, so gating them on a filename
+    // check that is known to miss manual/proxy-fronted Geyser installs would
+    // only hide hints this survey could otherwise still surface.
+    transportHints: scanGeyserConfigForTransportHints(root),
+    netherNetSignalingLog: scanLatestLogForSignalingAnnouncement(root),
     caveat:
       "Read from server.properties/config.yml/logs/latest.log on disk at probe time, not from the running process's memory. " +
       "whiteList is the key that actually gates a new login (server.properties's own name is \"white-list\"); " +
@@ -177,7 +213,10 @@ function configFacts(root) {
       "unlisted players are rejected at login - do not treat enforceWhitelist as \"whitelist is on\". " +
       "A server can also have its live, in-memory white-list state changed by a console command or plugin without the " +
       "matching server.properties write happening first; Ocelot's own panel always writes both together, but a plugin " +
-      "or raw console command is not guaranteed to.",
+      "or raw console command is not guaranteed to. " +
+      "geyserInstalled is evidence from known jar filenames only - a manual install, a proxy-fronted Geyser, or a " +
+      "native-Bedrock server are all invisible to it. This fact is informational and does NOT gate the Bedrock network " +
+      "probe below, which is attempted on every running server's derived port regardless of what geyserInstalled reports.",
   };
 }
 
@@ -342,6 +381,10 @@ function bedrockPingProbe(host, port) {
     let attempt = 0;
     let settled = false;
     let timer = null;
+    // Every ping time this probe has actually sent, so an incoming Pong can
+    // be checked against something this probe itself originated rather than
+    // accepted on faith - see the message handler below.
+    const sentPingTimes = [];
 
     const finish = (verdict) => {
       if (settled) return;
@@ -354,6 +397,7 @@ function bedrockPingProbe(host, port) {
     function send() {
       const pingTime = Buffer.alloc(8);
       pingTime.writeBigInt64BE(BigInt(Date.now()));
+      sentPingTimes.push(pingTime);
       const packet = Buffer.concat([Buffer.from([0x01]), pingTime, RAKNET_MAGIC, clientGuid]);
       socket.send(packet, port, host, (err) => {
         if (err) finish({ verdict: "TRANSPORT_ERROR", detail: err.code || String(err) });
@@ -371,11 +415,37 @@ function bedrockPingProbe(host, port) {
     }
 
     socket.once("error", (err) => finish({ verdict: "TRANSPORT_ERROR", detail: err.code || String(err) }));
-    socket.on("message", (msg) => {
+    // Any process on the loopback namespace can send this socket a UDP
+    // packet - a stray broadcast, another test, or something hostile probing
+    // right back. A bare "starts with 0x1c" check would call any of those a
+    // SUCCESS. Every check below has to pass before this is treated as real
+    // evidence that the target actually answered:
+    socket.on("message", (msg, rinfo) => {
+      // 1) Sender identity: only the exact host:port this probe sent to may
+      // answer. Anything else is ignored outright, never counted as evidence
+      // about the port actually being probed.
+      if (rinfo.address !== host || rinfo.port !== port) return;
       if (msg.length < 1 || msg[0] !== 0x1c) return; // not Unconnected Pong; keep waiting
-      const MIN_LEN = 1 + 8 + 8 + 16 + 2;
+      const MIN_LEN = 1 + 8 + 8 + 16 + 2; // id + pingTime + serverGUID + magic + stringLen
       if (msg.length < MIN_LEN) return finish({ verdict: "TRANSPORT_ERROR", detail: "pong shorter than minimum expected length" });
+      // 2) Echoed timestamp: a genuine RakNet Unconnected Pong echoes back
+      // the exact ping time it was sent in response to. If this 8-byte field
+      // doesn't match one this probe actually sent, it isn't a reply to this
+      // probe's own ping (e.g. unrelated traffic that happens to start with
+      // 0x1c) - ignore it and keep waiting for the real one or time out.
+      const echoedPingTime = msg.slice(1, 9);
+      if (!sentPingTimes.some((sent) => sent.equals(echoedPingTime))) return;
+      // 3) RakNet offline-message magic: the 16-byte constant every genuine
+      // RakNet offline message carries. From the right sender and echoing
+      // our own timestamp but with the wrong magic is a malformed/wrong-
+      // protocol reply, not evidence of a real RakNet responder.
+      const magic = msg.slice(17, 33);
+      if (!magic.equals(RAKNET_MAGIC)) return finish({ verdict: "TRANSPORT_ERROR", detail: "pong carried the wrong RakNet offline-message magic" });
+      // 4) Declared length vs actual bytes: don't let a string-length field
+      // that overruns the packet silently truncate into a shorter, wrong
+      // serverIdString - treat that mismatch as a malformed reply instead.
       const strLen = msg.readUInt16BE(33);
+      if (msg.length < 35 + strLen) return finish({ verdict: "TRANSPORT_ERROR", detail: "pong's declared server-id length exceeds the bytes actually received" });
       const serverIdString = msg.slice(35, 35 + strLen).toString("utf8");
       finish({ verdict: "SUCCESS", detail: { serverIdString } });
     });
@@ -410,6 +480,24 @@ async function survey({ id, getState }) {
   const port = voice.gamePortFor(id);
   const facts = configFacts(root);
 
+  // mc.getState() returns several non-"true" strings and they are not
+  // interchangeable: "starting"/"installing" mean the server is on its way
+  // up but not yet confirmed online, "stopping" means it is shutting down,
+  // "disconnected" means Quartz's own process lost track of a container that
+  // may well still be running, and only "false" means actually stopped. Only
+  // "true" is treated as "attempt a probe"; every other value gets its own
+  // explanation rather than being flattened into a generic "stopped" story.
+  const stateNote = (() => {
+    switch (state) {
+      case "false": return 'Server state is "false" (stopped) - no network probe attempted.';
+      case "starting": return 'Server state is "starting" - the server is coming up but has not yet been confirmed online, so no network probe was attempted. A probe moments later could find it answering.';
+      case "installing": return 'Server state is "installing" - no Minecraft process has started yet, so no network probe was attempted.';
+      case "stopping": return 'Server state is "stopping" - the server is shutting down, so no network probe was attempted; it may still answer for a brief window.';
+      case "disconnected": return 'Server state is "disconnected" - Quartz lost track of this server\'s container on a failed reattach. This does NOT mean the server is stopped: the container itself may still be running and reachable even though Quartz cannot currently observe it. No network probe was attempted from this state.';
+      default: return `Server state is "${state ?? "unknown"}", not "true" - no network probe attempted.`;
+    }
+  })();
+
   if (state !== "true") {
     return {
       id,
@@ -417,24 +505,23 @@ async function survey({ id, getState }) {
       state: state ?? "unknown",
       port,
       java: {
-        tcpConnect: { verdict: "SKIPPED", detail: `server state is "${state ?? "unknown"}", not "true" - no network probe attempted` },
+        tcpConnect: { verdict: "SKIPPED", detail: stateNote },
         statusPing: { verdict: "SKIPPED", detail: "depends on tcpConnect" },
       },
-      bedrock: facts.geyserInstalled
-        ? { unconnectedPing: { verdict: "SKIPPED", detail: "server not running" } }
-        : { unconnectedPing: { verdict: "SKIPPED", detail: "no Geyser jar detected on this server" } },
+      bedrock: { unconnectedPing: { verdict: "SKIPPED", detail: stateNote } },
       configFacts: facts,
       recordedVersion: serverJson.version || null,
-      limitations: [
-        "Server state is not \"true\"; this is a disabled/stopped-server result, not a reachability finding.",
-      ],
+      limitations: [stateNote],
     };
   }
 
   const java = await javaProbe("127.0.0.1", port);
-  const bedrock = facts.geyserInstalled
-    ? { unconnectedPing: await bedrockPingProbe("127.0.0.1", port) }
-    : { unconnectedPing: { verdict: "SKIPPED", detail: "no Geyser jar detected on this server" } };
+  // Attempted on every running server regardless of configFacts.geyserInstalled
+  // - that fact only recognises known jar filenames and would otherwise skip
+  // manual installs, native Bedrock support and proxy-fronted setups outright.
+  // This UDP ping is unauthenticated discovery traffic with no side effects,
+  // so there is no cost to always trying it and reporting whatever comes back.
+  const bedrock = { unconnectedPing: await bedrockPingProbe("127.0.0.1", port) };
 
   return {
     id,
@@ -446,10 +533,11 @@ async function survey({ id, getState }) {
     configFacts: facts,
     recordedVersion: serverJson.version || null,
     limitations: [
-      "This probe runs on the same host as the server it tests (vantage: node-local). It cannot establish public/external reachability - only that the process itself is up and speaking the expected protocol on this port, from inside the node.",
+      "This probe runs on the same host as the server it tests (vantage: node-local) and reports only that something answered the expected wire protocol on this exact local port, from inside the node. It does NOT establish public/external reachability, and a SUCCESS verdict does not by itself prove the Minecraft/Geyser process itself is the responder - a reverse proxy, an unrelated listener bound to the same port, or a container port remap on this host could produce the same result.",
       "A SUCCESS status_ping or unconnectedPing result is not proof a real player can join: both stop before any login-state packet on either edition (see the module header comment).",
+      "bedrock.unconnectedPing is attempted on every running server regardless of configFacts.geyserInstalled, to cover manual Geyser installs, native Bedrock support and proxy-fronted setups a jar-filename check cannot see; geyserInstalled is informational evidence only and never gates this probe.",
       "This PR does not implement the RakNet connection-negotiation handshake (Open Connection Request/Reply 1 & 2); bedrock.unconnectedPing is the deepest Bedrock-transport check in this version.",
-      "configFacts.netherNetSignalingLog only scans the uncompressed tail of logs/latest.log; rotated/.gz logs are not read.",
+      "configFacts.netherNetSignalingLog only scans the uncompressed tail of logs/latest.log; rotated/.gz logs are not read, and an unreadable log is reported as such rather than causing the survey to fail.",
       "A NO_RESPONSE verdict on any UDP stage is never proof the port is closed - UDP silence is ambiguous by protocol design.",
     ],
   };

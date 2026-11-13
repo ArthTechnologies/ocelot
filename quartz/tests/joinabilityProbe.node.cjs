@@ -28,6 +28,13 @@ function mockJavaServer(statusJson) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
 }
 
+// Must match the module's own RAKNET_MAGIC exactly - bedrockPingProbe now
+// validates this field, so a mock reply with arbitrary magic bytes would be
+// rejected as TRANSPORT_ERROR instead of accepted as a genuine Pong.
+const RAKNET_MAGIC = Buffer.from([
+  0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78,
+]);
+
 function mockBedrockPongServer(serverIdString) {
   const socket = dgram.createSocket('udp4');
   socket.on('message', (msg, rinfo) => {
@@ -35,8 +42,8 @@ function mockBedrockPongServer(serverIdString) {
     const pong = Buffer.concat([
       Buffer.from([0x1c]),
       pingTime,
-      Buffer.alloc(8, 7), // serverGUID, arbitrary
-      Buffer.alloc(16, 9), // magic, arbitrary - client doesn't validate it
+      Buffer.alloc(8, 7), // serverGUID, arbitrary - client doesn't validate it
+      RAKNET_MAGIC,
       (() => { const b = Buffer.alloc(2); b.writeUInt16BE(Buffer.byteLength(serverIdString), 0); return b; })(),
       Buffer.from(serverIdString, 'utf8'),
     ]);
@@ -80,20 +87,23 @@ test('configFacts distinguishes white-list from enforce-whitelist and never conf
   const facts = probe.configFacts(path.resolve('servers/1'));
   assert.equal(facts.whiteList.value, false);
   assert.equal(facts.enforceWhitelist.value, true);
-  assert.equal(facts.geyserInstalled, false);
-  assert.equal(facts.transportHints.status, 'not_applicable');
+  assert.equal(facts.geyserInstalled.status, 'not_detected');
+  // Scans run regardless of jar detection, so an untouched server with no
+  // Geyser at all still gets a real (empty) answer, not a gated placeholder.
+  assert.equal(facts.transportHints.status, 'no_geyser_config_found');
   assert.match(facts.caveat, /do not treat enforceWhitelist as/);
+  assert.match(facts.caveat, /does NOT gate the Bedrock network/);
   assert.doesNotMatch(JSON.stringify(facts), /NEVER_EXPOSE/);
 }));
 
 test('geyserInstalled and scanGeyserConfigForTransportHints report presence without assuming a schema', () => fixture(() => {
   const root = path.resolve('servers/1');
   write('servers/1/server.properties', 'white-list=false\n');
-  assert.equal(probe.geyserInstalled(root), false);
+  assert.equal(probe.geyserInstalled(root).status, 'not_detected');
   assert.equal(probe.scanGeyserConfigForTransportHints(root).status, 'no_geyser_config_found');
 
   write('servers/1/plugins/cx_geyser-spigot_Geyser.jar', '');
-  assert.equal(probe.geyserInstalled(root), true);
+  assert.equal(probe.geyserInstalled(root).status, 'detected');
   write('servers/1/plugins/Geyser-Spigot/config.yml', 'bedrock:\n  port: 19132\nremote:\n  port: 25565\n');
   assert.equal(probe.scanGeyserConfigForTransportHints(root).status, 'no_keys_found');
 
@@ -101,6 +111,21 @@ test('geyserInstalled and scanGeyserConfigForTransportHints report presence with
   const hints = probe.scanGeyserConfigForTransportHints(root);
   assert.equal(hints.status, 'keys_found');
   assert.equal(hints.lines.length, 1);
+}));
+
+test('geyserInstalled reports unreadable (not not_detected) when a jar path cannot be stat-ed for permission reasons', () => fixture(function () {
+  if (process.getuid && process.getuid() === 0) {
+    this.skip('running as root bypasses permission checks, so this case cannot be exercised here');
+    return;
+  }
+  const root = path.resolve('servers/1');
+  write('servers/1/plugins/cx_geyser-spigot_Geyser.jar', '');
+  fs.chmodSync(path.join(root, 'plugins'), 0o000);
+  try {
+    assert.equal(probe.geyserInstalled(root).status, 'unreadable');
+  } finally {
+    fs.chmodSync(path.join(root, 'plugins'), 0o755);
+  }
 }));
 
 test('scanLatestLogForSignalingAnnouncement is a bounded log read, not a network probe', () => fixture(() => {
@@ -114,6 +139,24 @@ test('scanLatestLogForSignalingAnnouncement is a bounded log read, not a network
 
   write('servers/1/logs/latest.log', '[INFO] Geyser NetherNet signaling channel ready\n');
   assert.equal(probe.scanLatestLogForSignalingAnnouncement(root).status, 'announcement_found');
+}));
+
+test('scanLatestLogForSignalingAnnouncement reports unreadable, and does not throw, when the log exists but cannot be read', () => fixture(function () {
+  if (process.getuid && process.getuid() === 0) {
+    this.skip('running as root bypasses permission checks, so this case cannot be exercised here');
+    return;
+  }
+  const root = path.resolve('servers/1');
+  write('servers/1/logs/latest.log', '[INFO] Geyser NetherNet signaling channel ready\n');
+  const logFile = path.join(root, 'logs', 'latest.log');
+  fs.chmodSync(logFile, 0o000);
+  try {
+    assert.doesNotThrow(() => {
+      assert.equal(probe.scanLatestLogForSignalingAnnouncement(root).status, 'unreadable');
+    });
+  } finally {
+    fs.chmodSync(logFile, 0o644);
+  }
 }));
 
 // ---------------------------------------------------------------------------
@@ -196,6 +239,106 @@ test('bedrockPingProbe reports NO_RESPONSE after its bounded retry budget when n
   }
 });
 
+test('bedrockPingProbe ignores a well-formed Pong whose sender does not match the probed host:port, and reports NO_RESPONSE', async () => {
+  // The probed port itself never replies; a different socket ("spoofer") on
+  // a different port replies instead, simulating unrelated/forged traffic
+  // landing on the probe's ephemeral receive socket.
+  const target = dgram.createSocket('udp4');
+  const spoofer = dgram.createSocket('udp4');
+  await new Promise((resolve) => target.bind(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => spoofer.bind(0, '127.0.0.1', resolve));
+  target.on('message', (msg, rinfo) => {
+    const pong = Buffer.concat([
+      Buffer.from([0x1c]),
+      msg.slice(1, 9),
+      Buffer.alloc(8, 7),
+      RAKNET_MAGIC,
+      Buffer.from([0, 0]),
+    ]);
+    spoofer.send(pong, rinfo.port, rinfo.address); // sent from spoofer's port, not target's
+  });
+  try {
+    const port = target.address().port;
+    const result = await probe.bedrockPingProbe('127.0.0.1', port);
+    assert.equal(result.verdict, 'NO_RESPONSE');
+  } finally {
+    target.close();
+    spoofer.close();
+  }
+});
+
+test('bedrockPingProbe reports TRANSPORT_ERROR on a reply from the right sender with correct echoed timestamp but wrong RakNet magic', async () => {
+  const server = dgram.createSocket('udp4');
+  await new Promise((resolve) => server.bind(0, '127.0.0.1', resolve));
+  server.on('message', (msg, rinfo) => {
+    const pong = Buffer.concat([
+      Buffer.from([0x1c]),
+      msg.slice(1, 9), // correct echoed timestamp
+      Buffer.alloc(8, 7),
+      Buffer.alloc(16, 0xaa), // wrong magic
+      Buffer.from([0, 0]),
+    ]);
+    server.send(pong, rinfo.port, rinfo.address);
+  });
+  try {
+    const port = server.address().port;
+    const result = await probe.bedrockPingProbe('127.0.0.1', port);
+    assert.equal(result.verdict, 'TRANSPORT_ERROR');
+    assert.match(result.detail, /magic/);
+  } finally {
+    server.close();
+  }
+});
+
+test('bedrockPingProbe ignores a reply from the right sender with correct magic but an unechoed timestamp, and reports NO_RESPONSE', async () => {
+  const server = dgram.createSocket('udp4');
+  await new Promise((resolve) => server.bind(0, '127.0.0.1', resolve));
+  server.on('message', (_msg, rinfo) => {
+    const neverSentPingTime = Buffer.alloc(8, 0); // not one of this probe's own ping times
+    const pong = Buffer.concat([
+      Buffer.from([0x1c]),
+      neverSentPingTime,
+      Buffer.alloc(8, 7),
+      RAKNET_MAGIC,
+      Buffer.from([0, 0]),
+    ]);
+    server.send(pong, rinfo.port, rinfo.address);
+  });
+  try {
+    const port = server.address().port;
+    const result = await probe.bedrockPingProbe('127.0.0.1', port);
+    assert.equal(result.verdict, 'NO_RESPONSE');
+  } finally {
+    server.close();
+  }
+});
+
+test('bedrockPingProbe reports TRANSPORT_ERROR when the declared server-id length exceeds the bytes actually received', async () => {
+  const server = dgram.createSocket('udp4');
+  await new Promise((resolve) => server.bind(0, '127.0.0.1', resolve));
+  server.on('message', (msg, rinfo) => {
+    const declaredLen = Buffer.alloc(2);
+    declaredLen.writeUInt16BE(9999, 0); // far larger than the bytes that actually follow
+    const pong = Buffer.concat([
+      Buffer.from([0x1c]),
+      msg.slice(1, 9),
+      Buffer.alloc(8, 7),
+      RAKNET_MAGIC,
+      declaredLen,
+      Buffer.from('short', 'utf8'),
+    ]);
+    server.send(pong, rinfo.port, rinfo.address);
+  });
+  try {
+    const port = server.address().port;
+    const result = await probe.bedrockPingProbe('127.0.0.1', port);
+    assert.equal(result.verdict, 'TRANSPORT_ERROR');
+    assert.match(result.detail, /declared server-id length/);
+  } finally {
+    server.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // survey() orchestration
 // ---------------------------------------------------------------------------
@@ -218,10 +361,18 @@ test('survey SKIPs every network probe and explains why when the server is not r
   assert.equal(result.java.statusPing.verdict, 'SKIPPED');
   assert.equal(result.bedrock.unconnectedPing.verdict, 'SKIPPED');
   assert.equal(result.vantage, 'node-local');
-  assert.match(result.limitations[0], /not "true"/);
+  assert.match(result.limitations[0], /\(stopped\)/);
 }));
 
-test('survey against a live mock Java server discloses node-local vantage and skips Bedrock without a Geyser jar', () => fixture(async () => {
+test('survey distinguishes "disconnected" from "false" and explicitly does not claim the server is stopped', () => fixture(async () => {
+  write('servers/6/server.json', JSON.stringify({ software: 'paper', version: '1.20.1' }));
+  write('servers/6/server.properties', 'white-list=false\n');
+  const result = await probe.survey({ id: '6', getState: () => 'disconnected' });
+  assert.equal(result.bedrock.unconnectedPing.verdict, 'SKIPPED');
+  assert.match(result.limitations[0], /does NOT mean the server is stopped/);
+}));
+
+test('survey against a live mock Java server discloses node-local vantage and still attempts (but gets no reply on) Bedrock without a Geyser jar', () => fixture(async () => {
   const id = '40321';
   const port = 10000 + parseInt(id, 10); // must match voiceChat.gamePortFor(id)
   write(`servers/${id}/server.json`, JSON.stringify({ software: 'paper', version: '1.20.1' }));
@@ -235,23 +386,32 @@ test('survey against a live mock Java server discloses node-local vantage and sk
     assert.equal(result.vantage, 'node-local');
     assert.equal(result.java.tcpConnect.verdict, 'SUCCESS');
     assert.equal(result.java.statusPing.verdict, 'SUCCESS');
-    assert.equal(result.bedrock.unconnectedPing.verdict, 'SKIPPED');
+    // No Geyser jar is present AND nothing is listening on this port's UDP
+    // side, but the probe must still be attempted (not SKIPPED) - the fact
+    // that geyserInstalled found no jar is informational only. With no UDP
+    // responder, the honest result after the retry budget is NO_RESPONSE.
+    assert.equal(result.bedrock.unconnectedPing.verdict, 'NO_RESPONSE');
+    assert.equal(result.configFacts.geyserInstalled.status, 'not_detected');
     assert.equal(result.configFacts.whiteList.value, false);
     assert.equal(result.configFacts.enforceWhitelist.value, true);
-    assert(result.limitations.some((l) => /cannot establish public/.test(l)));
+    assert(result.limitations.some((l) => /does NOT establish public\/external reachability/.test(l)));
     assert(result.limitations.some((l) => /does not implement the RakNet connection-negotiation/.test(l)));
+    assert(result.limitations.some((l) => /regardless of configFacts\.geyserInstalled/.test(l)));
     assert.doesNotMatch(JSON.stringify(result), /NEVER_EXPOSE/);
   } finally {
     server.close();
   }
 }));
 
-test('survey against a live mock Bedrock responder reports SUCCESS only when a Geyser jar is actually present', () => fixture(async () => {
+test('survey attempts and reports SUCCESS on a live mock Bedrock responder even when no Geyser jar is detected on disk', () => fixture(async () => {
+  // This is the direct regression test for review finding #1: geyserInstalled
+  // reporting "not_detected" must never suppress the network probe, since a
+  // manual Geyser install, native Bedrock support, or a proxy can all answer
+  // on this port without leaving one of the known jar filenames behind.
   const id = '40455';
   const port = 10000 + parseInt(id, 10);
   write(`servers/${id}/server.json`, JSON.stringify({ software: 'paper', version: '1.20.1' }));
   write(`servers/${id}/server.properties`, 'white-list=false\n');
-  write(`servers/${id}/plugins/cx_geyser-spigot_Geyser.jar`, '');
   const tcp = net.createServer((socket) => { socket.on('data', () => { /* no Java reply needed for this test */ }); });
   await new Promise((resolve, reject) => tcp.listen(port, '127.0.0.1', resolve).on('error', reject));
   const udp = dgram.createSocket('udp4');
@@ -261,7 +421,7 @@ test('survey against a live mock Bedrock responder reports SUCCESS only when a G
       Buffer.from([0x1c]),
       msg.slice(1, 9),
       Buffer.alloc(8, 7),
-      Buffer.alloc(16, 9),
+      RAKNET_MAGIC,
       (() => { const b = Buffer.alloc(2); b.writeUInt16BE(Buffer.byteLength(serverIdString), 0); return b; })(),
       Buffer.from(serverIdString, 'utf8'),
     ]);
@@ -270,6 +430,7 @@ test('survey against a live mock Bedrock responder reports SUCCESS only when a G
   await new Promise((resolve, reject) => { udp.bind(port, '127.0.0.1', resolve); udp.once('error', reject); });
   try {
     const result = await probe.survey({ id, getState: () => 'true' });
+    assert.equal(result.configFacts.geyserInstalled.status, 'not_detected');
     assert.equal(result.bedrock.unconnectedPing.verdict, 'SUCCESS');
   } finally {
     tcp.close();
