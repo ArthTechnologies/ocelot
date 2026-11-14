@@ -45,6 +45,30 @@ function findManual(pluginsDir) {
   return files.map((file) => ({ file, ...classify(file) })).filter((entry) => entry.product);
 }
 
+// Shared with checkServer and the read-only survey. The panel keeps its
+// existing existsSync/findManual behavior; strict evidence reports failures.
+function geyserDisplay(server, pluginsDir, strict = false) {
+  const validPlugins = server.specialPlugins == null || typeof server.specialPlugins.includes === "function";
+  const configured = validPlugins && server.specialPlugins != null && server.specialPlugins.includes("geyser");
+  const names = ["cx_geyser-spigot_Geyser.jar", "cx_geyser-velocity_Geyser.jar"];
+  const managed = names.some(name => fs.existsSync(path.join(pluginsDir, name)));
+  const manual = findManual(pluginsDir).some(entry => entry.product === "geyser" && !entry.disabled);
+  const enabled = !!(configured || managed || manual);
+  if (!strict || enabled) return { enabled, managedOrManual: managed || manual, status: enabled ? "enabled" : "disabled" };
+  if (!validPlugins) return { enabled: null, managedOrManual: false, status: "unknown" };
+  try {
+    fs.readdirSync(pluginsDir);
+    for (const name of names) {
+      try { fs.statSync(path.join(pluginsDir, name)); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+  }
+  catch (error) {
+    if (error.code !== "ENOENT") return { enabled: null, managedOrManual: false, status: "unknown" };
+  }
+  return { enabled: false, managedOrManual: false, status: "disabled" };
+}
+
 // Replaces the stock jar `file` (in pluginsDir) with the managed copy and
 // removes the original. A disabled jar stays disabled under its new name.
 function convert(pluginsDir, file, jarDir) {
@@ -60,4 +84,4 @@ function convert(pluginsDir, file, jarDir) {
   return { filename: target.replace(/\.disabled$/, ""), product: info.product, platform: info.platform };
 }
 
-module.exports = { classify, managedName, findManual, convert };
+module.exports = { classify, managedName, findManual, convert, geyserDisplay };

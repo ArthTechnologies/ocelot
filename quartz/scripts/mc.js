@@ -252,11 +252,7 @@ function checkServer(id) {
   //detect if geyser is installed, add to specialPlugins
   //(a manually installed stock jar counts too - the Bedrock address should
   //show either way; only the cx_ copy is auto-updated)
-  if (
-    fs.existsSync(`servers/${id}/plugins/cx_geyser-spigot_Geyser.jar`) ||
-    fs.existsSync(`servers/${id}/plugins/cx_geyser-velocity_Geyser.jar`) ||
-    manualBridge.findManual(`servers/${id}/plugins`).some((entry) => entry.product === "geyser" && !entry.disabled)
-  ) {
+  if (manualBridge.geyserDisplay(server, `servers/${id}/plugins`).managedOrManual) {
     server.specialPlugins.push("geyser");
   }
   return {

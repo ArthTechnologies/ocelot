@@ -3,6 +3,8 @@
 // retain their existing reads, writes, callbacks and error handling.
 function decide(stage, c) {
   switch (stage) {
+    case 'ownershipEvidence':
+      return require('./ownershipRecordSearch.js').searchSlot(c.id);
     case 'auth':
       return c.token === c.account.token || c.mode === 'solo'
         ? { outcome: 'continue' }

@@ -217,7 +217,7 @@ test('creation survey is directly available through authenticated read-only MCP'
       const joined = await joinResponse.json(); assert.equal(joined.result.isError,false);
       const report = JSON.parse(joined.result.content[0].text);
       assert.equal(report.state,'false'); assert.equal(report.java.statusPing.verdict,'SKIPPED');
-      assert.equal(report.bedrock.unconnectedPing.verdict,'SKIPPED');
+      assert.equal(report.bedrock,null); assert.match(report.bedrockReason,/panel does not display/);
       assert.equal((await call(agent, '/server/7/joinabilitySurvey')).status,401);
       fs.writeFileSync('accounts/email:admin.json',JSON.stringify({token:'admin-fixture',adminAccess:true,accountId:'admin'}));
       const bad = await call(agent, '/server/99999/joinabilitySurvey', {username:'email:admin', token:'admin-fixture'});

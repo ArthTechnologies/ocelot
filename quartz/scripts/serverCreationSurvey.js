@@ -92,6 +92,9 @@ async function survey({ id, accountName, config, stripe, inputs }) {
     (typeof account.token === 'string' && (server.accountId == account.accountId || (server.allowedAccounts !== undefined && String(server.allowedAccounts).includes(account.accountId))));
   const result = { id, account: accountName, created: !!server, info: { code: infoCode, listed, billing: infoUncertain ? null : { ...billing } }, directAccess, creation: null,
     caveats: ['Snapshot only: account, slot, capacity and Stripe data can change before a customer request.', 'Direct access describes authorization assuming a successful login; the route may still fail while loading server data.'] };
+  // Supplemental read-only evidence does not participate in route decisions.
+  try { result.ownershipEvidence = decide('ownershipEvidence', { id }); }
+  catch (_) { result.ownershipEvidence = { complete:false, error:'Ownership evidence unavailable.' }; }
   // Model an authenticated request to the selected login; its secret is not returned.
   function creationResult(decision) {
     return { outcome: decision.status === 502 ? 'unknown' : 'blocked',

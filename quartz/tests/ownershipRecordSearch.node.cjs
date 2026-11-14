@@ -71,16 +71,14 @@ test('absent sources are reported explicitly and complete negatives remain scope
   const found=search({accountId:owner}); assert.equal(found.exactAccountRecord,'not_found'); assert.equal(found.complete,true);
   assert.equal(found.scope.trashbin.status,'absent'); assert.equal(found.scope['accounts.tsv'].status,'absent');
 }));
-test('creation survey does not invoke the ownership record search', fixture(async ({put}) => {
+test('creation survey adds slot evidence without changing the creation decision', fixture(async ({put}) => {
   put('accounts/discord:bulbatrainer.json',{accountId:'different',email:'bulba@example',token:'NEVER_RETURN',servers:['11'],freeServers:0});
   put('servers/11/server.json',{id:'11',accountId:owner,allowedAccounts:''});
-  const utility=require('../scripts/ownershipRecordSearch'), original=utility.search;
-  try {
-    utility.search=()=>{throw Error('ownership search must not be called');};
-    const result=await survey({id:'11',accountName:'discord:bulbatrainer',config:{mode:'provider'},stripe:{},inputs:{}});
-    assert.equal(result.info.code,102); assert.equal(result.creation.outcome,'blocked');
-    assert.equal(result.ownershipConflict,undefined); assert.doesNotMatch(JSON.stringify(result),/NEVER_RETURN/);
-  } finally { utility.search=original; }
+  const result=await survey({id:'11',accountName:'discord:bulbatrainer',config:{mode:'provider'},stripe:{},inputs:{}});
+  assert.equal(result.info.code,102); assert.equal(result.creation.outcome,'blocked');
+  assert.ok(result.ownershipEvidence.matches.some(m=>m.source==='accounts'));
+  assert.ok(result.ownershipEvidence.ownerIdentifierSearch);
+  assert.doesNotMatch(JSON.stringify(result),/NEVER_RETURN/);
 }));
 
 test('colliding IDs return both account records and warn about identity ambiguity', fixture(async ({put}) => {
@@ -234,4 +232,31 @@ test('a short or changed read reports the raw TSV search as incomplete', fixture
     assert.equal(result.scope['accounts.tsv'].rawSearch.accountIdSubstring,'unknown');
     assert.ok(result.scope['accounts.tsv'].reasons.includes('changed_during_read'));
   } finally { fs.readSync=original; }
+}));
+
+
+test('slot evidence distinguishes references, archives, negatives and incomplete metadata', fixture(async ({put}) => {
+  const { searchSlot } = require('../scripts/ownershipRecordSearch');
+  put('accounts/email:owner.json',{accountId:'owner',servers:['11:freed'],token:'SECRET'});
+  put('trashbin/11-email:owner/server.json',{accountId:'owner',password:'SECRET'});
+  let result=searchSlot('11');
+  assert.equal(result.complete,true);
+  assert.equal(result.matches.find(m=>m.source==='accounts').reference,'11:freed');
+  assert.equal(result.matches.find(m=>m.source==='trashbin').ownerAccountId,'owner');
+  assert.doesNotMatch(JSON.stringify(result),/SECRET/);
+  result=searchSlot('12'); assert.equal(result.complete,true); assert.equal(result.matches.length,0);
+  fs.writeFileSync('accounts/bad.json','{'); result=searchSlot('12');
+  assert.equal(result.complete,false); assert.equal(result.scope.accounts.status,'incomplete');
+}));
+
+test('slot search and creation survey do not write files', fixture(async ({put}) => {
+  put('accounts/email:owner.json',{accountId:'owner',token:'private',servers:['11'],freeServers:1});
+  const methods=['writeFileSync','appendFileSync','mkdirSync','rmSync','renameSync'];
+  const originals=methods.map(name=>fs[name]);
+  try {
+    methods.forEach(name=>{fs[name]=()=>{throw Error('unexpected write');};});
+    assert.ok(require('../scripts/ownershipRecordSearch').searchSlot('11').matches.length);
+    const result=await survey({id:'11',accountName:'email:owner',config:{mode:'provider',maxServers:'100'},stripe:{},inputs:{name:'World',software:'paper',version:'1'}});
+    assert.equal(result.creation.outcome,'eligible');
+  } finally { methods.forEach((name,i)=>{fs[name]=originals[i];}); }
 }));
