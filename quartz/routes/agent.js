@@ -353,6 +353,25 @@ router.get("/server/:id/creationSurvey", async (req, res) => {
   }
 });
 
+// Read-only Java/Bedrock reachability evidence for one server, gathered from
+// this node itself (vantage: node-local - see the module header comment in
+// scripts/joinabilityProbe.js for why that is NOT proof of public
+// reachability). Never sends a login packet on either edition and never
+// probes anything but this server's derived game port or known Bedrock offset on 127.0.0.1.
+// UI: "Server > Joinability Survey"
+router.get("/server/:id/joinabilitySurvey", async (req, res) => {
+  try {
+    const result = await require("../scripts/joinabilityProbe.js").survey({
+      id: req.params.id,
+      getState: (id) => mc.peekState(id),
+    });
+    if (result.error) return res.status(result.error === 'invalid_id' ? 400 : result.error === 'server_not_found' ? 404 : 503).json(result);
+    res.json(result);
+  } catch (error) {
+    res.status(error.status || 503).json({ error: error.status ? error.message : "Joinability evidence unavailable.", outcome: "unknown" });
+  }
+});
+
 // GET /agent/stripe/subscriptions?email=... or ?accountId=... or ?customerId=...
 // UI: "Billing > Get Stripe Subscriptions" - a person's complete Stripe
 // subscription history (active, cancelled, past_due, etc) across EVERY Stripe

@@ -25,6 +25,8 @@ function loadAgent(logs) {
       if (name.endsWith('/utils.js')) return utils;
       if (name.endsWith('/backupInspection.js')) return inspection;
       if (name.endsWith('/serverCreationSurvey.js')) return require('../scripts/serverCreationSurvey.js');
+      if (name.endsWith('/joinabilityProbe.js')) return require('../scripts/joinabilityProbe.js');
+      if (name.endsWith('/mc.js')) return { peekState: () => 'false' };
       if (name.endsWith('/agentCatalog.js')) return catalog;
       if (name.endsWith('/package.json')) return { version: 'test' };
       return {};
@@ -145,7 +147,7 @@ test('backup metadata is bounded, credential-free and read-only; real routes enf
     };
     try {
       const list = await rpc('tools/list', {});
-      for (const name of ['get_server_backups', 'list_backup_contents', 'get_backup_progress']) {
+      for (const name of ['get_server_backups', 'list_backup_contents', 'get_backup_progress', 'survey_server_joinability']) {
         const tool = list.result.tools.find(t => t.name === name);
         assert.equal(tool.annotations.readOnlyHint, true);
         assert.equal(tool.annotations.destructiveHint, false);
@@ -205,6 +207,22 @@ test('creation survey is directly available through authenticated read-only MCP'
       const surveyed = JSON.parse(conflict.result.content[0].text);
       assert.equal(surveyed.ownershipConflict, undefined);
       assert.equal(JSON.stringify(surveyed).includes('secret-fixture'),false);
+      const joinabilityTool = catalog.TOOLS_BY_NAME.get('survey_server_joinability');
+      assert.ok(joinabilityTool);
+      assert.ok(agent.stack.some(layer => layer.route?.path === '/server/:id/joinabilitySurvey' && layer.route.methods.get));
+      const joinResponse = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
+        method:'POST', headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
+        body:JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'survey_server_joinability',arguments:{id:'7'}}})
+      });
+      const joined = await joinResponse.json(); assert.equal(joined.result.isError,false);
+      const report = JSON.parse(joined.result.content[0].text);
+      assert.equal(report.state,'false'); assert.equal(report.java.statusPing.verdict,'SKIPPED');
+      assert.equal(report.bedrock.unconnectedPing.verdict,'SKIPPED');
+      assert.equal((await call(agent, '/server/7/joinabilitySurvey')).status,401);
+      fs.writeFileSync('accounts/email:admin.json',JSON.stringify({token:'admin-fixture',adminAccess:true,accountId:'admin'}));
+      const bad = await call(agent, '/server/99999/joinabilitySurvey', {username:'email:admin', token:'admin-fixture'});
+      assert.equal(bad.status,400); assert.equal(bad.body.error,'invalid_id');
+
     } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
   } finally { process.chdir(cwd); fs.rmSync(tmp,{recursive:true,force:true}); }
 });
