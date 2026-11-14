@@ -30,6 +30,7 @@ function fixture(options = {}) {
   const bootCheck = sandbox.module.exports;
   const engine = createGeyserProbe({ slots, compat, bootCheck, getConfig: () => config, getState: () => 'false',
     removeContainer: async id => { if (options.cleanupFail) throw new Error('Docker unavailable'); removed.push(id); },
+    inspectContainer: options.inspectContainer,
     scheduleRecovery: options.scheduleRecovery, sleep: async () => {}, statfs: () => ({ bavail: 10e9, bsize: 1 }) });
   return { engine, compat, boots, removed, slots, config };
 }
@@ -75,6 +76,63 @@ test('a boot timeout produces no invented verdict and still cleans up', temp(asy
   assert.equal(compat.lookup('paper', '26.3').status, 'unknown');
   assert.equal(engine.list()[0].outcome.status, 'timed_out');
   assert.equal(engine.list()[0].cleanedUp, true);
+}));
+
+for (const status of ['running', 'cleanup_failed']) {
+  test(`orphan ${status} record is cleared only when slot and container are absent`, temp(async () => {
+    const job = { jobId: 'geyser_51000_123', serverId: '51000', status, cleanedUp: false, error: 'old error' };
+    fs.writeFileSync('logs/geyserProbes.json', JSON.stringify([job]));
+    const calls = [], { engine } = fixture({ inspectContainer: async id => { calls.push(id); return null; } });
+    await engine.recover();
+    assert.deepEqual(calls, ['51000']);
+    assert.equal(engine.hasActiveJobs(), false);
+    assert.equal(engine.list()[0].status, 'interrupted');
+    assert.equal(engine.list()[0].cleanedUp, true);
+    assert.equal(engine.list()[0].error, undefined);
+    const runtime = { mc: {}, ftp: {}, config: {}, geyserProbe: engine, backups: { getProgressSummary: () => ({ cycle: { running: false }, servers: [] }) }, modpackChecker: { isRunning: () => false }, scraper: { isRunning: () => false } };
+    const refresh = createRefreshAction({ getRuntime: () => runtime, refresh: { load: () => null, preflight() {} }, git: async args => args[0] === 'status' ? '' : args[0] === 'rev-list' ? '0' : 'main' });
+    assert.equal((await refresh.preflight()).ok, true);
+  }));
+}
+test('orphan container and Docker errors keep recovery blocked without removal', temp(async () => {
+  for (const inspectContainer of [async () => JSON.stringify([{ Mounts: [{ Source: '/foreign', Destination: '/server' }] }]), async () => { throw new Error('Docker unavailable'); }]) {
+    fs.writeFileSync('logs/geyserProbes.json', JSON.stringify([{ jobId: 'geyser_51000_123', serverId: '51000', status: 'cleanup_failed', cleanedUp: false }]));
+    const { engine, removed } = fixture({ inspectContainer });
+    await engine.recover();
+    assert.equal(engine.hasActiveJobs(), true);
+    assert.equal(engine.list()[0].cleanedUp, false);
+    assert.match(engine.list()[0].error, /container still exists|Docker unavailable/);
+    assert.deepEqual(removed, []);
+  }
+}));
+test('a slot appearing during container inspection is never removed or declared clean', temp(async () => {
+  fs.writeFileSync('logs/geyserProbes.json', JSON.stringify([{ jobId: 'geyser_51000_123', serverId: '51000', status: 'running', cleanedUp: false }]));
+  const { engine, removed } = fixture({ inspectContainer: async () => { fs.mkdirSync('servers/51000'); fs.writeFileSync('servers/51000/server.json', 'customer'); return null; } });
+  await engine.recover();
+  assert.equal(engine.hasActiveJobs(), true);
+  assert.match(engine.list()[0].error, /appeared/);
+  assert.equal(fs.readFileSync('servers/51000/server.json', 'utf8'), 'customer');
+  assert.deepEqual(removed, []);
+}));
+test('a running probe is not inspected or reconciled during recovery', temp(async () => {
+  let finish, inspected = 0;
+  const { engine } = fixture({ waitForBootOutcome: () => new Promise(resolve => { finish = resolve; }), inspectContainer: async () => { inspected++; return null; } });
+  const result = engine.start(args);
+  await engine.recover();
+  assert.equal(engine.hasActiveJobs(), true);
+  assert.equal(inspected, 0);
+  assert.equal(engine.list()[0].status, 'running');
+  finish({ status: 'timed_out' }); await result.job.completion;
+  assert.equal(engine.list()[0].cleanedUp, true);
+}));
+test('an invalid orphan record stays blocked without Docker inspection', temp(async () => {
+  fs.writeFileSync('logs/geyserProbes.json', JSON.stringify([{ jobId: 'geyser_51000_123', serverId: '../51000', status: 'running', cleanedUp: false }]));
+  let inspected = 0;
+  const { engine } = fixture({ inspectContainer: async () => { inspected++; return null; } });
+  await engine.recover();
+  assert.equal(engine.hasActiveJobs(), true);
+  assert.equal(inspected, 0);
+  assert.match(engine.list()[0].error, /Invalid probe record/);
 }));
 test('invalid combos, missing jars and customer reservations are refused or skipped', temp(async () => {
   const { engine, slots } = fixture();
