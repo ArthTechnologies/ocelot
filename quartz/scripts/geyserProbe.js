@@ -51,6 +51,7 @@ async function removeContainer(id, runDocker = docker, stillOwned = () => true) 
 function createGeyserProbe(deps) {
   const { slots, compat, bootCheck, getConfig, getState } = deps;
   const remove = deps.removeContainer || ((id, stillOwned) => removeContainer(id, docker, stillOwned));
+  const inspectContainer = deps.inspectContainer || (id => docker(['inspect', `quartz-geyser-probe-${id}`]));
   const pause = deps.sleep || sleep;
   let initialized = !deps.recoveryRequired;
   let active = false;
@@ -227,8 +228,25 @@ function createGeyserProbe(deps) {
         job.finishedAt = Date.now();
         save(job);
       }
-      // A previously failed job with a missing marker cannot be proven safe.
-      if (list().some(job => ['running', 'cleanup_failed'].includes(job.status) && !job.cleanedUp)) recoveryFailed = true;
+      // A missing slot is clean only if Docker also confirms the reserved name
+      // is absent. Never remove a container without the slot ownership marker.
+      for (const job of list().filter(item => ['running', 'cleanup_failed'].includes(item.status) && !item.cleanedUp)) {
+        const id = String(job.serverId);
+        try {
+          if (!/^\d+$/.test(id) || !new RegExp(`^geyser_${id}_\\d+$`).test(job.jobId)) throw new Error('Invalid probe record; cleanup cannot be verified.');
+          const absent = () => {
+            try { fs.lstatSync(`servers/${id}`); return false; }
+            catch (error) { if (error.code === 'ENOENT') return true; throw error; }
+          };
+          if (!absent()) throw new Error('Probe slot ownership changed or cannot be verified; left untouched.');
+          if (await inspectContainer(id) !== null) throw new Error('Reserved probe container still exists; left untouched without slot ownership.');
+          if (!absent()) throw new Error('Probe slot appeared during cleanup verification; left untouched.');
+          job.cleanedUp = true; job.status = 'interrupted'; delete job.error; job.finishedAt = Date.now();
+        } catch (error) {
+          recoveryFailed = true; job.status = 'cleanup_failed'; job.error = error.message;
+        }
+        save(job);
+      }
     } catch (error) {
       recoveryFailed = true;
       console.error('[geyserProbe] Cleanup recovery failed:', error.message);
