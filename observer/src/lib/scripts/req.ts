@@ -5,6 +5,7 @@ import { env } from '$env/dynamic/public';
 import { SITE_URL } from "$lib/config";
 import Alert from "$lib/components/ui/Alert.svelte";
 import { alert } from "./utils";
+import { nodeAuthRequest, NodeUnavailableError } from "./nodeAuthRequest.js";
 
 export let apiurl = "http://localhost:4000/";
 export let allnodes = [];
@@ -783,51 +784,29 @@ export function signupEmail(em: string, pwd: string, cloudflareVerifyToken:strin
 }
 }
 
-export function loginEmail(em: string, pwd: string, cloudflareVerifyToken:string = "") {
-  if(browser) {
-    apiurl = localStorage.getItem("userNode");
-  return fetch(
-    apiurl +
-      "accounts/email/signin?" +
-      new URLSearchParams({
-        username: em,
-       
-        cloudflareVerifyToken: cloudflareVerifyToken
-      }),
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        password: pwd,
-      }),
-    }
-  )
-    .then((res) => res.text())
-    .then((input: string) => {
-      if (
-        JSON.parse(input).token == -1 ||
-        JSON.parse(input).status == "ERROR"
-      ) {
-        console.log(JSON.parse(input));
-        return JSON.parse(input).reason;
-      } else {
-        if (browser) {
-          console.log(JSON.parse(input));
-          localStorage.setItem("token", JSON.parse(input).token);
-          localStorage.setItem("accountEmail", "email:" + em.toLowerCase());
-          localStorage.setItem("loggedIn", "true");
-          localStorage.setItem("accountId", JSON.parse(input).accountId);
-          localStorage.setItem("avatar", "");
-          localStorage.setItem("email", em.toLowerCase());  
-          updateReqTemplates();
-        }
-        return true;
-      }
-    })
-    .catch((err) => console.error(err));
-}
+export async function loginEmail(em: string, pwd: string, cloudflareVerifyToken: string = "") {
+  if (!browser) return;
+  apiurl = localStorage.getItem("userNode") || apiurl;
+  const query = new URLSearchParams({ username: em, cloudflareVerifyToken });
+  try {
+    const data = await nodeAuthRequest(apiurl, "accounts/email/signin?" + query, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: pwd }),
+    });
+    if (data.token == -1 || data.status == "ERROR") return data.reason;
+    if (typeof data.token !== "string" || !data.token) throw new NodeUnavailableError(apiurl);
+    localStorage.setItem("token", data.token);
+    localStorage.setItem("accountEmail", "email:" + em.toLowerCase());
+    localStorage.setItem("loggedIn", "true");
+    localStorage.setItem("accountId", data.accountId);
+    localStorage.setItem("avatar", "");
+    localStorage.setItem("email", em.toLowerCase());
+    updateReqTemplates();
+    return true;
+  } catch (error) {
+    if (error instanceof NodeUnavailableError) return { nodeUnavailable: true, message: error.message };
+    return undefined;
+  }
 }
 
 export function changeServerState(reqstate: string, id: number, em: string) {

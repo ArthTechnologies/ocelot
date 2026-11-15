@@ -3,90 +3,68 @@
   import { t } from "$lib/scripts/i18n";
 
   import { ArrowLeft } from "lucide-svelte";
-  import { apiurl } from "$lib/scripts/req";
+  import { nodeAuthRequest, nodeName, NodeUnavailableError, resetFailureMessage } from "$lib/scripts/nodeAuthRequest.js";
   import { alert } from "$lib/scripts/utils";
     import SignedOutNav from "$lib/components/layout/SignedOutNav.svelte";
   let mode = "solo";
   let backurl = "/login";
-  let locations = [];
   if (browser) {
     if (localStorage.getItem("mode")) {
-      mode = localStorage.getItem("mode");
+      mode = localStorage.getItem("mode") || mode;
     }
 
     fetch("/api/nodeInfo")
       .then((res) => res.json())
       .then((data) => {
-        for (let i = 0; i < data.length; i++) {
-          locations.push(data[i][0].split("https://")[1].split(".")[0]);
-        }
-        let select = document.getElementById("locationSelect");
+        if (!Array.isArray(data)) throw new Error("Locations unavailable");
+        const select = document.getElementById("locationSelect") as HTMLSelectElement;
         select.innerHTML = "";
-        locations.forEach((location) => {
-          let option = document.createElement("option");
-          option.value = location;
-          option.innerHTML = location;
+        data.forEach((node) => {
+          if (typeof node[0] !== "string") return;
+          const option = document.createElement("option");
+          option.value = node[0].endsWith("/") ? node[0] : node[0] + "/";
+          option.textContent = nodeName(option.value);
+          if (option.value === localStorage.getItem("userNode")) option.selected = true;
           select.appendChild(option);
         });
+      }).catch(() => {
+        alert("Could not load server locations. Please try again.");
       });
   }
-  function reset() {
-    let email = document.getElementById("email").value;
-    let day = document.getElementById("day").value;
-    let month = document.getElementById("month").value;
-    let year = document.getElementById("year").value;
+  async function reset() {
+    let email = (document.getElementById("email") as HTMLInputElement | null)?.value || "";
+    let day = (document.getElementById("day") as HTMLInputElement | null)?.value || "";
+    let month = (document.getElementById("month") as HTMLInputElement | null)?.value || "";
+    let year = (document.getElementById("year") as HTMLInputElement | null)?.value || "";
     //turn into unix date
     let created = new Date(`${year}-${month}-${day}`).getTime() / 1000;
-    let password = document.getElementById("password").value;
-    let confPassword = document.getElementById("confirmPassword").value;
-    const select = document.getElementById("locationSelect");
-    const location = select.options[select.selectedIndex].value;
-    let reseturl = "https://" + location + ".arthmc.xyz/";
+    let password = (document.getElementById("password") as HTMLInputElement | null)?.value || "";
+    let confPassword = (document.getElementById("confirmPassword") as HTMLInputElement | null)?.value || "";
+    const select = document.getElementById("locationSelect") as HTMLSelectElement;
+    if (!select || select.selectedIndex < 0 || select.options[select.selectedIndex].disabled) {
+      alert("Please select a server location."); return;
+    }
+    const reseturl = select.value;
     if (password != confPassword) {
       alert($t("alert.passwordsDontMatch"));
     } else {
-      fetch(
-        reseturl +
-          "accounts/email/resetPassword" +
-          "?email=" +
-          email +
-          "&created=" +
-          created,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            password: password,
-            confPassword: confPassword,
-          }),
-        }
-      )
-        .then((res) => res.json())
-        .then((data) => {
-          if (!data.success) {
-            if (data.reason.includes("Wrong last 4"))
-              alert($t("alert.wrongLast4digits"));
-            else if (data.reason.includes("Wrong creation date"))
-              alert(
-                $t("alert.wrongCreationDate") +
-                  (5 - data.attempts) +
-                  $t("alert.attemptsLeft")
-              );
-            else if (data.reason.includes("Too many attempts"))
-              alert(
-                $t("alert.tooManyAttempts") +
-                  5 -
-                  data.attempts +
-                  $t("alert.tooManyAttempts2")
-              );
-            else alert(data.reason);
-          } else {
-            alert($t("alert.passwordResetSuccess"), "success");
-            window.location.href = "/login";
-          }
+      try {
+        const query = new URLSearchParams({ email, created: String(created) });
+        const data = await nodeAuthRequest(reseturl, "accounts/email/resetPassword?" + query, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password, confPassword }),
         });
+        if (data.success === true) {
+          alert($t("alert.passwordResetSuccess"), "success");
+          window.location.href = "/login";
+        } else {
+          const message = resetFailureMessage(data, $t);
+          if (message === null) throw new NodeUnavailableError(reseturl);
+          alert(message);
+        }
+      } catch (error) {
+        alert(error instanceof NodeUnavailableError ? error.message : "Something went wrong. Please try again.");
+      }
     }
   }
 

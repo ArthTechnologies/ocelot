@@ -144,7 +144,6 @@
         cloudflareVerifyToken
       ).then((x) => {
       
-        console.log("x: " + x);
         if (x === true) {
          
           console.log("REDIRECTING...");
@@ -155,6 +154,8 @@
             window.dispatchEvent(new Event("redrict"));
             
          
+        } else if (x && typeof x === "object" && x.nodeUnavailable) {
+          alert(x.message);
         } else {
           visible = true;
           alert("Invalid email or password");

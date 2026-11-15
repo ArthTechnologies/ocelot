@@ -142,12 +142,13 @@
         document.getElementById("pwd").value,
         cloudflareVerifyToken
       ).then((x) => {
-        console.log("x: " + x);
         if (x === true) {
           console.log("REDIRECTING...");
           goto("/");
           //this tells the navbar to update the icon that is highligted
           window.dispatchEvent(new Event("redrict"));
+        } else if (x && typeof x === "object" && x.nodeUnavailable) {
+          alert(x.message);
         } else {
           visible = true;
           alert("Invalid email or password");
