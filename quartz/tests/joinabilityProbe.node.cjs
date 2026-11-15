@@ -92,7 +92,7 @@ test('configFacts distinguishes white-list from enforce-whitelist and never conf
   // Geyser at all still gets a real (empty) answer, not a gated placeholder.
   assert.equal(facts.transportHints.status, 'no_geyser_config_found');
   assert.match(facts.caveat, /do not treat enforceWhitelist as/);
-  assert.match(facts.caveat, /does NOT gate the Bedrock network/);
+  assert.match(facts.caveat, /panel display decision gates the Bedrock network/);
   assert.doesNotMatch(JSON.stringify(facts), /NEVER_EXPOSE/);
 }));
 
@@ -350,7 +350,7 @@ test('survey refuses a non-numeric id without touching the network', () => fixtu
 
 test('survey reports server_not_found for an id with no server.json', () => fixture(async () => {
   const result = await probe.survey({ id: '4242', getState: () => 'true' });
-  assert.equal(result.error, 'server_not_found');
+  assert.equal(result.status, 'server_not_created'); assert.ok(result.ownershipEvidence);
 }));
 
 test('survey SKIPs every network probe and explains why when the server is not running', () => fixture(async () => {
@@ -359,7 +359,7 @@ test('survey SKIPs every network probe and explains why when the server is not r
   const result = await probe.survey({ id: '5', getState: () => 'false' });
   assert.equal(result.java.tcpConnect.verdict, 'SKIPPED');
   assert.equal(result.java.statusPing.verdict, 'SKIPPED');
-  assert.equal(result.bedrock.unconnectedPing.verdict, 'SKIPPED');
+  assert.equal(result.bedrock, null); assert.match(result.bedrockReason, /panel does not display/);
   assert.equal(result.vantage, 'node-local');
   assert.match(result.limitations[0], /\(stopped\)/);
 }));
@@ -368,7 +368,7 @@ test('survey distinguishes "disconnected" from "false" and explicitly does not c
   write('servers/6/server.json', JSON.stringify({ software: 'paper', version: '1.20.1' }));
   write('servers/6/server.properties', 'white-list=false\n');
   const result = await probe.survey({ id: '6', getState: () => 'disconnected' });
-  assert.equal(result.bedrock.unconnectedPing.verdict, 'SKIPPED');
+  assert.equal(result.bedrock, null); assert.match(result.bedrockReason, /panel does not display/);
   assert.match(result.limitations[0], /does NOT mean the server is stopped/);
 }));
 
@@ -386,31 +386,28 @@ test('survey against a live mock Java server discloses node-local vantage and st
     assert.equal(result.vantage, 'node-local');
     assert.equal(result.java.tcpConnect.verdict, 'SUCCESS');
     assert.equal(result.java.statusPing.verdict, 'SUCCESS');
-    // No Geyser jar is present AND nothing is listening on this port's UDP
-    // side, but the probe must still be attempted (not SKIPPED) - the fact
-    // that geyserInstalled found no jar is informational only. With no UDP
-    // responder, the honest result after the retry budget is NO_RESPONSE.
-    assert.equal(result.bedrock.unconnectedPing.verdict, 'NO_RESPONSE');
+    assert.equal(result.bedrock, null);
+    assert.match(result.bedrockReason, /panel does not display/);
     assert.equal(result.configFacts.geyserInstalled.status, 'not_detected');
     assert.equal(result.configFacts.whiteList.value, false);
     assert.equal(result.configFacts.enforceWhitelist.value, true);
     assert(result.limitations.some((l) => /does NOT establish public\/external reachability/.test(l)));
     assert(result.limitations.some((l) => /does not implement the RakNet connection-negotiation/.test(l)));
-    assert(result.limitations.some((l) => /Jar detection does not gate/.test(l)));
+    assert(result.limitations.some((l) => /panel Bedrock display decision gates/.test(l)));
     assert.doesNotMatch(JSON.stringify(result), /NEVER_EXPOSE/);
   } finally {
     server.close();
   }
 }));
 
-test('survey attempts and reports SUCCESS on a live mock Bedrock responder even when no Geyser jar is detected on disk', () => fixture(async () => {
+test('survey detects a configured Geyser and reports a responding Bedrock listener', () => fixture(async () => {
   // This is the direct regression test for review finding #1: geyserInstalled
   // reporting "not_detected" must never suppress the network probe, since a
   // manual Geyser install, native Bedrock support, or a proxy can all answer
   // on this port without leaving one of the known jar filenames behind.
   const id = '40455';
   const port = 10000 + parseInt(id, 10);
-  write(`servers/${id}/server.json`, JSON.stringify({ software: 'paper', version: '1.20.1' }));
+  write(`servers/${id}/server.json`, JSON.stringify({ software: 'paper', version: '1.20.1', specialPlugins: ['geyser'] }));
   write(`servers/${id}/server.properties`, 'white-list=false\n');
   const tcp = net.createServer((socket) => { socket.on('data', () => { /* no Java reply needed for this test */ }); });
   await new Promise((resolve, reject) => tcp.listen(port, '127.0.0.1', resolve).on('error', reject));
@@ -520,7 +517,7 @@ test('Bedrock port selection respects +33/+66 and refuses ambiguous or unowned t
 
 test('survey sends Bedrock ping to configured +33 port and never attempts login', () => fixture(async () => {
   const id='40521', base=10000+Number(id), bedrock=base+33;
-  write(`servers/${id}/server.json`,JSON.stringify({software:'paper',differentGeyserPort:1}));
+  write(`servers/${id}/server.json`,JSON.stringify({software:'paper',specialPlugins:['geyser'],differentGeyserPort:1}));
   write(`servers/${id}/plugins/Geyser-Spigot/config.yml`,`bedrock:\n  port: ${bedrock}\n  clone-remote-port: false\n`);
   const tcp=net.createServer(s=>s.once('data',()=>s.end(Buffer.from([4,0,2,0x7b,0x7d]))));
   const udp=dgram.createSocket('udp4');let packet;
@@ -556,3 +553,58 @@ test('Java status has an absolute deadline even if a peer keeps sending fragment
     assert.ok(Date.now()-started < 4000);
   } finally { clearInterval(interval); await new Promise(resolve=>server.close(resolve)); }
 });
+
+
+test('panel Bedrock display predicate preserves managed, manual and configured behavior', () => fixture(async () => {
+  const bridge = require('../scripts/manualBridge');
+  const root = 'servers/9/plugins'; fs.mkdirSync(root,{recursive:true});
+  assert.equal(bridge.geyserDisplay({specialPlugins:[]},root,true).enabled,false);
+  assert.equal(bridge.geyserDisplay({specialPlugins:['geyser']},root,true).enabled,true);
+  fs.writeFileSync(root+'/Geyser-Spigot.jar','');
+  assert.equal(bridge.geyserDisplay({specialPlugins:[]},root,true).enabled,true);
+  fs.renameSync(root+'/Geyser-Spigot.jar',root+'/Geyser-Spigot.jar.disabled');
+  assert.equal(bridge.geyserDisplay({specialPlugins:[]},root,true).enabled,false);
+  fs.writeFileSync(root+'/cx_geyser-velocity_Geyser.jar','');
+  assert.equal(bridge.geyserDisplay({specialPlugins:[]},root,true).enabled,true);
+  fs.rmSync(root,{recursive:true}); fs.writeFileSync(root,'not a directory');
+  assert.equal(bridge.geyserDisplay({specialPlugins:[]},root,true).status,'unknown');
+}));
+test('missing slot reports scoped ownership evidence and no network probes', () => fixture(async () => {
+  write('accounts/email:owner.json',JSON.stringify({accountId:'owner',servers:['8']}));
+  write('trashbin/8-email:owner/server.json',JSON.stringify({accountId:'owner'}));
+  fs.mkdirSync('servers/8',{recursive:true});
+  const result=await probe.survey({id:'8',getState:()=>{throw Error('network state must not be read');}});
+  assert.equal(result.status,'server_not_created');
+  assert.ok(result.ownershipEvidence.matches.some(m=>m.source==='accounts' && m.reference==='8'));
+  assert.ok(result.ownershipEvidence.matches.some(m=>m.source==='trashbin' && m.ownerAccountId==='owner'));
+}));
+
+test('checkServer and survey agree for managed, manual and configured Geyser', () => fixture(async () => {
+  const vm = require('node:vm'), bridge = require('../scripts/manualBridge');
+  const source = fs.readFileSync(path.join(__dirname,'../scripts/mc.js'),'utf8');
+  const body = source.slice(source.indexOf('function checkServer(id)'), source.indexOf('function readBedrockPort', source.indexOf('function checkServer(id)')));
+  const metadata = {software:'paper',specialPlugins:[],specialDatapacks:[]};
+  const sandbox = { fs, manualBridge:bridge, states:{'8':'false'}, console, readJSON:()=>JSON.parse(JSON.stringify(metadata)), readBedrockPort:()=>null };
+  vm.runInNewContext(body, sandbox);
+  write('servers/8/server.json',JSON.stringify(metadata)); fs.mkdirSync('servers/8/plugins',{recursive:true});
+  for (const scenario of ['missing','managed','manual','configured']) {
+    for (const name of fs.readdirSync('servers/8/plugins')) fs.rmSync('servers/8/plugins/'+name);
+    metadata.specialPlugins = scenario === 'configured' ? ['geyser'] : [];
+    if (scenario === 'managed') write('servers/8/plugins/cx_geyser-spigot_Geyser.jar','');
+    if (scenario === 'manual') write('servers/8/plugins/Geyser-Spigot.jar','');
+    write('servers/8/server.json',JSON.stringify(metadata));
+    const panel = sandbox.checkServer('8').specialPlugins.includes('geyser');
+    const result = await probe.survey({id:'8',getState:()=> 'false'});
+    assert.equal(result.bedrock !== null,panel,scenario);
+  }
+}));
+test('unreadable plugin evidence remains uncertain in survey', () => fixture(async () => {
+  write('servers/8/server.json',JSON.stringify({software:'paper',specialPlugins:[]}));
+  fs.mkdirSync('servers/8/plugins',{recursive:true});
+  const original=fs.readdirSync;
+  try {
+    fs.readdirSync=function(p,...args) { if (String(p).endsWith('/plugins')) {const e=Error('unreadable');e.code='EACCES';throw e;} return original.call(this,p,...args); };
+    const result=await probe.survey({id:'8',getState:()=> 'false'});
+    assert.equal(result.bedrock,null); assert.match(result.bedrockReason,/unreadable or ambiguous/);
+  } finally { fs.readdirSync=original; }
+}));

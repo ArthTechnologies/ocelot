@@ -245,4 +245,83 @@ function search({ accountId, username } = {}) {
     exactAccountRecord: accountId ? (exactAccount ? 'found' : complete && !tsvAccountAmbiguous ? 'not_found' : 'unknown') : 'not_requested',
     exactAccountRecordsMatched: exactAccountRecords.size, notes };
 }
-module.exports = { decodeAccountId, search };
+// Slot search reads only account and archive metadata, never world files.
+// A reference is evidence, not proof of ownership. Limits apply across sources.
+function searchSlot(id) {
+  if (typeof id !== 'string' || !/^\d{1,9}$/.test(id)) throw new TypeError('Invalid slot');
+  const matches = [], scope = {}, MAX_ENTRIES = 4000;
+  let count = 0, bytes = 0;
+  function incomplete(source, reason) {
+    scope[source].status = 'incomplete';
+    if (!scope[source].reasons.includes(reason)) scope[source].reasons.push(reason);
+  }
+  function read(file, source) {
+    let fd;
+    try {
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size > MAX_FILE || bytes + st.size > MAX_BYTES) { incomplete(source, 'unsafe_or_limit'); return null; }
+      const buf = Buffer.alloc(st.size + 1), n = fs.readSync(fd, buf, 0, buf.length, 0), after = fs.fstatSync(fd);
+      bytes += n;
+      if (n !== st.size || after.size !== st.size || after.mtimeMs !== st.mtimeMs) { incomplete(source, 'changed_during_read'); return null; }
+      const data = JSON.parse(buf.subarray(0,n).toString('utf8'));
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('invalid');
+      return data;
+    } catch (e) { incomplete(source, 'unreadable_or_invalid'); return null; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  function directory(source, visit) {
+    scope[source] = { status: 'complete', reasons: [] };
+    let dir;
+    try {
+      const st = fs.lstatSync(source);
+      if (!st.isDirectory() || st.isSymbolicLink()) { incomplete(source, 'unsafe_directory'); return; }
+      dir = fs.opendirSync(source); let entry;
+      while ((entry = dir.readSync())) {
+        if (++count > MAX_ENTRIES) { incomplete(source, 'entry_limit'); break; }
+        visit(entry);
+      }
+    } catch (e) { if (!dir && e.code === 'ENOENT') scope[source].status = 'absent'; else incomplete(source, 'unreadable'); }
+    finally { if (dir) dir.closeSync(); }
+  }
+  scope.slot = { status:'complete', reasons:[] };
+  let ownerId = null;
+  try {
+    const dir = path.join('servers',id), stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) incomplete('slot','unsafe_directory');
+    else {
+      const file = path.join(dir,'server.json');
+      try {
+        fs.lstatSync(file);
+        const data = read(file,'slot');
+        if (data) {
+          ownerId = typeof data.accountId === 'string' && data.accountId ? data.accountId : null;
+          matches.push({ source:'slot', ownerAccountId:ownerId });
+        }
+      } catch (e) { if (e.code === 'ENOENT') scope.slot.status='metadata_absent'; else incomplete('slot','unreadable'); }
+    }
+  } catch (e) { if (e.code === 'ENOENT') scope.slot.status='absent'; else incomplete('slot','unreadable'); }
+  directory('accounts', entry => {
+    if (!entry.name.endsWith('.json')) return;
+    if (!entry.isFile()) { incomplete('accounts', 'unsafe_entry'); return; }
+    const data = read(path.join('accounts', entry.name), 'accounts');
+    if (!data) return;
+    if (!Array.isArray(data.servers)) { if (data.servers != null) incomplete('accounts', 'invalid_servers'); return; }
+    const refs = data.servers.filter(value => String(value) === id || String(value) === id + ':freed');
+    if (refs.length) matches.push({ source:'accounts', account:entry.name.slice(0,-5), accountId:typeof data.accountId === 'string' ? data.accountId : null, reference: String(refs[0]) });
+  });
+  directory('trashbin', entry => {
+    if (!entry.name.startsWith(id + '-')) return;
+    if (!entry.isDirectory()) { incomplete('trashbin', 'unsafe_entry'); return; }
+    const record = { source:'trashbin', archive:entry.name, ownerAccountId:null };
+    const file = path.join('trashbin', entry.name, 'server.json');
+    try { fs.lstatSync(file); const data = read(file, 'trashbin'); if (data && typeof data.accountId === 'string') record.ownerAccountId = data.accountId; record.metadata = data ? 'present' : 'unreadable'; if (!ownerId && record.ownerAccountId) ownerId = record.ownerAccountId; }
+    catch (e) { if (e.code === 'ENOENT') record.metadata = 'absent'; else incomplete('trashbin', 'unreadable'); }
+    matches.push(record);
+  });
+  let ownerIdentifierSearch = null;
+  if (ownerId) { try { ownerIdentifierSearch = search({ accountId:ownerId }); } catch (_) { ownerIdentifierSearch = { complete:false, error:'Owner identifier search unavailable.' }; } }
+  return { slotId:id, matches, scope, ownerIdentifierSearchId:ownerId, ownerIdentifierSearch, complete:Object.values(scope).every(x => x.status !== 'incomplete'), notes:['Account slot references and archive names are evidence, not proof of ownership. Slot discovery searches only account JSON and matching archive metadata. Only the live owner or the first archive owner identifier is searched; its search has its own scope and completeness.'] };
+}
+
+module.exports = { decodeAccountId, search, searchSlot };

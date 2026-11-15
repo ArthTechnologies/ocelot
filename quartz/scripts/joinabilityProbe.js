@@ -46,6 +46,8 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const voice = require("./voiceChat.js");
+const { geyserDisplay } = require("./manualBridge.js");
+const { decide } = require("./serverCreationDecision.js");
 
 const TCP_CONNECT_TIMEOUT_MS = 1500;
 const TCP_STATUS_TIMEOUT_MS = 2000;
@@ -193,7 +195,7 @@ function configFacts(root) {
       "A server can also have its live, in-memory white-list state changed by a console command or plugin without the " +
       "matching server.properties write happening first; Ocelot's own panel always writes both together, but a plugin " +
       "or raw console command is not guaranteed to. " +
-      "geyserInstalled is evidence from known jar filenames only; it does NOT gate the Bedrock network probe. " +
+      "geyserInstalled is evidence from known jar filenames only; the separate panel display decision gates the Bedrock network probe. " +
       "The probe can be skipped if its target port cannot be determined safely.",
   };
 }
@@ -484,16 +486,23 @@ async function survey({ id, getState }) {
   }
   const root = path.resolve("servers", String(id));
   let serverJson;
+  function missingServer() {
+    let ownershipEvidence;
+    try { ownershipEvidence = decide('ownershipEvidence', { id: String(id) }); }
+    catch (_) { ownershipEvidence = { complete:false, error:'Ownership evidence unavailable.' }; }
+    return { id, status:'server_not_created', message:'No server.json is present for this slot.', ownershipEvidence };
+  }
   try {
     if (fs.lstatSync(root).isSymbolicLink() || !fs.lstatSync(root).isDirectory()) {
       return { id, error: "unsafe_server_directory" };
     }
     const metadata = readSafe(root, 'server.json');
-    if (metadata.status !== 'ok') return { id, error: metadata.status === 'missing' ? 'server_not_found' : 'server_metadata_' + metadata.status };
+    if (metadata.status === 'missing') return missingServer();
+    if (metadata.status !== 'ok') return { id, error: 'server_metadata_' + metadata.status };
     serverJson = JSON.parse(metadata.text);
     if (!serverJson || typeof serverJson !== 'object' || Array.isArray(serverJson)) return { id, error: 'server_metadata_invalid' };
   } catch (err) {
-    return { id, error: err.code === "ENOENT" ? "server_not_found" : "server_metadata_unreadable" };
+    return err.code === "ENOENT" ? missingServer() : { id, error: "server_metadata_unreadable" };
   }
 
   const state = typeof getState === "function" ? getState(id) : null;
@@ -501,6 +510,12 @@ async function survey({ id, getState }) {
   const gameRoot = serverJson.software === 'quilt' ? path.join(root, 'server') : root;
   const facts = configFacts(gameRoot);
   const bedrockPort = bedrockTarget(gameRoot, serverJson, port);
+  let display;
+  try { display = geyserDisplay(serverJson, path.join(root, 'plugins'), true); }
+  catch (_) { display = { enabled:null, status:'unknown' }; }
+  const bedrockReason = display.enabled === false
+    ? 'The panel does not display a Bedrock address: Geyser is not listed in the server settings or detected in its supported plugin locations. Other installations may exist.'
+    : display.enabled === null ? 'The panel Bedrock display evidence is unreadable or ambiguous.' : null;
 
   // mc.getState() returns several non-"true" strings and they are not
   // interchangeable: "starting"/"installing" mean the server is on its way
@@ -530,7 +545,8 @@ async function survey({ id, getState }) {
         tcpConnect: { verdict: "SKIPPED", detail: stateNote },
         statusPing: { verdict: "SKIPPED", detail: "depends on tcpConnect" },
       },
-      bedrock: { port: bedrockPort, unconnectedPing: { verdict: "SKIPPED", detail: stateNote } },
+      bedrock: display.enabled === true ? { port: bedrockPort, unconnectedPing: { verdict: "SKIPPED", detail: stateNote } } : null,
+      bedrockReason,
       configFacts: facts,
       recordedVersion: serverJson.version || null,
       limitations: [stateNote],
@@ -540,7 +556,7 @@ async function survey({ id, getState }) {
   const java = await javaProbe("127.0.0.1", port);
   // Jar detection is informational; a configured port is used only when it
   // is one of this server's published ports and no override is known.
-  const bedrock = { port: bedrockPort, unconnectedPing: bedrockPort.port === null
+  const bedrock = display.enabled !== true ? null : { port: bedrockPort, unconnectedPing: bedrockPort.port === null
     ? { verdict: 'SKIPPED', detail: bedrockPort.reason }
     : await bedrockPingProbe("127.0.0.1", bedrockPort.port) };
 
@@ -551,12 +567,13 @@ async function survey({ id, getState }) {
     port,
     java,
     bedrock,
+    bedrockReason,
     configFacts: facts,
     recordedVersion: serverJson.version || null,
     limitations: [
       "This probe runs on the same host as the server it tests (vantage: node-local) and reports only that something answered the expected wire protocol on this exact local port, from inside the node. It does NOT establish public/external reachability, and a SUCCESS verdict does not by itself prove the Minecraft/Geyser process itself is the responder - a reverse proxy, an unrelated listener bound to the same port, or a container port remap on this host could produce the same result.",
       "A SUCCESS status_ping or unconnectedPing result is not proof a real player can join: both stop before any login-state packet on either edition (see the module header comment).",
-      "Jar detection does not gate the Bedrock ping. Missing, ambiguous or overridden port evidence can skip it; disk config may differ from the running listener.",
+      "The panel Bedrock display decision gates the ping. Missing, ambiguous or overridden port evidence can also skip it; disk config may differ from the running listener.",
       "This survey does not implement the RakNet connection-negotiation handshake (Open Connection Request/Reply 1 & 2); bedrock.unconnectedPing is the deepest Bedrock-transport check.",
       "NetherNet hints do not prove transport or signaling behavior; only the uncompressed log tail is scanned, without returning config or log lines.",
       "A NO_RESPONSE verdict on any UDP stage is never proof the port is closed - UDP silence is ambiguous by protocol design.",
