@@ -5,6 +5,32 @@ let states = [];
 // Approval-only graceful stops must not inherit the modded launcher's
 // force-kill fallback. The panel's existing Stop button keeps its behavior.
 const gracefulOnlyStops = new Set();
+// Track each launch until its attach exits. A pending installer or deferred
+// launch remains active so stale-stop reconciliation cannot race it.
+const trackedServerRuns = new Map();
+const pendingStopCallbacks = new Map();
+function trackServerRun(id) {
+  const key = String(id), token = {};
+  if (!trackedServerRuns.has(key)) trackedServerRuns.set(key, new Set());
+  trackedServerRuns.get(key).add(token); return token;
+}
+function finishServerRun(id, token) {
+  const key=String(id), runs=trackedServerRuns.get(key);
+  if (!runs) return; runs.delete(token); if (!runs.size) trackedServerRuns.delete(key);
+}
+function hasTrackedServerRun(id) {
+  return trackedServerRuns.has(String(id)) || (pendingStopCallbacks.get(String(id)) || 0) > 0 ||
+    isModpackDownloadActive(id) || getPendingManualMods(id).length > 0 ||
+    getDownloadProgress(id).inFlight.length > 0 || getArchiveDownloadProgress(id).active;
+}
+function reconcileStaleStopping(id) {
+  if (states[id] !== 'stopping' || hasTrackedServerRun(id)) return false;
+  gracefulOnlyStops.delete(String(id)); states[id] = 'false'; return true;
+}
+function restoreStaleStopping(id) {
+  if (states[id] !== 'false' || hasTrackedServerRun(id)) return false;
+  states[id] = 'stopping'; return true;
+}
 const files = require("./files.js");
 const config = require("./utils.js").getConfig();
 const utils = require("./utils.js");
@@ -384,6 +410,7 @@ function run(
   modpackVersionID
 ) {
   if (getState(id) !== "false") return;
+  const runtimeToken = trackServerRun(id);
   try {
     const { exec, execSync, spawn } = require("child_process");
     //this looks for servers running on the same port that may obstruct startup
@@ -1385,6 +1412,7 @@ function run(
             ls.stdin.write(terminalInput + "\n");
           });
           ls.on("exit", (code, signal) => {
+            finishServerRun(id, runtimeToken);
             states[id] = "false";
             lastExitInfo[id] = { code, signal, at: Date.now() };
             console.log("setting status of " + id + " to false on line #7");
@@ -1464,6 +1492,7 @@ ls.stderr.on("data", data => {
         ls.stdin.write(terminalInput + "\n");
       });
       ls.on("exit", (code, signal) => {
+        finishServerRun(id, runtimeToken);
                   // terminalOutput[id] already up to date via stdout append
         states[id] = "false";
         lastExitInfo[id] = { code, signal, at: Date.now() };
@@ -1584,9 +1613,13 @@ function stopAsync(id, callback) {
     callback();
   } else {
     states[id] = "stopping";
+    const key = String(id);
+    pendingStopCallbacks.set(key, (pendingStopCallbacks.get(key) || 0) + 1);
     const intervalId = setInterval(() => {
       if (states[id] === "false") {
         clearInterval(intervalId); // Clear the interval once the condition is met
+        const remaining = (pendingStopCallbacks.get(key) || 1) - 1;
+        if (remaining) pendingStopCallbacks.set(key, remaining); else pendingStopCallbacks.delete(key);
         callback();
       }
     }, 200);
@@ -3439,6 +3472,7 @@ function snapshotForRefresh() {
 function restoreAfterRefresh(saved, since) {
   const { spawn } = require('child_process');
   const id = saved.id;
+  const runtimeToken = trackServerRun(id);
   states[id] = saved.state;
   terminalOutput[id] = saved.output;
   players[id] = saved.players;
@@ -3463,6 +3497,7 @@ function restoreAfterRefresh(saved, since) {
   logs.on('error', error => console.error(`Server ${id} logs: ${error.message}`));
   input.on('error', error => console.error(`Server ${id} attach: ${error.message}`));
   input.on('exit', (code, signal) => {
+    finishServerRun(id, runtimeToken);
     clearInterval(timer);
     eventEmitter.removeListener('writeCmd:' + id, write);
     logs.kill();
@@ -3481,6 +3516,9 @@ function restoreAfterRefresh(saved, since) {
 
 module.exports = {
   snapshotForRefresh,
+  hasTrackedServerRun,
+  reconcileStaleStopping,
+  restoreStaleStopping,
   restoreAfterRefresh,
   run,
   stop,
