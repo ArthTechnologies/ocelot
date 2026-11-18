@@ -412,6 +412,7 @@ The console wrapper at the top of `run.js` prints `[timestamp] [tag] message`, w
     - `GET /agent/node/capacity` — "Node > Get Capacity". `assets/data.json` + live `servers/` count.
     - "Node > Get Health Status" is **not implemented** — no heartbeat/health data exists anywhere yet to read.
   - FTP
+    - `GET /agent/server/:id/sftpSurvey?account=<account-stem>` — `survey_server_sftp` uses the active SFTP credential internally, verifies the container host key, authenticates on loopback and compares `/server` listing names with the host folder. It returns no credentials or file contents. Results are snapshots; empty directories can be valid and public reachability is not tested.
     - `GET /agent/server/:id/ftp/mountStatus` — "FTP > Get Mount Status". `servers/:id/server.json` existence vs. the in-memory mount list `scripts/ftp.js` builds on each `startFtpServer()` call.
     - `GET /agent/server/:id/ftp/keyStatus` — "FTP > Get Access Key Status". In-memory `scripts/security/rce.js` `fileAccessKeys` (existence only, never the key value).
   - Code
