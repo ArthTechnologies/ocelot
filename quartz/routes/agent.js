@@ -744,6 +744,15 @@ router.get("/server/:id/state", (req, res) => {
   res.json({ id: req.params.id, state: mc.getState(req.params.id) });
 });
 
+// UI: "Server > Restart and Storage Evidence"
+router.get("/server/:id/restartSurvey", async (req, res) => {
+  try {
+    const result = await require("../scripts/serverRestartSurvey.js").survey({ id:req.params.id, mc, config, diagnostics:require("../scripts/diagnostics.js") });
+    if (result.error) return res.status(result.error === 'invalid_id' ? 400 : result.error === 'server_not_found' ? 404 : 503).json(result);
+    res.json(result);
+  } catch (_) { res.status(503).json({ error:'survey_unavailable' }); }
+});
+
 // GET /agent/server/:id/lastExit
 // UI: "Server > Get Last Exit Info" - how the process last exited (signal /
 // exit code), including whether it looks like an OOM kill. Source: in-memory
