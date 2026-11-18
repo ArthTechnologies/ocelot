@@ -210,6 +210,13 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
   },
   {
+    id: "server-restart-survey", name: "survey_server_restart",
+    title: "Server > Restart and Storage Evidence",
+    description: "Bounded, read-only server storage, startup limit, watchdog snapshot, scoped schedules, panel lifecycle observations and exact-mount Docker state/events. History may be missing and does not prove an initiator. No file contents or task commands are returned.",
+    route: "/server/{id}/restartSurvey",
+    inputSchema: { type:"object", properties:{ id:SERVER_ID }, required:["id"] },
+  },
+  {
     id: "server-lastexit",
     name: "get_server_last_exit",
     title: "Server > Get Last Exit Info",

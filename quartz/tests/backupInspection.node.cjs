@@ -26,6 +26,7 @@ function loadAgent(logs) {
       if (name.endsWith('/backupInspection.js')) return inspection;
       if (name.endsWith('/serverCreationSurvey.js')) return require('../scripts/serverCreationSurvey.js');
       if (name.endsWith('/joinabilityProbe.js')) return require('../scripts/joinabilityProbe.js');
+      if (name.endsWith('/serverRestartSurvey.js')) return { survey: async ({id}) => ({ id, status:'fixture' }) };
       if (name.endsWith('/sftpSurvey.js')) return { survey: async ({id,accountName}) => ({ id, account:accountName, status:'fixture' }) };
       if (name.endsWith('/mc.js')) return { peekState: () => 'false' };
       if (name.endsWith('/agentCatalog.js')) return catalog;
@@ -220,6 +221,14 @@ test('creation survey is directly available through authenticated read-only MCP'
       assert.equal(report.state,'false'); assert.equal(report.java.statusPing.verdict,'SKIPPED');
       assert.equal(report.bedrock,null); assert.match(report.bedrockReason,/panel does not display/);
       assert.equal((await call(agent, '/server/7/joinabilitySurvey')).status,401);
+      assert.ok(catalog.TOOLS_BY_NAME.get('survey_server_restart'));
+      assert.equal((await call(agent, '/server/7/restartSurvey')).status,401);
+      const restartResponse = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
+        method:'POST', headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
+        body:JSON.stringify({jsonrpc:'2.0',id:5,method:'tools/call',params:{name:'survey_server_restart',arguments:{id:'7'}}})
+      });
+      const restartResult = await restartResponse.json(); assert.equal(restartResult.result.isError,false);
+      assert.equal(JSON.parse(restartResult.result.content[0].text).status,'fixture');
       assert.ok(catalog.TOOLS_BY_NAME.get('survey_server_sftp'));
       assert.equal((await call(agent, '/server/7/sftpSurvey')).status,401);
       const sftpResponse = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {

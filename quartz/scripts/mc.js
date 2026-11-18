@@ -3510,6 +3510,7 @@ module.exports = {
   resetDownloadProgress,
   getArchiveDownloadProgress,
   getLastExitInfo,
+  serverStorageLimitGB,
   getPendingManualMods,
   resumeManualMods,
   releaseManualModsHold,
