@@ -248,7 +248,7 @@ function buildServer(sourceReq) {
         "Minecraft server state, console output, config, on-disk files and logs, modpack install progress, node " +
         "capacity, world backup inventory/contents/progress and FTP status. Built for answering support questions - why a server won't start, whether a " +
         "customer is paying, what is actually on disk. Direct writes include starting a stopped server, " +
-        "cloning a server into a staff slot, and killing an eligible stale starting server. Account lookups accept " +
+        "cloning a server into a staff slot, and recovering an eligible stale starting or stopping server. Account lookups accept " +
         "an email, an internal account id, or an account file stem; note that subscriptions and server ownership " +
         "resolve across every account sharing a billing email, so check get_linked_accounts before concluding a " +
         "customer doesn't own or pay for something.",

@@ -882,7 +882,7 @@ Focused regression check: `node --test quartz/tests/voiceChat.node.cjs` from the
 
 ### Direct stale-start kill
 
-`server.killStaleStarting` / MCP `kill_stale_starting_server` uses the ordinary panel kill only when state is `starting` and the newest readable server log is over 24 hours old. Missing or unreadable evidence refuses; Quilt logs are read from its server subdirectory. Checks run again immediately before kill. A quiet live server can have an old log and may be interrupted. The action reports that kill was requested, not that it succeeded.
+`server.killStaleStarting` / MCP `kill_stale_starting_server` uses the ordinary panel kill only when state is `starting` and the newest readable server log is over 24 hours old. Missing or unreadable evidence refuses; Quilt logs are read from its server subdirectory. Checks run again immediately before kill. A quiet live server can have an old log and may be interrupted. Starting still uses the existing kill and reports only that it was requested. For `stopping`, it requires the same stale logs plus Docker mode, no tracked launch/download or pending stop callback, no running container mounted on the slot or publishing the game port, and no socket in the Quartz network namespace on that port. It repeats the checks before and after clearing the panel state without killing a process; unavailable or ambiguous evidence refuses. The MCP name remains `kill_stale_starting_server` for compatibility.
 
 #### Read-only server creation survey
 
