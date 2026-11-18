@@ -1630,6 +1630,15 @@ router.get("/geyser/compat", (req, res) => {
   res.json(result);
 });
 
+// UI: "Server > SFTP Connection Survey"
+router.get("/server/:id/sftpSurvey", async (req, res) => {
+  try {
+    const result = await require("../scripts/sftpSurvey.js").survey({ id:req.params.id, accountName:req.query.account || "", config, ftp });
+    if (result.error) return res.status(400).json(result);
+    res.json(result);
+  } catch (_) { res.status(503).json({ status:'survey_unavailable' }); }
+});
+
 // ---------------------------------------------------------------------------
 // FTP
 // ---------------------------------------------------------------------------

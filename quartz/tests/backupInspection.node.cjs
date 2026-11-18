@@ -26,6 +26,7 @@ function loadAgent(logs) {
       if (name.endsWith('/backupInspection.js')) return inspection;
       if (name.endsWith('/serverCreationSurvey.js')) return require('../scripts/serverCreationSurvey.js');
       if (name.endsWith('/joinabilityProbe.js')) return require('../scripts/joinabilityProbe.js');
+      if (name.endsWith('/sftpSurvey.js')) return { survey: async ({id,accountName}) => ({ id, account:accountName, status:'fixture' }) };
       if (name.endsWith('/mc.js')) return { peekState: () => 'false' };
       if (name.endsWith('/agentCatalog.js')) return catalog;
       if (name.endsWith('/package.json')) return { version: 'test' };
@@ -219,6 +220,15 @@ test('creation survey is directly available through authenticated read-only MCP'
       assert.equal(report.state,'false'); assert.equal(report.java.statusPing.verdict,'SKIPPED');
       assert.equal(report.bedrock,null); assert.match(report.bedrockReason,/panel does not display/);
       assert.equal((await call(agent, '/server/7/joinabilitySurvey')).status,401);
+      assert.ok(catalog.TOOLS_BY_NAME.get('survey_server_sftp'));
+      assert.equal((await call(agent, '/server/7/sftpSurvey')).status,401);
+      const sftpResponse = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
+        method:'POST', headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
+        body:JSON.stringify({jsonrpc:'2.0',id:4,method:'tools/call',params:{name:'survey_server_sftp',arguments:{id:'7',account:'email:test'}}})
+      });
+      const sftpResult = await sftpResponse.json(); assert.equal(sftpResult.result.isError,false);
+      const sftpReport = JSON.parse(sftpResult.result.content[0].text);
+      assert.equal(sftpReport.status,'fixture'); assert.equal(sftpReport.account,'email:test');
       fs.writeFileSync('accounts/email:admin.json',JSON.stringify({token:'admin-fixture',adminAccess:true,accountId:'admin'}));
       const bad = await call(agent, '/server/99999/joinabilitySurvey', {username:'email:admin', token:'admin-fixture'});
       assert.equal(bad.status,400); assert.equal(bad.body.error,'invalid_id');

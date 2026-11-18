@@ -76,6 +76,13 @@ const TOOLS = [
     route: "/server/{id}/joinabilitySurvey",
     inputSchema: { type: "object", properties: { id: SERVER_ID }, required: ["id"] },
   },
+  {
+    id: "server-sftp-survey", name: "survey_server_sftp",
+    title: "Server > SFTP Connection Survey",
+    description: "Authenticate to the node-local SFTP service as the selected account and compare its server directory listing with the local slot. Does not return credentials or file contents; a matching empty directory can be valid. Not a test of public reachability.",
+    route: "/server/{id}/sftpSurvey",
+    inputSchema: { type:"object", properties:{ id:SERVER_ID, account:{ type:"string", description:"Exact account file stem that lists this server." } }, required:["id","account"] },
+  },
   // -------------------------------------------------------------------------
   // Billing
   // -------------------------------------------------------------------------
