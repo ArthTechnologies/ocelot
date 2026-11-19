@@ -40,6 +40,9 @@ process.stdin.once('data', (input) => {
           console.log(`Docker Mode: ${dockerMode}`);
           console.log(`Max Servers: ${maxServers}`);
           console.log(`Instance Name: ${instanceName}`);
+  const configBackup = require('./scripts/configBackup.js');
+  try { configBackup.snapshotExisting(); }
+  catch (_) { console.error('Unable to back up existing configuration; setup stopped.'); process.exit(1); }
   fs.copyFileSync("assets/template/config.txt", "config.txt");
           //look for the line with "mode=", etc
             let configContent = fs.readFileSync('config.txt', 'utf8');
@@ -48,6 +51,7 @@ process.stdin.once('data', (input) => {
             configContent = configContent.replace(/maxServers=.*/, `maxServers=${maxServers}`);
             configContent = configContent.replace(/nodeName=.*/, `nodeName=${instanceName}`);
             fs.writeFileSync('config.txt', configContent);
+            try { configBackup.snapshotExisting(); } catch (_) { console.error('Unable to back up new configuration.'); process.exit(1); }
           process.exit();
         });
       });

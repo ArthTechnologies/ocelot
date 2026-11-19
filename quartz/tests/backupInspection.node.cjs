@@ -25,6 +25,7 @@ function loadAgent(logs) {
       if (name.endsWith('/utils.js')) return utils;
       if (name.endsWith('/backupInspection.js')) return inspection;
       if (name.endsWith('/serverCreationSurvey.js')) return require('../scripts/serverCreationSurvey.js');
+      if (name.endsWith('/nodeInstanceStatus.js')) return require('../scripts/nodeInstanceStatus.js');
       if (name.endsWith('/joinabilityProbe.js')) return require('../scripts/joinabilityProbe.js');
       if (name.endsWith('/serverRestartSurvey.js')) return { survey: async ({id}) => ({ id, status:'fixture' }) };
       if (name.endsWith('/sftpSurvey.js')) return { survey: async ({id,accountName}) => ({ id, account:accountName, status:'fixture' }) };
@@ -221,6 +222,15 @@ test('creation survey is directly available through authenticated read-only MCP'
       assert.equal(report.state,'false'); assert.equal(report.java.statusPing.verdict,'SKIPPED');
       assert.equal(report.bedrock,null); assert.match(report.bedrockReason,/panel does not display/);
       assert.equal((await call(agent, '/server/7/joinabilitySurvey')).status,401);
+      assert.ok(catalog.TOOLS_BY_NAME.get('get_node_instance_status'));
+      assert.equal((await call(agent, '/node/instance-status')).status,401);
+      const nodeResponse = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
+        method:'POST', headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
+        body:JSON.stringify({jsonrpc:'2.0',id:6,method:'tools/call',params:{name:'get_node_instance_status',arguments:{}}})
+      });
+      const nodeResult = await nodeResponse.json(); assert.equal(nodeResult.result.isError,false);
+      const nodeReport=JSON.parse(nodeResult.result.content[0].text);assert.equal(nodeReport.nodeName.status,'unavailable');
+      assert.doesNotMatch(JSON.stringify(nodeReport),/secret-fixture/);
       assert.ok(catalog.TOOLS_BY_NAME.get('survey_server_restart'));
       assert.equal((await call(agent, '/server/7/restartSurvey')).status,401);
       const restartResponse = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {

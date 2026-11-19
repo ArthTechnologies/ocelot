@@ -515,6 +515,11 @@ const TOOLS = [
   // Infrastructure
   // -------------------------------------------------------------------------
   {
+    id:"node-instance-status", name:"get_node_instance_status", title:"Node > Quartz Instance Status",
+    description:"Read-only node-name presence and bounded local Quartz process inspection. Normal supervisor/worker pairs count as one; incomplete visibility or ambiguous refresh handoff yields unknown. Does not expose configuration or process arguments.",
+    route:"/node/instance-status", inputSchema:{type:"object",properties:{}},
+  },
+  {
     id: "node-port-survey",
     name: "get_node_port_survey",
     title: "Node > Survey Port Usage",
