@@ -34,3 +34,5 @@ crashLog.txt
 /logs
 /trashbin
 /extensions/*
+
+/assets/config-backups/

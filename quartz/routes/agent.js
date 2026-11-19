@@ -1572,6 +1572,12 @@ router.get("/modpack/checkOne/progress", (req, res) => {
 // Infrastructure
 // ---------------------------------------------------------------------------
 
+// UI: "Node > Quartz Instance Status"
+router.get("/node/instance-status", (req, res) => {
+  try { res.json(require("../scripts/nodeInstanceStatus.js").survey()); }
+  catch (_) { res.status(503).json({error:"instance_status_unavailable"}); }
+});
+
 // UI: "Node > Survey Port Usage" - bounded read-only port evidence.
 router.get("/node/port-survey", async (req, res) => {
   try {

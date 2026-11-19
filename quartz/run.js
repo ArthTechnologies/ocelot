@@ -102,7 +102,10 @@ if (!fs.existsSync("config.txt")) {
     .readFileSync("assets/template/config.txt")
     .toString()
     .split("\n");
-  let current = fs.readFileSync("config.txt").toString().split("\n");
+  const configBackup = require("./scripts/configBackup.js");
+  const originalConfig = configBackup.readConfig();
+  configBackup.snapshot(originalConfig);
+  let current = originalConfig.toString().split("\n");
   for (let i in template) {
     for (let j in current) {
       if (template[i].includes("=") && current[j].includes("=")) {
@@ -156,6 +159,8 @@ if (!fs.existsSync("config.txt")) {
 
   if (!(mode == "provider" && stripeKey.split("").length < 10)) {
     fs.writeFileSync("config.txt", template.join("\n"));
+    try { configBackup.snapshotExisting(); } catch (_) { console.error("[configBackup] Unable to back up updated configuration."); }
+    configBackup.watch();
   } else {
     console.log("Error with writing config. Exiting...");
     process.exit(1);
