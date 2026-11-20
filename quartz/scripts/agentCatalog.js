@@ -516,7 +516,7 @@ const TOOLS = [
   // -------------------------------------------------------------------------
   {
     id:"node-instance-status", name:"get_node_instance_status", title:"Node > Quartz Instance Status",
-    description:"Read-only node-name presence and bounded local Quartz process inspection. Normal supervisor/worker pairs count as one; incomplete visibility or ambiguous refresh handoff yields unknown. Does not expose configuration or process arguments.",
+    description:"Read-only node-name presence and bounded local Quartz process inspection. Reports observed independent supervisors and autorestart launchers, including positive findings with incomplete visibility. Unknown is not healthy. A configured name is not identity validation; process arguments and configuration are not exposed.",
     route:"/node/instance-status", inputSchema:{type:"object",properties:{}},
   },
   {
