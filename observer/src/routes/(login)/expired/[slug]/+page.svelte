@@ -20,6 +20,8 @@
   let downloadBusy = false;
   let downloadError = "";
   let retentionDate: number | null = null;
+  let retentionBasis: string | null = null;
+  let retentionExpiry: number | null = null;
   let retentionLoading = true;
 
   async function downloadServer() {
@@ -33,7 +35,7 @@
       if (!response.ok || !data.ticket) throw new Error(data.msg || "Could not prepare your download.");
       const link = document.createElement("a");
       link.href = apiurl + "server/restore/download-file/" + encodeURIComponent(data.ticket);
-      link.download = `server-${serverId}.tar.gz`;
+      link.download = `server-${serverId}.zip`;
       document.body.appendChild(link); link.click(); link.remove();
     } catch (e) { downloadError = e instanceof Error ? e.message : "Could not prepare your download."; }
     finally { downloadBusy = false; }
@@ -180,7 +182,7 @@
 
       fetch(apiurl + "server/restore/" + encodeURIComponent(serverId) + "/download-info", { method: "GET", headers })
         .then((res) => res.ok ? res.json() : null)
-        .then((data) => { retentionDate = data?.archiveAfter ?? null; })
+        .then((data) => { retentionDate = data?.archiveAfter ?? null; retentionBasis = data?.basis ?? null; retentionExpiry = data?.expiry ?? null; })
         .catch(() => {})
         .finally(() => { retentionLoading = false; });
 
@@ -343,6 +345,8 @@
     <div class="w-full rounded-xl bg-base-100 p-4 text-sm" role="status">
       {#if retentionLoading}
         Checking the subscription expiry date…
+      {:else if retentionDate && retentionBasis === "failed_payment" && retentionExpiry}
+        Your latest incomplete payment attempt expired on {new Date(retentionExpiry * 1000).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })} UTC. No completed subscription was found in the available records. After {new Date(retentionDate * 1000).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })} UTC, seven days later, your server may be moved to temporary storage and your data may be deleted. This is not a scheduled deletion date.
       {:else if retentionDate}
         After {new Date(retentionDate * 1000).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })} UTC, seven days after your subscription expired, your data may be deleted.
       {:else}
@@ -432,7 +436,7 @@
             {downloadBusy ? "Preparing…" : "Download Server"}
           </button>
           </div>
-          <p class="text-xs opacity-70">Downloads are .tar.gz files. Files may change while a server is running; a failed or interrupted download must be retried. Server files can contain your own passwords and keys.</p>
+          <p class="text-xs opacity-70">Downloads are .zip files. Files may change while a server is running; a failed or interrupted download must be retried. Server files can contain your own passwords and keys.</p>
           {#if downloadError}<p class="text-xs text-error" role="alert">{downloadError}</p>{/if}
           {#each otherBlockers as b}
             <p class="text-xs opacity-70">{b.message}</p>
