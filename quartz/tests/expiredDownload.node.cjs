@@ -89,3 +89,35 @@ test('HTTP download streams gzip, consumes ticket once and does not write a ZIP 
  assert.equal((await fetch(url+'/file/'+ticket)).status,404);
  assert.deepEqual(fs.readdirSync(path.join(root,'servers/10')).sort(),['server.json','world']);
 });
+test('PAX export round trips long and Unicode names with standard tar', async t => {
+ const {root,put}=fixture(t);
+ const paths=[`libraries/${'library-'.repeat(14)}artifact.jar`, `config/${'äö漢'.repeat(24)}/données-🌍.txt`, `world/${'x'.repeat(220)}.txt`];
+ for (const [i,p] of paths.entries()) put('servers/10/'+p,'payload-'+i);
+ const dir=path.join(root,'servers/10'); const chunks=[];
+ for await (const chunk of tar(dir,snapshot(dir))) chunks.push(chunk);
+ const archive=path.join(root,'long.tar'); fs.writeFileSync(archive,Buffer.concat(chunks));
+ const result=spawnSync('tar',['-tf',archive],{encoding:'utf8'}); assert.equal(result.status,0,result.stderr);
+ for (const [i,p] of paths.entries()) {
+  assert.ok(result.stdout.split('\n').includes(p),p);
+  const extracted=spawnSync('tar',['-xOf',archive,p],{encoding:'utf8'}); assert.equal(extracted.status,0,extracted.stderr); assert.equal(extracted.stdout,'payload-'+i);
+ }
+});
+test('unsafe control, backslash, and invalid UTF-8 filenames are refused',t=>{
+ const {root}=fixture(t); const dir=path.join(root,'servers/10');
+ for(const name of ['bad\nname','bad\\name','C:unsafe']) {const p=path.join(dir,name);fs.writeFileSync(p,'x');assert.throws(()=>snapshot(dir),/filename/);fs.unlinkSync(p);}
+ const bad=Buffer.concat([Buffer.from(dir+'/'),Buffer.from([0xff])]);fs.writeFileSync(bad,'x');assert.throws(()=>snapshot(dir),/filename/);
+});
+test('failed payment attempts across Stripe customers use latest ended time without claiming paid expiry',async t=>{
+ const {root}=fixture(t);const ends=[1794416093,1794416213,1794780183,1794780484];
+ const stripe={customers:{list:async()=>({data:ends.map((_,i)=>({id:String(i)})),has_more:false})},subscriptions:{list:async({customer})=>({data:[{status:'incomplete_expired',ended_at:ends[Number(customer)]}],has_more:false})}};
+ let result;const api=create({root,stripe});const res={json:x=>result=x,status(){return this}};const req={headers:{username:'email:a',token:'token'},params:{id:'10'}};
+ await api.info(req,res);assert.equal(result.basis,'failed_payment');assert.equal(result.expiry,1794780484);assert.equal(result.archiveAfter,1795385284);
+ stripe.subscriptions.list=async({customer})=>({data:[{status:customer==='0'?'active':'incomplete_expired',ended_at:1794780484}]});
+ await api.info(req,res);assert.equal(result.archiveAfter,null);assert.equal(result.basis,null);
+ stripe.subscriptions.list=async()=>({data:[{status:'incomplete_expired',ended_at:1794780484}],has_more:true});
+ await api.info(req,res);assert.equal(result.archiveAfter,null);
+ stripe.subscriptions.list=async()=>({data:[{status:'incomplete_expired',ended_at:null}]});
+ await api.info(req,res);assert.equal(result.archiveAfter,null);
+ stripe.subscriptions.list=async()=>{throw Error('Stripe unavailable')};
+ await api.info(req,res);assert.equal(result.archiveAfter,null);
+});

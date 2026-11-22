@@ -20,6 +20,8 @@
   let downloadBusy = false;
   let downloadError = "";
   let retentionDate: number | null = null;
+  let retentionBasis: string | null = null;
+  let retentionExpiry: number | null = null;
   let retentionLoading = true;
 
   async function downloadServer() {
@@ -180,7 +182,7 @@
 
       fetch(apiurl + "server/restore/" + encodeURIComponent(serverId) + "/download-info", { method: "GET", headers })
         .then((res) => res.ok ? res.json() : null)
-        .then((data) => { retentionDate = data?.archiveAfter ?? null; })
+        .then((data) => { retentionDate = data?.archiveAfter ?? null; retentionBasis = data?.basis ?? null; retentionExpiry = data?.expiry ?? null; })
         .catch(() => {})
         .finally(() => { retentionLoading = false; });
 
@@ -343,6 +345,8 @@
     <div class="w-full rounded-xl bg-base-100 p-4 text-sm" role="status">
       {#if retentionLoading}
         Checking the subscription expiry date…
+      {:else if retentionDate && retentionBasis === "failed_payment" && retentionExpiry}
+        Your latest incomplete payment attempt expired on {new Date(retentionExpiry * 1000).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })} UTC. No completed subscription was found in the available records. After {new Date(retentionDate * 1000).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })} UTC, seven days later, your server may be moved to temporary storage and your data may be deleted. This is not a scheduled deletion date.
       {:else if retentionDate}
         After {new Date(retentionDate * 1000).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })} UTC, seven days after your subscription expired, your data may be deleted.
       {:else}

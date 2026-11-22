@@ -78,9 +78,11 @@ function snapshot(root) {
   let rootDevice;
   function walk(fd, prefix, depth) {
     if (depth > 32) throw fail('Server folder is too deeply nested to download.');
-    for (const name of fs.readdirSync(`/proc/self/fd/${fd}`)) {
+    for (const rawName of fs.readdirSync(`/proc/self/fd/${fd}`, { encoding: 'buffer' })) {
+      const name = rawName.toString('utf8');
+      if (!Buffer.from(name, 'utf8').equals(rawName) || name.includes('\\') || (!prefix && /^[A-Za-z]:/.test(name))) throw fail('A server filename cannot be safely included. Contact support.');
       const rel = prefix ? `${prefix}/${name}` : name;
-      if (Buffer.byteLength(rel) > 100 || /[\x00-\x1f\x7f]/.test(rel)) throw fail('A server filename cannot be safely included. Contact support.');
+      if (Buffer.byteLength(rel) > 8192 || /[\x00-\x1f\x7f]/.test(rel)) throw fail('A server filename cannot be safely included. Contact support.');
       const p = `/proc/self/fd/${fd}/${name}`;
       const st = fs.lstatSync(p);
       if (st.dev !== rootDevice) throw fail('Server contains a mounted filesystem that cannot be safely downloaded. Contact support.');
@@ -94,10 +96,21 @@ function snapshot(root) {
   }
   const fd = openDir(root); try { rootDevice = fs.fstatSync(fd).dev; walk(fd, '', 0); return { entries, root: fs.fstatSync(fd) }; } finally { fs.closeSync(fd); }
 }
-function header(e) {
+function header(e, type = null) {
   const b = Buffer.alloc(512); const put = (s, off, len) => b.write(s, off, len, 'utf8');
   const oct = (n, len) => Math.floor(n).toString(8).padStart(len - 1, '0') + '\0';
-  put(e.rel, 0, 100); put(oct(e.dir ? 0o755 : 0o644, 8), 100, 8); put(oct(0, 8), 108, 8); put(oct(0, 8), 116, 8); put(oct(e.dir ? 0 : e.size, 12), 124, 12); put(oct(e.mtime / 1000, 12), 136, 12); b.fill(32, 148, 156); put(e.dir ? '5' : '0', 156, 1); put('ustar\0', 257, 6); put('00', 263, 2); put(oct(b.reduce((a, x) => a + x, 0), 8), 148, 8); return b;
+  put(e.rel, 0, 100); put(oct(e.dir ? 0o755 : 0o644, 8), 100, 8); put(oct(0, 8), 108, 8); put(oct(0, 8), 116, 8); put(oct(e.dir ? 0 : e.size, 12), 124, 12); put(oct(e.mtime / 1000, 12), 136, 12); b.fill(32, 148, 156); put(type || (e.dir ? '5' : '0'), 156, 1); put('ustar\0', 257, 6); put('00', 263, 2); put(oct(b.reduce((a, x) => a + x, 0), 8), 148, 8); return b;
+}
+// POSIX PAX carries UTF-8 paths without truncating the ustar name field.
+function paxPath(rel) {
+  const body = ` path=${rel}\n`;
+  let length = Buffer.byteLength(body) + 1;
+  while (true) {
+    const actual = Buffer.byteLength(body) + String(length).length;
+    if (actual === length) break;
+    length = actual;
+  }
+  return Buffer.from(String(length) + body, 'utf8');
 }
 async function* tar(root, snap) {
   const rootFd = openDir(root);
@@ -120,7 +133,13 @@ async function* tar(root, snap) {
         try {
           const st = fs.fstatSync(f);
           if (st.ino !== e.ino || st.dev !== e.dev || (e.dir ? !st.isDirectory() : !st.isFile() || st.nlink !== 1 || st.size !== e.size || st.mtimeMs !== e.mtime)) throw Error('Server changed');
-          yield header(e);
+          if (Buffer.byteLength(e.rel) > 100 || /[^\x20-\x7e]/.test(e.rel)) {
+            const record = paxPath(e.rel);
+            yield header({ rel: 'PaxHeaders/path', dir: false, size: record.length, mtime: e.mtime }, 'x');
+            yield record;
+            if (record.length % 512) yield Buffer.alloc(512 - record.length % 512);
+            yield header({ ...e, rel: 'PaxFiles/path' });
+          } else yield header(e);
           if (!e.dir && e.size) {
             let count = 0;
             for await (const chunk of fs.createReadStream(null, { fd: f, autoClose: false, start: 0, end: e.size - 1 })) { count += chunk.length; yield chunk; }
@@ -140,18 +159,25 @@ function create({ root = process.cwd(), stripe }) {
     async info(req, res) {
       try {
         const target = resolve(root, req.headers.username, req.headers.token, req.params.id);
-        let expiry = null;
+        let expiry = null, basis = null;
         const claimed = new Set(target.group.flatMap(a => Array.isArray(a.data.servers) ? a.data.servers.map(x => String(x).replace(/:freed$/, '')) : []));
         const freeSlots = target.group.some(a => Number(a.data.freeServers) > 0);
         if (stripe && target.email && target.group.some(a => a.data.accountId === target.owner) && !freeSlots && claimed.size === 1 && claimed.has(req.params.id)) try {
           const customers = await stripe.customers.list({ email: target.email, limit: 100 });
-          if (!customers.has_more && customers.data.length === 1 && target.group.every(a => !a.data.stripeCustomerId || a.data.stripeCustomerId === customers.data[0].id)) {
-            const subs = await stripe.subscriptions.list({ customer: customers.data[0].id, status: 'all', limit: 100 });
-            const s = subs.data[0];
-            if (!subs.has_more && subs.data.length === 1 && s.status === 'canceled' && Number.isSafeInteger(s.ended_at) && s.ended_at > 0 && s.ended_at < 253402214400) expiry = s.ended_at;
+          if (!customers.has_more && customers.data.length && target.group.every(a => !a.data.stripeCustomerId || customers.data.some(c => c.id === a.data.stripeCustomerId))) {
+            const lists = await Promise.all(customers.data.map(c => stripe.subscriptions.list({ customer: c.id, status: 'all', limit: 100 })));
+            const subs = lists.flatMap(list => list.data);
+            const validEnd = sub => Number.isSafeInteger(sub.ended_at) && sub.ended_at > 0 && sub.ended_at < 253402214400;
+            if (lists.every(list => !list.has_more) && subs.length === 1 && subs[0].status === 'canceled' && validEnd(subs[0])) {
+              expiry = subs[0].ended_at; basis = 'subscription';
+            } else if (lists.every(list => !list.has_more) && subs.length && subs.every(sub => sub.status === 'incomplete_expired' && validEnd(sub))) {
+              // No attempt became active. Enforcement uses the latest ended_at
+              // across the account, but its sweep and Stripe recheck can defer the move.
+              expiry = Math.max(...subs.map(sub => sub.ended_at)); basis = 'failed_payment';
+            }
           }
         } catch {} // Unknown is safer than a guessed date.
-        res.json({ expiry, archiveAfter: expiry ? expiry + 604800 : null });
+        res.json({ expiry, basis, archiveAfter: expiry ? expiry + 604800 : null });
       } catch (e) { res.status(e.status || 500).json({ msg: e.status ? e.message : 'Could not check server data.' }); }
     },
     prepare(req, res) {
