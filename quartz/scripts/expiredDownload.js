@@ -50,7 +50,9 @@ function resolve(root, username, token, id) {
     } catch { if (archiveOwner && !groupNames.has(archiveOwner.name)) return; throw fail('Server ownership could not be verified. Contact support.'); }
     finally { if (dir !== undefined) fs.closeSync(dir); }
     const owner = server.accountId;
-    const permitted = ids.includes(owner) || (typeof server.allowedAccounts === 'string' && server.allowedAccounts.split(',').some(x => ids.includes(x)));
+    const allowed = Array.isArray(server.allowedAccounts) ? server.allowedAccounts :
+      typeof server.allowedAccounts === 'string' ? server.allowedAccounts.split(',') : [];
+    const permitted = ids.includes(owner) || allowed.some(id => typeof id === 'string' && ids.includes(id));
     if (!permitted) return;
     if (archiveOwner && (owner !== archiveOwner.data.accountId || !unique(owner))) throw fail('Archived server ownership is ambiguous. Contact support.');
     if (!unique(owner)) throw fail('Server ownership is ambiguous. Contact support.');

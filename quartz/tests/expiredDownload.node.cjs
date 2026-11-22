@@ -57,6 +57,18 @@ test('an explicitly allowed account can download live and archived data',t=>{
  fs.renameSync(path.join(root,'servers/10'),path.join(root,'trashbin/10-email:a'));
  assert.match(resolve(root,'email:b','btoken','10').p,/trashbin/);
 });
+test('array grants authorize exact accounts for live and archived servers',t=>{
+ const {root,put}=fixture(t); put('accounts/email:b.json',{accountId:'b',token:'btoken',email:'b@example.com',servers:['10']});
+ put('servers/10/server.json',{accountId:'a',allowedAccounts:['unrelated','b']});
+ assert.match(resolve(root,'email:b','btoken','10').p,/servers\/10$/);
+ fs.renameSync(path.join(root,'servers/10'),path.join(root,'trashbin/10-email:a'));
+ assert.match(resolve(root,'email:b','btoken','10').p,/trashbin/);
+ put('trashbin/10-email:a/server.json',{accountId:'a',allowedAccounts:['b-extra',42]});
+ assert.throws(()=>resolve(root,'email:b','btoken','10'),/No accessible/);
+ put('trashbin/10-email:a/server.json',{accountId:'a',allowedAccounts:['b']});
+ put('accounts/email:collision.json',{accountId:'b',token:'other',email:'collision@example.com'});
+ assert.throws(()=>resolve(root,'email:b','btoken','10'),/ambiguous/);
+});
 test('preparing a download issues a ticket and unknown tickets fail',async t=>{
  const {root}=fixture(t); const api=create({root}); let body; let status;
  const res={set(){return this},json(x){body=x;return this},status(n){status=n;return this},send(x){body=x;return this}};
