@@ -17,6 +17,27 @@
   let findSlotResult: { available: boolean; id: number | null } | null = null;
   let showBugResolver = false;
   let showRestoreModal = false;
+  let downloadBusy = false;
+  let downloadError = "";
+  let retentionDate: number | null = null;
+  let retentionLoading = true;
+
+  async function downloadServer() {
+    downloadBusy = true;
+    downloadError = "";
+    try {
+      const response = await fetch(apiurl + "server/restore/" + encodeURIComponent(serverId) + "/download-ticket", {
+        method: "POST", headers: { username: localStorage.getItem("accountEmail"), token: localStorage.getItem("token") }
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ticket) throw new Error(data.msg || "Could not prepare your download.");
+      const link = document.createElement("a");
+      link.href = apiurl + "server/restore/download-file/" + encodeURIComponent(data.ticket);
+      link.download = `server-${serverId}.tar.gz`;
+      document.body.appendChild(link); link.click(); link.remove();
+    } catch (e) { downloadError = e instanceof Error ? e.message : "Could not prepare your download."; }
+    finally { downloadBusy = false; }
+  }
 
   type Blocker = { code: string; message: string };
   type Plan = {
@@ -157,6 +178,12 @@
           subscriptionLoading = false;
         });
 
+      fetch(apiurl + "server/restore/" + encodeURIComponent(serverId) + "/download-info", { method: "GET", headers })
+        .then((res) => res.ok ? res.json() : null)
+        .then((data) => { retentionDate = data?.archiveAfter ?? null; })
+        .catch(() => {})
+        .finally(() => { retentionLoading = false; });
+
       fetch(apiurl + "server/restore/" + serverId + "/plan", { method: "GET", headers })
         .then((res) => res.json())
         .then((data) => {
@@ -209,14 +236,14 @@
     ? {
         done: true,
         title: "World Data",
-        text: "Your server's world data is safe and will carry over once access is restored.",
+        text: "We found a live copy of your server's world data. Its continued availability is not guaranteed.",
         button: null,
         meta: worldMeta(worldInfo.live),
       }
     : {
         done: true,
         title: "World Data",
-        text: "Your world data was moved to temporary storage, but it's still safe and recoverable.",
+        text: "We found a copy of your world data in temporary storage. Its continued availability is not guaranteed.",
         button: null,
         meta: worldMeta(worldInfo.trashbin),
       }) as Step;
@@ -313,6 +340,16 @@
       <p class="text-sm opacity-70 mt-1">Server #{serverId}</p>
     </div>
 
+    <div class="w-full rounded-xl bg-base-100 p-4 text-sm" role="status">
+      {#if retentionLoading}
+        Checking the subscription expiry date…
+      {:else if retentionDate}
+        After {new Date(retentionDate * 1000).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short", timeZone: "UTC" })} UTC, seven days after your subscription expired, your data may be deleted.
+      {:else}
+        Seven days after your subscription expires, your data may be deleted. The applicable date is unavailable.
+      {/if}
+      <p class="mt-1 opacity-70">Eligible servers may be moved to temporary storage after seven days; continued availability is not guaranteed.</p>
+    </div>
     <div class="w-full flex flex-col">
       {#each steps as step, i}
         <div class="flex gap-4 items-stretch">
@@ -377,8 +414,9 @@
       <div class="flex gap-4">
         <div class="w-10 shrink-0"></div>
         <div class="flex-1 flex flex-col gap-2">
+          <div class="flex flex-col sm:flex-row gap-2">
           <button
-            class="btn w-full sm:w-auto {plan?.canRestore && !planLoading ? 'btn-primary' : 'btn-disabled'}"
+            class="btn flex-[2] w-full {plan?.canRestore && !planLoading ? 'btn-primary' : 'btn-disabled'}"
             disabled={planLoading || !plan?.canRestore}
             on:click={() => (showRestoreModal = true)}
           >
@@ -390,6 +428,12 @@
             {/if}
           </button>
 
+          <button class="btn btn-outline flex-1 w-full" disabled={downloadBusy} on:click={downloadServer}>
+            {downloadBusy ? "Preparing…" : "Download Server"}
+          </button>
+          </div>
+          <p class="text-xs opacity-70">Downloads are .tar.gz files. Files may change while a server is running; a failed or interrupted download must be retried. Server files can contain your own passwords and keys.</p>
+          {#if downloadError}<p class="text-xs text-error" role="alert">{downloadError}</p>{/if}
           {#each otherBlockers as b}
             <p class="text-xs opacity-70">{b.message}</p>
           {/each}
