@@ -122,12 +122,13 @@ test('failed payment attempts across Stripe customers use latest ended time with
  await api.info(req,res);assert.equal(result.archiveAfter,null);
 });
 
-test('an interrupted ZIP stream closes its checked file descriptors',async t=>{
+test('destroying the ZIP stream kills zip and closes server descriptors',async t=>{
  const {root,put}=fixture(t); const dir=path.join(root,'servers/10');
- put('servers/10/world/large.bin',require('crypto').randomBytes(2 * 1024 * 1024));
- const stream=zip(dir,snapshot(dir));
+ put('servers/10/world/large.bin',require('crypto').randomBytes(8 * 1024 * 1024));
+ const stream=zip(dir,snapshot(dir)); const child=stream.child;
  await new Promise((resolve,reject)=>{stream.once('error',reject);stream.once('data',()=>stream.destroy());stream.once('close',resolve);});
- await new Promise(resolve=>setTimeout(resolve,50));
+ if (child.exitCode===null && child.signalCode===null) await new Promise(r=>child.once('exit',r));
+ assert.equal(child.signalCode,'SIGKILL');
  const paths=fs.readdirSync('/proc/self/fd').map(fd=>{try{return fs.readlinkSync('/proc/self/fd/'+fd)}catch{return ''}});
  assert.ok(!paths.some(p=>p===dir || p.startsWith(dir+'/')), 'server descriptors must be closed: '+JSON.stringify(paths.filter(p=>p.startsWith(dir))));
 });
@@ -140,4 +141,96 @@ test('an archived server ZIP contains hidden files and empty folders',async t=>{
  const archive=path.join(root,'archive.zip');fs.writeFileSync(archive,Buffer.concat(chunks));
  const listed=spawnSync('unzip',['-Z','-1',archive],{encoding:'utf8'});assert.equal(listed.status,0);assert.match(listed.stdout,/\.hidden\/config/);assert.match(listed.stdout,/empty\//);
  const file=spawnSync('unzip',['-p',archive,'.hidden/config'],{encoding:'utf8'});assert.equal(file.stdout,'saved');
+});
+
+// Helpers for the HTTP route tests below.
+async function serve(t, api) {
+ const app=require('express')(); app.post('/:id/ticket',api.prepare); app.get('/file/:ticket',api.download);
+ const server=app.listen(0,'127.0.0.1'); await new Promise(r=>server.once('listening',r));
+ t.after(()=>new Promise(r=>{server.closeAllConnections?.();server.close(r);}));
+ const url=`http://127.0.0.1:${server.address().port}`;
+ const ticket=async (id='10',username='email:a',token='token')=>fetch(url+`/${id}/ticket`,{method:'POST',headers:{username,token}});
+ return {url,ticket};
+}
+function fakeZip(t, body) {
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ocelot-fakezip-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const file=path.join(dir,'zip'); fs.writeFileSync(file,'#!/bin/sh\ncat >/dev/null\n'+body+'\n',{mode:0o755}); return file;
+}
+const zipsIn = dir => fs.readdirSync('/proc').filter(p=>/^\d+$/.test(p)).filter(p=>{try{return fs.readlinkSync(`/proc/${p}/cwd`)===dir}catch{return false}});
+
+test('a full extraction with unzip reproduces hidden files, empty folders, long and Unicode paths',async t=>{
+ const {root,put}=fixture(t); const dir=path.join(root,'servers/10');
+ const long='ü'.repeat(40)+'/'+'名'.repeat(20)+'/'+'level-ä'.repeat(4)+'.dat';
+ assert.ok(Buffer.byteLength(long)>110);
+ put('servers/10/'+long,'deep'); put('servers/10/.hidden/.config','dot'); put('servers/10/dir with *star?/[a].txt','literal'); put('servers/10/dir with *star?/a.txt','other');
+ fs.mkdirSync(path.join(dir,'empty/nested'),{recursive:true});
+ const {url,ticket}=await serve(t,create({root})); const {ticket:id}=await (await ticket()).json();
+ const response=await fetch(url+'/file/'+id); assert.equal(response.status,200);
+ const archive=path.join(root,'full.zip'); fs.writeFileSync(archive,Buffer.from(await response.arrayBuffer()));
+ const out=path.join(root,'extracted'); const x=spawnSync('unzip',['-q',archive,'-d',out],{encoding:'utf8',env:{...process.env,LC_ALL:'C.UTF-8'}}); assert.equal(x.status,0,x.stderr);
+ const tree=(base,d=base)=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>{const p=path.join(d,e.name),rel=path.relative(base,p);return e.isDirectory()?[rel+'/',...tree(base,p)]:[rel];}).sort();
+ assert.deepEqual(tree(out),tree(dir));
+ assert.equal(fs.readFileSync(path.join(out,long),'utf8'),'deep');
+ assert.equal(fs.readFileSync(path.join(out,'dir with *star?/[a].txt'),'utf8'),'literal');
+ assert.equal(fs.readFileSync(path.join(out,'.hidden/.config'),'utf8'),'dot');
+ assert.ok(fs.statSync(path.join(out,'empty/nested')).isDirectory());
+});
+
+test('archive names carry the UTF-8 flag',async t=>{
+ const {root,put}=fixture(t); const dir=path.join(root,'servers/10'); put('servers/10/wörld/naïve.dat','x');
+ const chunks=[]; for await (const c of zip(dir,snapshot(dir))) chunks.push(c);
+ const buf=Buffer.concat(chunks); let found=false;
+ for (let i=buf.indexOf('PK\x01\x02'); i>=0; i=buf.indexOf('PK\x01\x02',i+4)) {
+  const name=buf.subarray(i+46,i+46+buf.readUInt16LE(i+28)).toString('utf8');
+  if (name==='wörld/naïve.dat') { found=true; assert.ok(buf.readUInt16LE(i+8)&0x800,'UTF-8 flag missing'); }
+ }
+ assert.ok(found);
+});
+
+test('a client abort kills zip',async t=>{
+ const {root,put}=fixture(t); const dir=path.join(root,'servers/10');
+ put('servers/10/world/large.bin',require('crypto').randomBytes(32 * 1024 * 1024));
+ const {url,ticket}=await serve(t,create({root})); const {ticket:id}=await (await ticket()).json();
+ const controller=new AbortController(); const response=await fetch(url+'/file/'+id,{signal:controller.signal});
+ assert.equal(response.status,200); const reader=response.body.getReader(); await reader.read();
+ assert.ok(zipsIn(dir).length>0,'zip should be running'); controller.abort();
+ for (let i=0;i<50 && zipsIn(dir).length;i++) await new Promise(r=>setTimeout(r,20));
+ assert.deepEqual(zipsIn(dir),[]);
+});
+
+test('a zip failure before any output is a plain error, not a ZIP',async t=>{
+ const {root}=fixture(t);
+ for (const code of [12,18]) {
+  const {url,ticket}=await serve(t,create({root,zipCommand:fakeZip(t,`exit ${code}`)})); const {ticket:id}=await (await ticket()).json();
+  const response=await fetch(url+'/file/'+id); assert.equal(response.status,500);
+  assert.notEqual(response.headers.get('content-type'),'application/zip'); assert.match(await response.text(),/Could not create the download/);
+ }
+});
+
+test('a zip failure mid-stream aborts the response instead of ending it cleanly',async t=>{
+ const {root}=fixture(t);
+ const {url,ticket}=await serve(t,create({root,zipCommand:fakeZip(t,'head -c 300000 /dev/zero; sleep 0.2; exit 12')})); const {ticket:id}=await (await ticket()).json();
+ const response=await fetch(url+'/file/'+id); assert.equal(response.status,200);
+ await assert.rejects(response.arrayBuffer());
+});
+
+test('a folder swapped while zip runs fails the post-stream check and withholds the end of the archive',async t=>{
+ const {root}=fixture(t);
+ const {url,ticket}=await serve(t,create({root,zipCommand:fakeZip(t,'mv world world.old && mkdir world && printf PKdata')})); const {ticket:id}=await (await ticket()).json();
+ const response=await fetch(url+'/file/'+id); assert.equal(response.status,409); assert.match(await response.text(),/changed/);
+});
+
+test('live servers that are running or mounted over SFTP are refused, archives are not',async t=>{
+ const {root}=fixture(t); const api=create({root,busy:id=>id==='10'}); const {url,ticket}=await serve(t,api);
+ const refused=await ticket(); assert.equal(refused.status,409); assert.match((await refused.json()).msg,/running or reachable over SFTP/);
+ fs.renameSync(path.join(root,'servers/10'),path.join(root,'trashbin/10-email:a'));
+ assert.equal((await ticket()).status,200);
+});
+
+test('HTTP access refusals: wrong token, unknown account and someone else\'s server',async t=>{
+ const {root,put}=fixture(t); put('accounts/email:b.json',{accountId:'b',token:'tb',email:'b@example.com',servers:[]});
+ const {ticket}=await serve(t,create({root}));
+ assert.equal((await ticket('10','email:a','wrong')).status,401);
+ assert.equal((await ticket('10','email:nobody','token')).status,401);
+ assert.equal((await ticket('10','email:b','tb')).status,404);
 });

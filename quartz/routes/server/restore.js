@@ -373,7 +373,14 @@ function mc() {
 }
 
 // Independent of restore-plan: that legacy preflight can modify archives.
-const expiredDownload = require("../../scripts/expiredDownload.js").create({ stripe });
+const expiredDownload = require("../../scripts/expiredDownload.js").create({
+  stripe,
+  // A running container or an SFTP mount can still change the live folder.
+  busy: (id) => {
+    const state = mc().peekState(id);
+    return (state !== null && state !== "false") || require("../../scripts/ftp.js").isServerMounted(id);
+  },
+});
 router.get("/:id/download-info", expiredDownload.info);
 router.post("/:id/download-ticket", expiredDownload.prepare);
 router.get("/download-file/:ticket", expiredDownload.download);
