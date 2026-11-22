@@ -53,10 +53,10 @@ const scenarios=[
   ['customer error',{customerError:true}],
   ['subscription error',{customers:{data:[{id:'customer'}]},subscriptionError:true}],
   ['no subscription',{customers:{data:[{id:'customer'}]},subscriptions:{data:[]}}],
-  ['paid slot including side effects',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{plan:{product:'plan'}}]}}],
+  ['paid slot including side effects',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{status:'active',plan:{product:'plan'}}]}}],
   ['literal undefined still follows route side effects',{free:1,body:{name:'undefined',software:'paper',version:'1'}}],
   ['missing body follows route error after prior writes',{free:1,body:'missing'}],
-  ['occupied after Stripe lookup is not rechecked',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{plan:{product:'plan'}}]},changeDuringStripe:true}],
+  ['occupied after Stripe lookup is not rechecked',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{status:'active',plan:{product:'plan'}}]},changeDuringStripe:true}],
   ['missing account server list errors before auth',{token:'bad',records:{'accounts/email:test.json':JSON.stringify({token:'good'})}}],
   ['substring ownership is preserved',{free:1,records:{'accounts/email:test.json':JSON.stringify({accountId:'owner',token:'good',servers:['70'],freeServers:1})}}],
   ['string server list follows old coercion',{free:1,records:{'accounts/email:test.json':JSON.stringify({accountId:'owner',token:'good',servers:'7',freeServers:1})}}],
@@ -72,4 +72,40 @@ test('shared inputs preserve undefined-vs-literal and Stripe noemail behavior',(
   assert.equal(decide('inputs',{branch:'free',body:{name:'undefined'},username:'x'}).writeServer,false);
   assert.equal(decide('inputs',{branch:'stripe',body:undefined,username:'noemail'}).writeServer,false);
   assert.throws(()=>decide('inputs',{branch:'free',body:undefined,username:'x'}));
+});
+
+test('creation and claim capacity count only active and trialing subscriptions',()=>{
+  for (const status of ['incomplete','incomplete_expired','past_due','unpaid','canceled','paused']) {
+    const result=decide('subscriptions',{account:{freeServers:0},full:0,subscriptions:{data:[{status,plan:{product:'p'}}]}});
+    assert.equal(result.outcome,'blocked',status); assert.equal(result.subs,0,status);
+  }
+  for (const status of ['active','trialing']) {
+    const result=decide('subscriptions',{account:{freeServers:0},full:0,subscriptions:{data:[{status,plan:{product:'p'}}]}});
+    assert.equal(result.outcome,'continue',status);assert.equal(result.subs,1,status);
+  }
+});
+test('creation chooses plan from eligible subscription and retains free slot coverage',()=>{
+  const data=[{status:'active',plan:{product:'paid'}},{status:'incomplete',plan:{product:'unpaid'}}];
+  let result=decide('subscriptions',{account:{freeServers:0},full:0,subscriptions:{data}});
+  assert.equal(result.planId,'paid');assert.equal(result.subs,1);
+  result=decide('subscriptions',{account:{freeServers:1},full:0,subscriptions:{data:[data[1]]}});
+  assert.equal(result.outcome,'continue');assert.equal(result.subs,0);
+});
+test('real creation route blocks an incomplete subscription without creating files',async()=>{
+ const result=await run(routeSource.slice(start,end),{customers:{data:[{id:'customer'}]},subscriptions:{data:[{status:'incomplete',plan:{product:'p'}}]}});
+ assert.equal(result.body.success,false);assert.match(result.body.msg,/another server/);
+ assert.equal(result.events.some(e=>e[0]==='write' && e[1]==='servers/7/server.json'),false);
+});
+
+test('claim route uses shared subscription status decision before reserving a slot',async()=>{
+ const start=routeSource.indexOf('router.get(`/claim/:id`'),end=routeSource.indexOf('router.',start+12);assert.ok(start>=0&&end>start);
+ async function claim(status){
+  let handler, made=false;const account={token:'good',servers:[],freeServers:0,email:'a@example'};
+  const context={router:{get:(_p,fn)=>handler=fn},readJSON:()=>account,writeJSON(){},idOffset:0,config:{maxServers:100},mode:'provider',creationDecision:{decide},console:{log(){}},fs:{existsSync:()=>false,mkdirSync:()=>{made=true;}},stripe:{customers:{list:(_p,cb)=>cb(null,{data:[{id:'c'}]})},subscriptions:{list:(_p,cb)=>cb(null,{data:[{status,plan:{product:'p'}}]})}}};
+  vm.runInNewContext(routeSource.slice(start,end),context);
+  const response=await new Promise(resolve=>handler({params:{id:'7'},headers:{username:'email:a',token:'good'}},{status(n){this.code=n;return this;},json(body){resolve({code:this.code,body});}}));
+  return {...response,made};
+ }
+ const denied=await claim('incomplete');assert.equal(denied.code,400);assert.equal(denied.made,false);
+ const allowed=await claim('active');assert.equal(allowed.code,200);assert.equal(allowed.made,true);
 });

@@ -807,7 +807,9 @@ async function buildRestorePlan(email, account, rawId) {
     0,
     ...members.map((m) => parseInt(m.data.freeServers) || 0)
   );
-  const required = live.size + (kind === "archive" ? 1 : 0);
+  // Both an archived restore and a fresh replacement for missing data
+  // occupy a slot. A live server is already included in live.size.
+  const required = live.size + (kind === "archive" || kind === "missing" ? 1 : 0);
 
   let subscription = {
     checked: false,

@@ -59,7 +59,7 @@ test('not-owned, full capacity and missing customer match creation blockers', fi
 test('Stripe entitlement, no entitlement and API errors match the first-customer route', fixture(async ({account,put,input,stripe}) => {
   account.freeServers=0; put('accounts/email:a.json',account);
   stripe.customers.list=(_q,cb)=>cb(null,{data:[{id:'cus_first'},{id:'cus_second'}]});
-  stripe.subscriptions.list=(q,cb)=>{assert.equal(q.customer,'cus_first');cb(null,{data:[{plan:{product:'p'}}]});};
+  stripe.subscriptions.list=(q,cb)=>{assert.equal(q.customer,'cus_first');cb(null,{data:[{status:'active',plan:{product:'p'}}]});};
   assert.equal((await survey(input)).creation.outcome,'eligible');
   stripe.subscriptions.list=(_q,cb)=>cb(null,{data:[]});
   assert.match((await survey(input)).creation.message,/another server/);
@@ -76,7 +76,7 @@ test('missing parameters, literal undefined, trash and unreadable evidence are r
 test('detects a slot changed while Stripe is responding', fixture(async ({input,account,put,stripe}) => {
   account.freeServers=0; put('accounts/email:a.json',account);
   stripe.customers.list=(_q,cb)=>{put('servers/7/server.json',{id:'7'});cb(null,{data:[{id:'c'}]});};
-  stripe.subscriptions.list=(_q,cb)=>cb(null,{data:[{plan:{product:'p'}}]});
+  stripe.subscriptions.list=(_q,cb)=>cb(null,{data:[{status:'active',plan:{product:'p'}}]});
   assert.match((await survey(input)).creation.message,/changed during/);
 }));
 test('catalog exposes the read-only survey directly and validates identifiers', fixture(async ({input}) => {
@@ -105,6 +105,7 @@ test('survey matches the real creation route across its blocker branches', fixtu
   account.servers=['7'];account.freeServers=0;put('accounts/email:a.json',account); await compare();
   stripe.customers.list=(_q,cb)=>cb(null,{data:[{id:'c'}]});
   stripe.subscriptions.list=(_q,cb)=>cb(null,{data:[]}); await compare();
+  stripe.subscriptions.list=(_q,cb)=>cb(null,{data:[{status:'incomplete',plan:{product:'p'}}]}); await compare();
   stripe.customers.list=(_q,cb)=>cb(new Error('unavailable')); await compare();
   config.maxServers='0';put('servers/0/server.json',{id:'0'}); await compare();
   put('servers/7/server.json',{id:'7',accountId:'owner'}); await compare();
@@ -116,4 +117,13 @@ test('survey can evaluate the route for a string slot list while marking info un
   const result=await survey(input);
   assert.equal(result.info.code,'unknown');
   assert.equal(result.creation.outcome,'eligible');
+}));
+
+test('survey blocks incomplete payments and accepts active or trial subscriptions', fixture(async ({account,put,input,stripe}) => {
+ account.freeServers=0;put('accounts/email:a.json',account);
+ stripe.customers.list=(_q,cb)=>cb(null,{data:[{id:'c'}]});
+ for (const status of ['incomplete','incomplete_expired','past_due','active','trialing']) {
+  stripe.subscriptions.list=(_q,cb)=>cb(null,{data:[{status,plan:{product:'p'}}]});
+  const r=await survey(input);assert.equal(r.creation.outcome,['active','trialing'].includes(status)?'eligible':'blocked',status);
+ }
 }));
