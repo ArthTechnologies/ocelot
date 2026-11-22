@@ -35,7 +35,7 @@
       if (!response.ok || !data.ticket) throw new Error(data.msg || "Could not prepare your download.");
       const link = document.createElement("a");
       link.href = apiurl + "server/restore/download-file/" + encodeURIComponent(data.ticket);
-      link.download = `server-${serverId}.tar.gz`;
+      link.download = `server-${serverId}.zip`;
       document.body.appendChild(link); link.click(); link.remove();
     } catch (e) { downloadError = e instanceof Error ? e.message : "Could not prepare your download."; }
     finally { downloadBusy = false; }
@@ -436,7 +436,7 @@
             {downloadBusy ? "Preparing…" : "Download Server"}
           </button>
           </div>
-          <p class="text-xs opacity-70">Downloads are .tar.gz files. Files may change while a server is running; a failed or interrupted download must be retried. Server files can contain your own passwords and keys.</p>
+          <p class="text-xs opacity-70">Downloads are .zip files. Files may change while a server is running; a failed or interrupted download must be retried. Server files can contain your own passwords and keys.</p>
           {#if downloadError}<p class="text-xs text-error" role="alert">{downloadError}</p>{/if}
           {#each otherBlockers as b}
             <p class="text-xs opacity-70">{b.message}</p>

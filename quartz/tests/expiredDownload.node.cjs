@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { resolve, snapshot, tar, create } = require('../scripts/expiredDownload');
+const { resolve, snapshot, zip, create } = require('../scripts/expiredDownload');
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocelot-export-'));
   t.after(() => fs.rmSync(root, { recursive:true, force:true }));
@@ -14,12 +14,12 @@ function fixture(t) {
   put('servers/10/server.json', {accountId:'a'}); put('servers/10/world/data.dat','hello');
   return {root,put};
 }
-test('streams the entire exact live server as a readable tar', async t => {
+test('streams the entire exact live server as a readable ZIP', async t => {
  const {root} = fixture(t); const x = resolve(root,'email:a','token','10'); const chunks=[];
- for await (const c of tar(x.p,snapshot(x.p))) chunks.push(c);
- const archive = path.join(root,'test.tar'); fs.writeFileSync(archive,Buffer.concat(chunks));
- const listed = spawnSync('tar',['-tf',archive],{encoding:'utf8'}); assert.equal(listed.status,0); assert.match(listed.stdout,/world\/data.dat/); assert.match(listed.stdout,/server.json/);
- const contents = spawnSync('tar',['-xOf',archive,'world/data.dat'],{encoding:'utf8'}); assert.equal(contents.stdout,'hello');
+ for await (const c of zip(x.p,snapshot(x.p))) chunks.push(c);
+ const archive = path.join(root,'test.zip'); fs.writeFileSync(archive,Buffer.concat(chunks));
+ const listed = spawnSync('unzip',['-Z','-1',archive],{encoding:'utf8'}); assert.equal(listed.status,0); assert.match(listed.stdout,/world\/data.dat/); assert.match(listed.stdout,/server.json/);
+ const contents = spawnSync('unzip',['-p',archive,'world/data.dat'],{encoding:'utf8'}); assert.equal(contents.stdout,'hello');
 });
 test('allows a uniquely owned archive, but refuses multiple copies', t => {
  const {root}=fixture(t); fs.renameSync(path.join(root,'servers/10'),path.join(root,'trashbin/10-email:a'));
@@ -41,7 +41,7 @@ test('refuses symlinks and hardlinks instead of reading outside files',t=>{
 test('refuses files replaced after the snapshot',async t=>{
  const {root}=fixture(t); const dir=path.join(root,'servers/10'); const snap=snapshot(dir);
  fs.unlinkSync(path.join(dir,'world/data.dat')); fs.symlinkSync('/etc/passwd',path.join(dir,'world/data.dat'));
- await assert.rejects(async()=>{ for await (const chunk of tar(dir,snap)) void chunk; });
+ await assert.rejects(async()=>{ for await (const chunk of zip(dir,snap)) void chunk; });
 });
 test('returns expiry only for an unambiguous canceled subscription',async t=>{
  const {root}=fixture(t); const stripe={customers:{list:async()=>({data:[{id:'c'}],has_more:false})},subscriptions:{list:async()=>({data:[{status:'canceled',ended_at:1700000000}],has_more:false})}};
@@ -75,7 +75,7 @@ test('preparing a download issues a ticket and unknown tickets fail',async t=>{
  api.prepare({headers:{username:'email:a',token:'token'},params:{id:'10'}},res); assert.match(body.ticket,/^[a-f0-9]{64}$/);
  api.download({params:{ticket:'not-a-ticket'}},res); assert.equal(status,404);
 });
-test('HTTP download streams gzip, consumes ticket once and does not write a ZIP in the server',async t=>{
+test('HTTP download streams a ZIP, consumes ticket once and does not write a ZIP in the server',async t=>{
  const {root}=fixture(t); const express=require('express'); const app=express(); const api=create({root});
  app.post('/:id/ticket',api.prepare); app.get('/file/:ticket',api.download);
  const server=app.listen(0,'127.0.0.1'); await new Promise(r=>server.once('listening',r));
@@ -83,23 +83,23 @@ test('HTTP download streams gzip, consumes ticket once and does not write a ZIP 
  const url=`http://127.0.0.1:${server.address().port}`;
  const ticketRes=await fetch(url+'/10/ticket',{method:'POST',headers:{username:'email:a',token:'token'}});
  const {ticket}=await ticketRes.json(); const response=await fetch(url+'/file/'+ticket);
- assert.equal(response.status,200); assert.equal(response.headers.get('content-type'),'application/gzip');
- const compressed=Buffer.from(await response.arrayBuffer()); const archive=path.join(root,'http.tar.gz'); fs.writeFileSync(archive,compressed);
- const contents=spawnSync('tar',['-xzOf',archive,'world/data.dat'],{encoding:'utf8'}); assert.equal(contents.status,0); assert.equal(contents.stdout,'hello');
+ assert.equal(response.status,200); assert.equal(response.headers.get('content-type'),'application/zip');
+ const compressed=Buffer.from(await response.arrayBuffer()); const archive=path.join(root,'http.zip'); fs.writeFileSync(archive,compressed);
+ const contents=spawnSync('unzip',['-p',archive,'world/data.dat'],{encoding:'utf8'}); assert.equal(contents.status,0); assert.equal(contents.stdout,'hello');
  assert.equal((await fetch(url+'/file/'+ticket)).status,404);
  assert.deepEqual(fs.readdirSync(path.join(root,'servers/10')).sort(),['server.json','world']);
 });
-test('PAX export round trips long and Unicode names with standard tar', async t => {
+test('ZIP export round trips long and Unicode names with standard unzip', async t => {
  const {root,put}=fixture(t);
  const paths=[`libraries/${'library-'.repeat(14)}artifact.jar`, `config/${'äö漢'.repeat(24)}/données-🌍.txt`, `world/${'x'.repeat(220)}.txt`];
  for (const [i,p] of paths.entries()) put('servers/10/'+p,'payload-'+i);
  const dir=path.join(root,'servers/10'); const chunks=[];
- for await (const chunk of tar(dir,snapshot(dir))) chunks.push(chunk);
- const archive=path.join(root,'long.tar'); fs.writeFileSync(archive,Buffer.concat(chunks));
- const result=spawnSync('tar',['-tf',archive],{encoding:'utf8'}); assert.equal(result.status,0,result.stderr);
+ for await (const chunk of zip(dir,snapshot(dir))) chunks.push(chunk);
+ const archive=path.join(root,'long.zip'); fs.writeFileSync(archive,Buffer.concat(chunks));
+ const result=spawnSync('unzip',['-Z','-1',archive],{encoding:'utf8'}); assert.equal(result.status,0,result.stderr);
  for (const [i,p] of paths.entries()) {
   assert.ok(result.stdout.split('\n').includes(p),p);
-  const extracted=spawnSync('tar',['-xOf',archive,p],{encoding:'utf8'}); assert.equal(extracted.status,0,extracted.stderr); assert.equal(extracted.stdout,'payload-'+i);
+  const extracted=spawnSync('unzip',['-p',archive,p],{encoding:'utf8'}); assert.equal(extracted.status,0,extracted.stderr); assert.equal(extracted.stdout,'payload-'+i);
  }
 });
 test('unsafe control, backslash, and invalid UTF-8 filenames are refused',t=>{
@@ -120,4 +120,24 @@ test('failed payment attempts across Stripe customers use latest ended time with
  await api.info(req,res);assert.equal(result.archiveAfter,null);
  stripe.subscriptions.list=async()=>{throw Error('Stripe unavailable')};
  await api.info(req,res);assert.equal(result.archiveAfter,null);
+});
+
+test('an interrupted ZIP stream closes its checked file descriptors',async t=>{
+ const {root,put}=fixture(t); const dir=path.join(root,'servers/10');
+ put('servers/10/world/large.bin',require('crypto').randomBytes(2 * 1024 * 1024));
+ const stream=zip(dir,snapshot(dir));
+ await new Promise((resolve,reject)=>{stream.once('error',reject);stream.once('data',()=>stream.destroy());stream.once('close',resolve);});
+ await new Promise(resolve=>setTimeout(resolve,50));
+ const paths=fs.readdirSync('/proc/self/fd').map(fd=>{try{return fs.readlinkSync('/proc/self/fd/'+fd)}catch{return ''}});
+ assert.ok(!paths.some(p=>p===dir || p.startsWith(dir+'/')), 'server descriptors must be closed: '+JSON.stringify(paths.filter(p=>p.startsWith(dir))));
+});
+
+test('an archived server ZIP contains hidden files and empty folders',async t=>{
+ const {root,put}=fixture(t); put('servers/10/.hidden/config','saved'); fs.mkdirSync(path.join(root,'servers/10/empty'));
+ fs.renameSync(path.join(root,'servers/10'),path.join(root,'trashbin/10-email:a'));
+ const source=resolve(root,'email:a','token','10'); const chunks=[];
+ for await (const chunk of zip(source.p,snapshot(source.p))) chunks.push(chunk);
+ const archive=path.join(root,'archive.zip');fs.writeFileSync(archive,Buffer.concat(chunks));
+ const listed=spawnSync('unzip',['-Z','-1',archive],{encoding:'utf8'});assert.equal(listed.status,0);assert.match(listed.stdout,/\.hidden\/config/);assert.match(listed.stdout,/empty\//);
+ const file=spawnSync('unzip',['-p',archive,'.hidden/config'],{encoding:'utf8'});assert.equal(file.stdout,'saved');
 });

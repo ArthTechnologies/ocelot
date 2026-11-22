@@ -4,9 +4,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 const { pipeline } = require('stream');
-const zlib = require('zlib');
+const yazl = require('yazl');
 const C = fs.constants;
-const MAX_SIZE = 25 * 1024 ** 3, MAX_FILES = 100000;
+const MAX_SIZE = 25 * 1024 ** 3, MAX_FILES = 100000, MAX_NAME_BYTES = 16 * 1024 ** 2;
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
 const read = p => JSON.parse(fs.readFileSync(p, 'utf8'));
 const openDir = p => fs.openSync(p, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW);
@@ -67,7 +67,7 @@ function resolve(root, username, token, id) {
 // Snapshot inode identities; every path is opened relative to an already opened
 // parent. Recheck when streaming so replacements cannot redirect the export.
 function snapshot(root) {
-  const entries = []; let size = 0;
+  const entries = []; let size = 0, nameBytes = 0;
   // Refuse nested mount points, including bind mounts on the same device.
   const rootPath = fs.realpathSync(root);
   const mounts = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').filter(Boolean).map(line => {
@@ -87,7 +87,8 @@ function snapshot(root) {
       const st = fs.lstatSync(p);
       if (st.dev !== rootDevice) throw fail('Server contains a mounted filesystem that cannot be safely downloaded. Contact support.');
       if (st.isSymbolicLink() || (!st.isDirectory() && !st.isFile()) || (st.isFile() && st.nlink !== 1)) throw fail('Server contains a link or special file that cannot be safely downloaded. Contact support.');
-      if (++entries.length > MAX_FILES) throw fail('Server contains too many files to download.');
+      nameBytes += Buffer.byteLength(rel);
+      if (++entries.length > MAX_FILES || nameBytes > MAX_NAME_BYTES) throw fail('Server contains too many files or filename bytes to download.');
       entries[entries.length - 1] = { rel, dev: st.dev, ino: st.ino, size: st.size, dir: st.isDirectory(), mtime: st.mtimeMs };
       if (st.mtimeMs < 0 || st.mtimeMs / 1000 > 0o77777777777 || (st.isFile() && st.size > 0o77777777777)) throw fail('A server file is too large or has an unsupported timestamp. Contact support.');
       if (st.isFile()) { size += st.size; if (size > MAX_SIZE) throw fail('Server exceeds the 25 GB download limit. Contact support.'); }
@@ -96,62 +97,87 @@ function snapshot(root) {
   }
   const fd = openDir(root); try { rootDevice = fs.fstatSync(fd).dev; walk(fd, '', 0); return { entries, root: fs.fstatSync(fd) }; } finally { fs.closeSync(fd); }
 }
-function header(e, type = null) {
-  const b = Buffer.alloc(512); const put = (s, off, len) => b.write(s, off, len, 'utf8');
-  const oct = (n, len) => Math.floor(n).toString(8).padStart(len - 1, '0') + '\0';
-  put(e.rel, 0, 100); put(oct(e.dir ? 0o755 : 0o644, 8), 100, 8); put(oct(0, 8), 108, 8); put(oct(0, 8), 116, 8); put(oct(e.dir ? 0 : e.size, 12), 124, 12); put(oct(e.mtime / 1000, 12), 136, 12); b.fill(32, 148, 156); put(type || (e.dir ? '5' : '0'), 156, 1); put('ustar\0', 257, 6); put('00', 263, 2); put(oct(b.reduce((a, x) => a + x, 0), 8), 148, 8); return b;
-}
-// POSIX PAX carries UTF-8 paths without truncating the ustar name field.
-function paxPath(rel) {
-  const body = ` path=${rel}\n`;
-  let length = Buffer.byteLength(body) + 1;
-  while (true) {
-    const actual = Buffer.byteLength(body) + String(length).length;
-    if (actual === length) break;
-    length = actual;
-  }
-  return Buffer.from(String(length) + body, 'utf8');
-}
-async function* tar(root, snap) {
-  const rootFd = openDir(root);
-  const index = new Map(snap.entries.map(e => [e.rel, e]));
+// Open every component relative to a pinned directory, and compare it with the
+// preflight snapshot. Never let the ZIP library reopen customer-controlled paths.
+function checkedOpen(rootFd, index, e) {
+  let parentFd = rootFd, prefix = '';
+  const parts = e.rel.split('/'); const base = parts.pop();
   try {
-    const rs = fs.fstatSync(rootFd); if (rs.ino !== snap.root.ino || rs.dev !== snap.root.dev) throw Error('Server changed');
-    for (const e of snap.entries) {
-      let parentFd = rootFd, prefix = '';
-      const parts = e.rel.split('/'); const base = parts.pop();
-      try {
-        for (const part of parts) {
-          prefix = prefix ? `${prefix}/${part}` : part;
-          const next = openDir(`/proc/self/fd/${parentFd}/${part}`);
-          if (parentFd !== rootFd) fs.closeSync(parentFd);
-          parentFd = next;
-          const st = fs.fstatSync(next), expected = index.get(prefix);
-          if (!expected || st.ino !== expected.ino || st.dev !== expected.dev) throw Error('Server changed');
-        }
-        const f = fs.openSync(`/proc/self/fd/${parentFd}/${base}`, C.O_RDONLY | C.O_NOFOLLOW | (e.dir ? C.O_DIRECTORY : C.O_NONBLOCK));
-        try {
-          const st = fs.fstatSync(f);
-          if (st.ino !== e.ino || st.dev !== e.dev || (e.dir ? !st.isDirectory() : !st.isFile() || st.nlink !== 1 || st.size !== e.size || st.mtimeMs !== e.mtime)) throw Error('Server changed');
-          if (Buffer.byteLength(e.rel) > 100 || /[^\x20-\x7e]/.test(e.rel)) {
-            const record = paxPath(e.rel);
-            yield header({ rel: 'PaxHeaders/path', dir: false, size: record.length, mtime: e.mtime }, 'x');
-            yield record;
-            if (record.length % 512) yield Buffer.alloc(512 - record.length % 512);
-            yield header({ ...e, rel: 'PaxFiles/path' });
-          } else yield header(e);
-          if (!e.dir && e.size) {
-            let count = 0;
-            for await (const chunk of fs.createReadStream(null, { fd: f, autoClose: false, start: 0, end: e.size - 1 })) { count += chunk.length; yield chunk; }
-            const after = fs.fstatSync(f);
-            if (count !== e.size || after.size !== e.size || after.mtimeMs !== e.mtime || after.nlink !== 1) throw Error('Server changed');
-            if (e.size % 512) yield Buffer.alloc(512 - e.size % 512);
-          }
-        } finally { fs.closeSync(f); }
-      } finally { if (parentFd !== rootFd) fs.closeSync(parentFd); }
+    for (const part of parts) {
+      prefix = prefix ? `${prefix}/${part}` : part;
+      const next = openDir(`/proc/self/fd/${parentFd}/${part}`);
+      if (parentFd !== rootFd) fs.closeSync(parentFd);
+      parentFd = next;
+      const st = fs.fstatSync(next), expected = index.get(prefix);
+      if (!expected || st.ino !== expected.ino || st.dev !== expected.dev) throw Error('Server changed');
     }
-    yield Buffer.alloc(1024);
-  } finally { fs.closeSync(rootFd); }
+    const fd = fs.openSync(`/proc/self/fd/${parentFd}/${base}`, C.O_RDONLY | C.O_NOFOLLOW | (e.dir ? C.O_DIRECTORY : C.O_NONBLOCK));
+    try {
+      const st = fs.fstatSync(fd);
+      if (st.ino !== e.ino || st.dev !== e.dev || (e.dir ? !st.isDirectory() : !st.isFile() || st.nlink !== 1 || st.size !== e.size || st.mtimeMs !== e.mtime)) throw Error('Server changed');
+      return fd;
+    } catch (err) { fs.closeSync(fd); throw err; }
+  } finally { if (parentFd !== rootFd) fs.closeSync(parentFd); }
+}
+
+// Only one lazy file stream is open at a time. The ZIP writer emits UTF-8
+// names and ZIP64 records when required; no temporary archive is written.
+function zip(root, snap) {
+  const rootFd = openDir(root);
+  let archive, input = null, closed = false;
+  try {
+    const rs = fs.fstatSync(rootFd);
+    if (rs.ino !== snap.root.ino || rs.dev !== snap.root.dev) throw Error('Server changed');
+    const index = new Map(snap.entries.map(e => [e.rel, e]));
+    archive = new yazl.ZipFile();
+    const output = archive.outputStream;
+    archive.on('error', err => output.destroy(err));
+    output.on('close', () => {
+      closed = true;
+      if (input) input.destroy();
+      fs.closeSync(rootFd);
+    });
+    for (const e of snap.entries) {
+      if (e.dir) {
+        // Check empty directories too; no file will otherwise open them.
+        const fd = checkedOpen(rootFd, index, e); fs.closeSync(fd);
+        archive.addEmptyDirectory(e.rel, { mtime: new Date(e.mtime) });
+      } else {
+        archive.addReadStreamLazy(e.rel, { mtime: new Date(e.mtime), size: e.size }, callback => {
+          if (closed) return callback(Error('Download interrupted'));
+          try {
+            const fd = checkedOpen(rootFd, index, e);
+            let fileOpen = true;
+            function closeFile() { if (fileOpen) { fileOpen = false; fs.closeSync(fd); } }
+            async function* contents() {
+              try {
+                let count = 0;
+                while (count < e.size) {
+                  const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, e.size - count));
+                  const read = await new Promise((resolve, reject) => fs.read(fd, chunk, 0, chunk.length, count, (err, n) => err ? reject(err) : resolve(n)));
+                  if (!read) throw Error('Server changed');
+                  count += read;
+                  yield chunk.subarray(0, read);
+                }
+                const after = fs.fstatSync(fd);
+                if (after.size !== e.size || after.mtimeMs !== e.mtime || after.nlink !== 1) throw Error('Server changed');
+              } finally { closeFile(); }
+            }
+            const current = Readable.from(contents());
+            input = current;
+            current.on('error', err => output.destroy(err));
+            current.on('close', () => { closeFile(); if (input === current) input = null; });
+            callback(null, current);
+          } catch (err) { callback(err); }
+        });
+      }
+    }
+    archive.end();
+    return output;
+  } catch (err) {
+    if (archive) archive.outputStream.destroy(); else fs.closeSync(rootFd);
+    throw err;
+  }
 }
 function create({ root = process.cwd(), stripe }) {
   const tickets = new Map(); let active = 0;
@@ -199,12 +225,12 @@ function create({ root = process.cwd(), stripe }) {
         if (active >= 2) throw fail('Downloads are busy. Try again shortly.', 503);
         const target = resolve(root, item.username, item.token, item.id);
         if (target.p !== item.target.p || target.rootStat.ino !== item.snap.root.ino || target.rootStat.dev !== item.snap.root.dev) throw fail('Server data changed. Try again.');
+        const source = zip(target.p, item.snap);
+        res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="server-${item.id}.zip"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
         active++;
-        res.set({ 'Content-Type': 'application/gzip', 'Content-Disposition': `attachment; filename="server-${item.id}.tar.gz"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-        const source = Readable.from(tar(target.p, item.snap));
-        pipeline(source, zlib.createGzip(), res, () => { active--; });
+        pipeline(source, res, () => { active--; });
       } catch (e) { res.status(e.status || 500).send(e.status ? e.message : 'Could not start the download.'); }
     },
   };
 }
-module.exports = { create, resolve, snapshot, tar };
+module.exports = { create, resolve, snapshot, zip };
