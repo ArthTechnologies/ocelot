@@ -26,6 +26,8 @@
   } from "lucide-svelte";
   import { alert } from "$lib/scripts/utils";
 
+  import { defaultSubscriptionFilter } from "$lib/scripts/billingFilter.mjs";
+
   let servers = [];
   var email: string = "";
   let promise = null;
@@ -44,10 +46,11 @@
         token: localStorage.getItem("token"),
       },
     })
-      .then((res) => res.json())
+      .then((res) => { if (!res.ok) throw new Error("Billing information is unavailable."); return res.json(); })
       .then((json) => {
         console.log(json);
         subs = json;
+        subscriptionFilter = defaultSubscriptionFilter(json.subscriptions, filterChosen, subscriptionFilter);
       });
   }
 
@@ -422,6 +425,7 @@
 
   // Subscription filter
   let subscriptionFilter = "active";
+  let filterChosen = false;
   let invoiceHistory: Record<string, any[]> = {};
   let upcomingInvoices: Record<string, any> = {};
   let failureReasons: Record<string, string> = {};
@@ -469,6 +473,7 @@
           token: localStorage.getItem("token"),
         },
       });
+      if (!response.ok) throw new Error("Invoice history is unavailable.");
       const data = await response.json();
       invoiceHistory[subscriptionId] = data.invoices || [];
 
@@ -593,11 +598,11 @@
           <div class="seg">
             <button
               class:on={subscriptionFilter === "active"}
-              on:click={() => (subscriptionFilter = "active")}>Active</button
+              on:click={() => { filterChosen = true; subscriptionFilter = "active"; }}>Active</button
             >
             <button
               class:on={subscriptionFilter === "all"}
-              on:click={() => (subscriptionFilter = "all")}>All</button
+              on:click={() => { filterChosen = true; subscriptionFilter = "all"; }}>All</button
             >
           </div>
         </div>
@@ -700,7 +705,7 @@
                           <div class="invoice-row">
                             <div class="flex items-center gap-2 min-w-0 flex-1">
                               <span class="invoice-amount">
-                                {formatCurrency(invoice.amount_paid, invoice.currency)}
+                                {formatCurrency(invoice.status === 'paid' ? invoice.amount_paid : (invoice.amount_due ?? invoice.amount_paid), invoice.currency)}
                               </span>
                               {#if invoice.status === 'open' && invoice.attempt_count}
                                 <span class="pill pill-xs pill-amber whitespace-nowrap">
@@ -720,10 +725,12 @@
                               {#if invoice.payment_intent && failureReasons[invoice.payment_intent]}
                                 <span
                                   class="muted truncate max-w-xs"
-                                  title={`Stripe: "${failureReasons[invoice.payment_intent]}"`}
+                                  title={failureReasons[invoice.payment_intent]}
                                 >
-                                  Stripe: "{failureReasons[invoice.payment_intent].substring(0, 100)}"
+                                  {failureReasons[invoice.payment_intent]}
                                 </span>
+                              {:else if invoice.status === 'void'}
+                                <span class="muted">Invoice voided; payment reason unavailable.</span>
                               {/if}
                             </div>
                             <span class="muted whitespace-nowrap">
@@ -773,6 +780,8 @@
               </a>
             </div>
           {/if}
+        {:catch}
+          <div class="panel p-5">Billing information could not be loaded. Please try again.</div>
         {/await}
       </section>
 
