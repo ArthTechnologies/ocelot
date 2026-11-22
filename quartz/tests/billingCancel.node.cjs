@@ -17,6 +17,9 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
       retrieve: async () => ({ email: customerEmail }),
       list: (_, callback) => callback(null, { data: [{ id: 'cus_owner' }] }),
     },
+    invoices: { list: async () => ({ data: [{id:'in_test',amount_paid:0,amount_due:599,currency:'usd',status:'void',payment_intent:'pi_test'}] }) },
+    paymentIntents: { retrieve: async () => ({id:'pi_test',customer:'cus_owner',cancellation_reason:'void_invoice'}) },
+    charges: { list: async () => ({ data: [] }) },
     subscriptions: {
       retrieve: async () => subscription,
       list: (_, callback) => callback(null, { data: [subscription] }),
@@ -39,6 +42,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
       getConfig: () => ({ mode: 'provider' }),
       readJSON: () => ({ email: 'owner@example.com', token: 'valid', servers: [] }),
     },
+    '../scripts/billingFailure.js': require('../scripts/billingFailure.js'),
     '../scripts/mc.js': { getServersOnThreads: () => [] },
     '../scripts/files.js': {}, '../scripts/security/rce.js': {},
     '../scripts/freeSlots.js': {},
@@ -57,7 +61,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
   });
   async function request(route = 'POST /billing/cancel', body = { subscriptionId: subscription.id }, token = 'valid') {
     const response = { status(code) { this.code = code; return this; }, json(data) { this.data = data; } };
-    await routes[route]({ headers: { username: 'owner@example.com', token }, body }, response);
+    await routes[route]({ headers: { username: 'owner@example.com', token }, body, query: body }, response);
     return response;
   }
   return { subscription, stripe, updates, request };
@@ -108,3 +112,18 @@ for (const reason of ['Too expensive', 'Too expensive, Too many issues, Taking a
     assert.equal(f.updates[0].cancellation_details.feedback, undefined);
   });
 }
+
+test('invoice and payment diagnostics enforce owner and return safe fallback', async () => {
+ const f=fixture();
+ let r=await f.request('GET /billing/invoiceHistory',{subscriptionId:'sub_owned'}); assert.equal(r.code,200);assert.equal(r.data.invoices[0].amount_due,5.99);
+ r=await f.request('GET /billing/paymentIntentReason',{paymentIntentId:'pi_test'});assert.equal(r.code,200);assert.equal(r.data.reason,null);
+ r=await f.request('GET /billing/paymentIntentReason',{paymentIntentId:'pi_test'},'bad');assert.equal(r.code,401);
+ const other=fixture('active','other@example.com');
+ assert.equal((await other.request('GET /billing/invoiceHistory',{subscriptionId:'sub_owned'})).code,403);
+ assert.equal((await other.request('GET /billing/paymentIntentReason',{paymentIntentId:'pi_test'})).code,403);
+});
+test('billing reports failed or incomplete customer subscription lookups',async()=>{
+ const f=fixture(); f.stripe.customers.list=(_,cb)=>cb(null,{data:[{id:'first'},{id:'second'}]});
+ f.stripe.subscriptions.list=(x,cb)=>x.customer==='second'?cb(Error('offline')):cb(null,{data:[f.subscription]});
+ const r=await f.request('GET /billing');assert.equal(r.code,502);
+});

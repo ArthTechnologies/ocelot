@@ -353,6 +353,7 @@ router.get(`/billing`, function (req, res) {
 
           let subscriptionsCount = 0;
           let completedCustomers = 0;
+          let billingIncomplete = customers.has_more === true;
 
           // Iterate through all customers (up to 5) and fetch their subscriptions
           customers.data.forEach((customer) => {
@@ -364,11 +365,12 @@ router.get(`/billing`, function (req, res) {
               },
               function (err, subscriptions2) {
                 completedCustomers++;
+                if (err || !subscriptions2 || !Array.isArray(subscriptions2.data) || subscriptions2.has_more) billingIncomplete = true;
 
                 if (!err && subscriptions2 && subscriptions2.data) {
                   for (let i in subscriptions2.data) {
-                    let plan = subscriptions2.data[i].items.data[0].plan;
                     try {
+                      let plan = subscriptions2.data[i].items.data[0].plan;
                       let name = "basic";
                       if (config.plus == plan.product) name = "plus";
                       if (config.premium == plan.product) name = "premium";
@@ -388,13 +390,14 @@ router.get(`/billing`, function (req, res) {
                       });
 
                     } catch {
-
+                      billingIncomplete = true;
                     }
                   }
                 }
 
                 // Once all customers have been processed, return the response
                 if (completedCustomers === customers.data.length) {
+                  if (billingIncomplete) return res.status(502).json({ msg: "Could not load complete billing information. Please try again." });
                   let serversArray = [];
                   for (let i in account.servers) {
                     const serverId = account.servers[i];
@@ -434,81 +437,38 @@ router.get(`/billing`, function (req, res) {
   }
 });
 
-router.get(`/billing/invoiceHistory`, function (req, res) {
-  let email = req.headers.username;
-  let token = req.headers.token;
-  let account = readJSON(`accounts/${email}.json`);
-  if (mode === "solo") email = "noemail";
-  if (token === account.token || mode === "solo") {
-    let subscriptionId = req.query.subscriptionId;
-    if (!subscriptionId) {
-      return res.status(400).json({ msg: "subscriptionId required" });
-    }
-
-    stripe.invoices.list(
-      {
-        subscription: subscriptionId,
-        limit: 5,
-      },
-      function (err, invoices) {
-        if (err) {
-          console.log("Error fetching invoices:", err);
-          return res.status(500).json({ msg: "Failed to fetch invoice history" });
-        }
-
-        let invoicesData = [];
-        if (invoices && invoices.data) {
-          for (let invoice of invoices.data) {
-            invoicesData.push({
-              id: invoice.id,
-              amount_paid: invoice.amount_paid / 100,
-              currency: invoice.currency,
-              status: invoice.status,
-              paid_at: invoice.paid_at,
-              created: invoice.created,
-              payment_intent: invoice.payment_intent,
-              attempt_count: invoice.attempt_count,
-            });
-          }
-        }
-
-        res.status(200).json({ invoices: invoicesData });
-      }
-    );
-  } else {
-    res.status(401).json({ msg: `Invalid credentials.` });
-  }
+router.get(`/billing/invoiceHistory`, async function (req, res) {
+  const account = readJSON(`accounts/${req.headers.username}.json`);
+  if (!(typeof req.headers.token === 'string' && req.headers.token.length && account && req.headers.token === account.token) && mode !== 'solo') return res.status(401).json({ msg: 'Invalid credentials.' });
+  const subscriptionId = req.query.subscriptionId;
+  if (!subscriptionId) return res.status(400).json({ msg: 'subscriptionId required' });
+  try {
+    if (mode !== 'solo' && !await findOwnedSubscription(account, subscriptionId)) return res.status(403).json({ msg: 'Subscription does not belong to this account.' });
+    const invoices = await stripe.invoices.list({ subscription: subscriptionId, limit: 5 });
+    res.status(200).json({ invoices: (invoices.data || []).map(invoice => ({
+      id: invoice.id, amount_paid: invoice.amount_paid / 100, amount_due: invoice.amount_due / 100,
+      currency: invoice.currency, status: invoice.status,
+      paid_at: invoice.status_transitions?.paid_at || invoice.paid_at, created: invoice.created,
+      payment_intent: typeof invoice.payment_intent === 'string' ? invoice.payment_intent : invoice.payment_intent?.id,
+      attempt_count: invoice.attempt_count,
+    })) });
+  } catch (_) { res.status(500).json({ msg: 'Failed to fetch invoice history' }); }
 });
 
-router.get(`/billing/paymentIntentReason`, function (req, res) {
-  let email = req.headers.username;
-  let token = req.headers.token;
-  let account = readJSON(`accounts/${email}.json`);
-  if (mode === "solo") email = "noemail";
-  if (token === account.token || mode === "solo") {
-    let paymentIntentId = req.query.paymentIntentId;
-    if (!paymentIntentId) {
-      return res.status(400).json({ msg: "paymentIntentId required" });
+router.get(`/billing/paymentIntentReason`, async function (req, res) {
+  const account = readJSON(`accounts/${req.headers.username}.json`);
+  if (!(typeof req.headers.token === 'string' && req.headers.token.length && account && req.headers.token === account.token) && mode !== 'solo') return res.status(401).json({ msg: 'Invalid credentials.' });
+  if (!req.query.paymentIntentId) return res.status(400).json({ msg: 'paymentIntentId required' });
+  try {
+    const intent = await stripe.paymentIntents.retrieve(req.query.paymentIntentId);
+    if (mode !== 'solo') {
+      if (!intent.customer || !account.email) return res.status(403).json({ msg: 'Payment does not belong to this account.' });
+      const customer = await stripe.customers.retrieve(typeof intent.customer === 'string' ? intent.customer : intent.customer.id);
+      if (customer.deleted || !customer.email || customer.email.toLowerCase() !== account.email.toLowerCase()) return res.status(403).json({ msg: 'Payment does not belong to this account.' });
     }
-
-    stripe.paymentIntents.retrieve(paymentIntentId, function (err, paymentIntent) {
-      if (err) {
-        console.log("Error fetching payment intent:", err);
-        return res.status(500).json({ msg: "Failed to fetch payment intent" });
-      }
-
-      let reason = null;
-      if (paymentIntent.last_payment_error) {
-        reason = paymentIntent.last_payment_error.message;
-      } else if (paymentIntent.cancellation_reason) {
-        reason = paymentIntent.cancellation_reason;
-      }
-
-      res.status(200).json({ reason: reason });
-    });
-  } else {
-    res.status(401).json({ msg: `Invalid credentials.` });
-  }
+    const reason = await require('../scripts/billingFailure.js').getFailure(stripe, intent);
+    res.status(200).json({ reason });
+  } catch (_) { res.status(500).json({ msg: 'Failed to fetch payment reason' }); }
 });
 
 // ---- Billing actions: plan changes, upcoming invoice, cancellation ----
