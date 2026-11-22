@@ -39,10 +39,12 @@ function decide(stage, c) {
       if (c.error) return { outcome: 'blocked', status: 502, body: { success: false, msg: 'Could not verify subscription. Please try again.' } };
       let subs = 0, planId = '';
       for (let i in c.subscriptions.data) {
+        const subscription = c.subscriptions.data[i];
+        if (!subscription || (subscription.status !== 'active' && subscription.status !== 'trialing')) continue;
         if (c.beforePlan) c.beforePlan();
-        if (c.logPlan) c.logPlan(c.subscriptions.data[i].plan);
-        planId = c.subscriptions.data[i].plan.product;
-        if (c.subscriptions.data[i] != undefined) subs++;
+        if (c.logPlan) c.logPlan(subscription.plan);
+        planId = subscription.plan?.product || '';
+        subs++;
       }
       let free = 0;
       if (c.account.freeServers != undefined) free = parseInt(c.account.freeServers);

@@ -238,14 +238,12 @@ router.get(`/claim/:id`, function (req, res) {
                     return;
                   }
                   console.log("hasPayedForServer2");
-                  let subs = 0;
-                  for (let i in subscriptions.data) {
-                    console.log("plan object");
-                    console.log(subscriptions.data[i].plan);
-                    if (subscriptions.data[i] != undefined) {
-                      subs++;
-                    }
-                  }
+                  // Use the same status decision as server creation and the
+                  // agent survey: an incomplete payment does not buy a slot.
+                  const claimDecision = creationDecision.decide('subscriptions', {
+                    subscriptions, account, full: account.servers.length,
+                  });
+                  const subs = claimDecision.subs;
                   let freeServers = 0;
                   if (account.freeServers != undefined) {
                     freeServers = parseInt(account.freeServers);
