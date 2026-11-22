@@ -372,6 +372,12 @@ function mc() {
   return require("../../scripts/mc.js");
 }
 
+// Independent of restore-plan: that legacy preflight can modify archives.
+const expiredDownload = require("../../scripts/expiredDownload.js").create({ stripe });
+router.get("/:id/download-info", expiredDownload.info);
+router.post("/:id/download-ticket", expiredDownload.prepare);
+router.get("/download-file/:ticket", expiredDownload.download);
+
 const WORLD_FOLDERS = ["world", "world_nether", "world_the_end"];
 
 function sleep(ms) {
@@ -719,36 +725,18 @@ async function buildRestorePlan(email, account, rawId) {
   // can't finish, and a failure halfway would leave the files sitting in a
   // slot with nothing pointing at them.
   if (kind === "archive" && !fs.existsSync(`${archives[0].path}/server.json`)) {
-    const archiveSize = getDirectorySize(archives[0].path);
-    const sizeInMB = archiveSize / (1024 * 1024);
-
-    if (sizeInMB < 10) {
-      // Small archive — delete it and treat as missing data so user can create fresh
-      try {
-        fs.rmSync(archives[0].path, { recursive: true, force: true });
-        kind = "missing";
-      } catch (e) {
-        console.log(`Error deleting small incomplete archive ${archives[0].path}: ${e}`);
-        blockers.push({
-          code: "archive_incomplete",
-          message:
-            "Your server's stored copy is missing its configuration, so it can't be restored automatically. Please contact support — your files are safe.",
-        });
-      }
-    } else {
-      blockers.push({
-        code: "archive_incomplete",
-        message:
-          "Your server's stored copy is missing its configuration, so it can't be restored automatically. Please contact support — your files are safe.",
-      });
-    }
+    // A read-only plan must never remove an incomplete customer archive.
+    blockers.push({
+      code: "archive_incomplete",
+      message: "Your stored server copy is missing its configuration. Please contact support.",
+    });
   }
 
   if (kind === "missing") {
     warnings.push({
       code: "no_world_data",
       message:
-        "Your world data was deleted. We typically remove server data 1 week after your subscription expires.",
+        "We could not find a live or archived copy of your server data. Contact support for help.",
     });
   }
 
