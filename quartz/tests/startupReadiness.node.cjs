@@ -11,7 +11,7 @@ const handlers = [...source.matchAll(/ls\.stdout\.on\("data", \(data\) => \{([\s
 assert.equal(handlers.length, 2, 'both launch handlers must be exercised');
 function launch(index, state = 'starting') {
   let killed = 0;
-  const context = { count: 0, readinessTail: '', id: '2', server: {}, states: { 2: state }, terminalOutput: { 2: '' },
+  const context = { count: 0, readinessTail: '', id: '2', server: {}, states: { 2: state }, terminalOutput: { 2: '' }, lastStartFailure: {},
     geyserCompat: { observe() {} }, console: { log() {} }, ls: { kill() { killed++; } }, killObstructingProcess() { killed++; } };
   const callback = vm.runInNewContext(`(data) => {${handlers[index][1]}\n}`, context);
   return { push: text => callback(Buffer.from(text)), context, killed: () => killed };

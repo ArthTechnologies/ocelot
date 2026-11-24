@@ -80,6 +80,7 @@ const schedules = require("./scripts/schedules.js");
 const autoupdate = require("./scripts/autoupdate.js");
 const modpackChecker = require("./scripts/modpackChecker.js");
 const { isIsolatedSlot } = require("./scripts/staffCloneSlots.js");
+const startFailure = require("./scripts/startFailure.js");
 
 
 if (!fs.existsSync("config.txt")) {
@@ -880,51 +881,25 @@ function getServerStates() {
     const currentState = f.getState(file);
     data.serverStates.push(file + ":" + currentState);
 
-    // Initialize or update detailed state tracking
-    if (!data.serverStateDetails[file]) {
-      data.serverStateDetails[file] = {
-        shouldBeRunning: currentState === "true",
-        lastState: currentState,
-        failureCount: 0,
-        lastFailure: null,
-        lastSuccess: currentState === "true" ? Date.now() : null
-      };
-    } else {
-      // Update state details
-      if (currentState === "false" && previousStates[file] === "true") {
-        // Server just failed
-        data.serverStateDetails[file].failureCount++;
-        data.serverStateDetails[file].lastFailure = Date.now();
-      } else if (currentState === "true") {
-        // Server is running successfully
-        data.serverStateDetails[file].failureCount = 0;
-        data.serverStateDetails[file].lastSuccess = Date.now();
-        data.serverStateDetails[file].shouldBeRunning = true;
-      }
-      
-      // If server was running before and failed, maintain shouldBeRunning state
-      if (data.serverStateDetails[file].shouldBeRunning && currentState === "false") {
-        // Only attempt restart if within reasonable limits
-        const timeSinceLastFailure = Date.now() - (data.serverStateDetails[file].lastFailure || 0);
-        const maxRetries = 3;
-        const retryWindowMs = 15 * 60 * 1000; // 15 minutes
-        
-        if (data.serverStateDetails[file].failureCount <= maxRetries && timeSinceLastFailure > 5 * 60 * 1000) {
-          // Wait 5 minutes between retry attempts
-          console.log(`Attempting to restart failed server ${file} (Attempt ${data.serverStateDetails[file].failureCount} of ${maxRetries})`);
-          setTimeout(() => {
-            f.run(parseInt(file), undefined, undefined, undefined, undefined, undefined, false);
-          }, 5000); // Small delay before retry
-        } else if (data.serverStateDetails[file].failureCount > maxRetries) {
-          console.log(`Server ${file} has failed ${data.serverStateDetails[file].failureCount} times. Manual intervention required.`);
-          // Reset failure count after retry window
-          if (timeSinceLastFailure > retryWindowMs) {
-            data.serverStateDetails[file].failureCount = 0;
-          }
-        }
-      }
-      
-      data.serverStateDetails[file].lastState = currentState;
+    // One tick of the retry policy (scripts/startFailure.js watchdogStep).
+    // A start that dies before reaching "Online" counts as a failure (the old
+    // true->false check never saw those, so ticket #617's server relaunched
+    // every 3 minutes forever), and after 3 consecutive failures the server
+    // stays stopped (shouldBeRunning=false) until someone starts it again.
+    const step = startFailure.watchdogStep(data.serverStateDetails[file], {
+      currentState,
+      previousState: previousStates[file],
+      startFailure: f.getLastStartFailure(file),
+      now: Date.now(),
+    });
+    data.serverStateDetails[file] = step.details;
+    if (step.action === "restart") {
+      console.log(`Attempting to restart failed server ${file} (failures so far: ${step.details.failureCount} of ${startFailure.MAX_RETRIES})`);
+      setTimeout(() => {
+        f.run(parseInt(file), undefined, undefined, undefined, undefined, undefined, false);
+      }, 5000); // Small delay before retry
+    } else if (step.action === "giveUp") {
+      console.log(`Server ${file} failed ${step.details.failureCount} times in a row. Manual intervention required; it will not be restarted automatically.`);
     }
   });
 

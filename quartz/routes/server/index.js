@@ -346,6 +346,7 @@ router.post(`/:id/state/:state`, function (req, res) {
     ) {
       switch (state) {
         case "start":
+          f.resetWatchdogFailures(id);
           f.run(id, undefined, undefined, undefined, undefined, email, false);
           break;
         case "stop":
@@ -355,6 +356,7 @@ router.post(`/:id/state/:state`, function (req, res) {
           f.kill(id);
           break;
         case "restart":
+          f.resetWatchdogFailures(id);
           f.stopAsync(id, () => {
             f.run(id, undefined, undefined, undefined, undefined, email, false);
           });

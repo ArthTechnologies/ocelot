@@ -434,7 +434,8 @@ test('watchdog, boot auto-start, backups and run() port handling all treat a clo
     writeJSON: (p, d) => { db = JSON.parse(JSON.stringify(d)); },
     fs, console: quiet, Date: { now: () => now }, isIsolatedSlot: slots.isIsolatedSlot,
     setTimeout: (cb, ms) => timers.push({ at: now + ms, cb }),
-    f: { getState: () => 'false', run: (id) => runs.push(String(id)) },
+    f: { getState: () => 'false', getLastStartFailure: () => null, run: (id) => runs.push(String(id)) },
+    startFailure: require('../scripts/startFailure.js'),
   };
   vm.runInNewContext(`${fn}\nthis.tick = getServerStates;`, sandbox);
   for (let i = 0; i < 6; i++) {

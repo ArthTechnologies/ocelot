@@ -35,6 +35,7 @@ const files = require("./files.js");
 const config = require("./utils.js").getConfig();
 const utils = require("./utils.js");
 const security = require("./security/rce.js");
+const startFailure = require("./startFailure.js");
 const commands = require("./commands.js");
 const manualBridge = require("./manualBridge.js");
 
@@ -192,6 +193,44 @@ function getLastExitInfo(id) {
   return lastExitInfo[id] || null;
 }
 
+// The last start that never reached "Online" ({ at, exitCode, message }),
+// keyed by server id. Cleared once the server comes online. run.js's watchdog
+// counts these as failures and persists them in data.json's
+// serverStateDetails, and checkServer() hands them to the panel banner.
+const lastStartFailure = {};
+function getLastStartFailure(id) {
+  return lastStartFailure[id] || null;
+}
+function recordStartFailure(id, exitCode, message) {
+  lastStartFailure[id] = { at: Date.now(), exitCode, message };
+}
+const captureLaunchExit = startFailure.createStartFailureCapture({
+  execFile: (cmd, args) => security.execFileAsync(cmd, args, { timeout: 15000 }),
+});
+
+// Shared by both launch paths' exit handlers. When the process exits while
+// still "starting" (e.g. the JVM refused its flags and `docker attach` found
+// the container already stopped), the panel only ever saw the attach error,
+// so the container's own output and exit code are read back and shown. The
+// exited container is then removed: nothing else ever did, and a server stuck
+// in a restart loop left thousands of them behind.
+function handleLaunchExit(id, containerId, wasStarting, code) {
+  if (!containerId && !wasStarting) return;
+  const fallback = String(terminalOutput[id] || "").slice(-4000);
+  captureLaunchExit(containerId, fallback).then((result) => {
+    if (!wasStarting) return;
+    const exitCode = result.exitCode !== null ? result.exitCode : code;
+    recordStartFailure(id, exitCode, result.message);
+    console.log("Server " + id + " failed to start (exit code " + exitCode + ")");
+    // A newer run may already own the console; only annotate a stopped one.
+    if (states[id] === "false") {
+      terminalOutput[id] +=
+        "\n[Arth Hosting] Your server failed to start (exit code " + exitCode + ")." +
+        (result.logs ? " Output from the server process:\n" + result.logs : "") + "\n";
+    }
+  }).catch((err) => console.error("Could not read exit output for server " + id + ": " + err.message));
+}
+
 // Polls a server's state until it reaches "true" (online), stops again after
 // having been seen starting/installing (a failed boot), or a timeout elapses.
 // The general-purpose version of the same poll-until-online logic
@@ -288,7 +327,26 @@ function checkServer(id) {
     specialPlugins: server.specialPlugins,
     state: states[id],
     bedrockPort: readBedrockPort(id, server),
+    // Only while stopped: the panel shows it as "Your server failed to start".
+    lastStartFailure: states[id] === "false" ? getLastStartFailure(id) || persistedStartFailure(id) : null,
   };
+}
+// After a Quartz restart the in-memory record is gone; the watchdog keeps a
+// copy (with gaveUp) in data.json so the banner survives it.
+function persistedStartFailure(id) {
+  const details = (readJSON("assets/data.json").serverStateDetails || {})[id];
+  if (!details || !details.lastStartFailure) return null;
+  return Object.assign({}, details.lastStartFailure, details.gaveUp ? { gaveUp: details.gaveUp } : {});
+}
+// A customer pressing Start (or Restart) is the manual intervention the
+// watchdog waits for after giving up: start counting failures from zero again.
+function resetWatchdogFailures(id) {
+  const data = readJSON("assets/data.json");
+  const details = data.serverStateDetails && data.serverStateDetails[id];
+  if (!details || (!details.failureCount && !details.gaveUp)) return;
+  details.failureCount = 0;
+  delete details.gaveUp;
+  writeJSON("assets/data.json", data);
 }
 function readBedrockPort(id, server) {
   if (server.differentGeyserPort !== 1 && server.differentGeyserPort !== 2) return null;
@@ -371,8 +429,11 @@ function pickLoaderBuild(libDir, version) {
 // panel reporting the server as stopped. restoreAfterRefresh below is the
 // path that actually needs a log replay (reattaching after a refresh), and
 // it already gets that from a separate `docker logs --follow --since`.
+// The id is echoed to stderr (the [quartz-container] marker, stripped before
+// display by startFailure.takeContainerId) so the exit handler can read that
+// exact container's logs and remove it, never anyone else's.
 function attachLaunch(command) {
-  return `container=$(${command}) && exec docker attach --sig-proxy=false "$container"`;
+  return `container=$(${command}) && echo "[quartz-container] $container" >&2 && exec docker attach --sig-proxy=false "$container"`;
 }
 
 // The storage a server may use, in decimal gigabytes (run() compares the
@@ -391,6 +452,34 @@ function serverStorageLimitGB(server) {
     limit = 32;
   }
   return limit;
+}
+
+// RAM (GB) a server's container gets: explicit override, else plan tier.
+// Shared with setStartupFlags so -Xmx can't be saved above it.
+function allocatedRamGB(server) {
+  let allocatedRAM;
+  // Explicit override, independent of the Stripe productID tiers below —
+  // used by the modpack checker so its throwaway slot gets more headroom
+  // than a basic customer server without touching billing config.
+  if (server.ramOverrideGB) {
+    allocatedRAM = server.ramOverrideGB;
+  } else if (config.basic == server.productID) {
+    allocatedRAM = 4;
+  } else if (config.plus == server.productID) {
+    allocatedRAM = 6;
+  } else if (config.premium == server.productID) {
+    allocatedRAM = 8;
+  } else if (config.max == server.productID) {
+    allocatedRAM = 12;
+  }else {
+    allocatedRAM = 4;
+  }
+
+  // Cap RAM to 1GB if testing mode is enabled
+  if (config.testingMode === "true" || config.testingMode === true) {
+    allocatedRAM = 1;
+  }
+  return allocatedRAM;
 }
 
 function isOverStorageLimit(bytes, server) {
@@ -513,28 +602,7 @@ function run(
     }
     
 
-    let allocatedRAM;
-    // Explicit override, independent of the Stripe productID tiers below —
-    // used by the modpack checker so its throwaway slot gets more headroom
-    // than a basic customer server without touching billing config.
-    if (server.ramOverrideGB) {
-      allocatedRAM = server.ramOverrideGB;
-    } else if (config.basic == server.productID) {
-      allocatedRAM = 4;
-    } else if (config.plus == server.productID) {
-      allocatedRAM = 6;
-    } else if (config.premium == server.productID) {
-      allocatedRAM = 8;
-    } else if (config.max == server.productID) {
-      allocatedRAM = 12;
-    }else {
-      allocatedRAM = 4;
-    }
-
-    // Cap RAM to 1GB if testing mode is enabled
-    if (config.testingMode === "true" || config.testingMode === true) {
-      allocatedRAM = 1;
-    }
+    const allocatedRAM = allocatedRamGB(server);
 
     let startupFlags = server.startupFlags || getDefaultStartupFlags(allocatedRAM);
     // Defense in depth: setStartupFlags already rejects unsafe input before
@@ -545,6 +613,21 @@ function run(
     if (!security.isSafeStartupFlags(startupFlags)) {
       console.log(`Server ${id} has unsafe startupFlags stored - ignoring and using defaults.`);
       startupFlags = getDefaultStartupFlags(allocatedRAM);
+    }
+    // Flags saved before setStartupFlags validated them (ticket #617: "-XmX4G")
+    // make Java exit instantly on every start. Don't launch; say why.
+    if (server.startupFlags) {
+      const flagCheck = startFailure.validateStartupFlags(startupFlags);
+      if (!flagCheck.ok) {
+        const message = "Invalid startup flags: " + flagCheck.msg;
+        terminalOutput[id] = "[Arth Hosting] Your server could not start. " + message +
+          " Fix or clear them in Settings > Startup Flags.";
+        recordStartFailure(id, null, message);
+        console.log("Server " + id + " not started: invalid startup flags.");
+        states[id] = "false";
+        finishServerRun(id, runtimeToken);
+        return;
+      }
     }
     let args = [
       startupFlags + " -jar server.jar",
@@ -1338,6 +1421,7 @@ function run(
           console.log("exec line: "+execLine);
           let timestamp = new Date().toLocaleTimeString();
           console.log(timestamp + " :t starting server " + id + " with:\n" + execLine);
+          let containerId = null;
           ls = spawn(
             attachLaunch(execLine),
             { cwd: cwd, stdio: ["pipe", "pipe", "pipe"], shell: true },
@@ -1367,6 +1451,7 @@ function run(
             ) {
               //replace states[id] with true
               states[id] = "true";
+              delete lastStartFailure[id];
             } else if (
               terminalOutput[id].includes(
                 "Failed to start the minecraft server"
@@ -1380,7 +1465,9 @@ function run(
             }
           });
           ls.stderr.on("data", data => {
-  const text = data.toString("utf8");
+  const taken = startFailure.takeContainerId(data.toString("utf8"));
+  if (taken.id) containerId = taken.id;
+  const text = taken.text;
   // Prevent stderr from growing unbounded (100MB limit)
   if (terminalOutput[id].length < 100 * 1024 * 1024) {
     terminalOutput[id]+= "\n" + text;
@@ -1413,6 +1500,7 @@ function run(
           });
           ls.on("exit", (code, signal) => {
             finishServerRun(id, runtimeToken);
+            handleLaunchExit(id, containerId, states[id] === "starting", code);
             states[id] = "false";
             lastExitInfo[id] = { code, signal, at: Date.now() };
             console.log("setting status of " + id + " to false on line #7");
@@ -1430,6 +1518,7 @@ function run(
       let readinessTail = "";
       let timestamp = new Date().toLocaleTimeString();
       console.log(timestamp + " :t starting server " + id + " with:\n" + prefix + " " + args);
+      let containerId = null;
       ls = spawn(
         attachLaunch(prefix + " " + args),
         { cwd: folder, stdio: ["pipe", "pipe", "pipe"], shell: true },
@@ -1454,6 +1543,7 @@ function run(
         if ((readinessText.includes("Done (") || terminalOutput[id].includes("Done (")) && states[id] != "stopping") {
           //replace states[id] with true
           states[id] = "true";
+          delete lastStartFailure[id];
         } else if (
           terminalOutput[id].includes("Failed to start the minecraft server")
         ) {
@@ -1465,7 +1555,9 @@ function run(
         }
       });
 ls.stderr.on("data", data => {
-  const text = data.toString("utf8");
+  const taken = startFailure.takeContainerId(data.toString("utf8"));
+  if (taken.id) containerId = taken.id;
+  const text = taken.text;
   // Prevent stderr from growing unbounded (100MB limit)
   if (terminalOutput[id].length < 100 * 1024 * 1024) {
     terminalOutput[id] += "\n" + text;
@@ -1494,6 +1586,7 @@ ls.stderr.on("data", data => {
       ls.on("exit", (code, signal) => {
         finishServerRun(id, runtimeToken);
                   // terminalOutput[id] already up to date via stdout append
+        handleLaunchExit(id, containerId, states[id] === "starting", code);
         states[id] = "false";
         lastExitInfo[id] = { code, signal, at: Date.now() };
         console.log("Server " + id + " stopped (exit code " + code + ")");
@@ -3515,6 +3608,9 @@ function restoreAfterRefresh(saved, since) {
 }
 
 module.exports = {
+  getLastStartFailure,
+  resetWatchdogFailures,
+  allocatedRamGB,
   snapshotForRefresh,
   hasTrackedServerRun,
   reconcileStaleStopping,

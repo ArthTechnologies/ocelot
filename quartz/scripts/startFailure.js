@@ -1,0 +1,195 @@
+// Startup failures: catching flags the JVM will refuse, explaining a server
+// that died before the panel could attach to it, and deciding when the
+// watchdog in run.js should stop retrying.
+//
+// Ticket #617: a customer saved "-XmX4G" (capital X). The JVM rejected it in
+// 0.3 s on every start, `docker attach` then failed with "cannot attach to a
+// stopped container", and that was the only line the panel ever showed. The
+// watchdog never counted a start that never reached "running" as a failure,
+// so it relaunched every 3 minutes forever, leaving thousands of exited
+// containers behind. Everything here is dependency-free (docker access is
+// injected) so tests can load it without config.txt or Docker.
+
+const UNIT_BYTES = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 };
+const HEAP_FLAG = /^-Xm([sx])(\d+)([kKmMgG]?)$/;
+const GiB = 1024 ** 3;
+
+function heapBytes(match) {
+  return Number(match[2]) * UNIT_BYTES[match[3].toLowerCase()];
+}
+
+function suggestHeapFlag(token) {
+  // "-XmX4G" / "-xmx4g" / "-XMX4G" -> "-Xmx4G"
+  const kind = token.charAt(3).toLowerCase();
+  return "-Xm" + kind + token.slice(4).toUpperCase();
+}
+
+// Returns { ok: true } or { ok: false, msg }. `maxRamGB` (the plan's memory,
+// see mc.allocatedRamGB) is only enforced when given: setStartupFlags passes
+// it, run() doesn't, so a server whose plan later shrank keeps booting as it
+// did before rather than being stopped by this check.
+function validateStartupFlags(flags, options = {}) {
+  if (typeof flags !== "string") return { ok: false, msg: "Startup flags must be text." };
+  const tokens = flags.trim().split(/\s+/).filter(Boolean);
+  let xms = null;
+  let xmx = null;
+  for (const token of tokens) {
+    if (!token.startsWith("-")) {
+      return {
+        ok: false,
+        msg: `"${token}" is not a JVM flag. Every startup flag must start with "-" (the panel adds "-jar server.jar" itself).`,
+      };
+    }
+    if (/^-xm[sx]/i.test(token)) {
+      const match = HEAP_FLAG.exec(token);
+      if (!match) {
+        const hint = /^-xm[sx]\d+[kmg]?$/i.test(token) ? ` Did you mean ${suggestHeapFlag(token)}?` : "";
+        return {
+          ok: false,
+          msg: `"${token}" is not a valid memory flag; Java would refuse to start.${hint} Use -Xmx for the maximum and -Xms for the starting memory, e.g. -Xmx4G.`,
+        };
+      }
+      if (heapBytes(match) < 1024 * 1024) {
+        return {
+          ok: false,
+          msg: `"${token}" is too small; Java reads a number without a unit as bytes. Add a unit, e.g. ${token}G.`,
+        };
+      }
+      if (match[1] === "s") xms = { token, bytes: heapBytes(match) };
+      else xmx = { token, bytes: heapBytes(match) };
+      continue;
+    }
+    if (/^-xx:/i.test(token) && !/^-XX:([+-][A-Za-z0-9_]+|[A-Za-z0-9_]+=\S+)$/.test(token)) {
+      return {
+        ok: false,
+        msg: `"${token}" is not a valid -XX option; Java would refuse to start. Use -XX:+Name, -XX:-Name or -XX:Name=value (case-sensitive).`,
+      };
+    }
+  }
+  if (xms && xmx && xms.bytes > xmx.bytes) {
+    return {
+      ok: false,
+      msg: `${xms.token} is larger than ${xmx.token}; Java refuses to start when the starting memory exceeds the maximum.`,
+    };
+  }
+  const maxRamGB = Number(options.maxRamGB);
+  if (xmx && Number.isFinite(maxRamGB) && maxRamGB > 0 && xmx.bytes > maxRamGB * GiB) {
+    return {
+      ok: false,
+      msg: `${xmx.token} is more memory than this server has (${maxRamGB} GB). Use -Xmx${maxRamGB}G or less.`,
+    };
+  }
+  return { ok: true };
+}
+
+// attachLaunch (mc.js) prints this marker on stderr between `docker run` and
+// `docker attach`, so Quartz knows exactly which container it created and
+// can read its logs and remove it later without touching anything else.
+const CONTAINER_MARKER = /\[quartz-container\] ([0-9a-f]{12,64})\r?\n?/;
+
+function takeContainerId(text) {
+  const match = CONTAINER_MARKER.exec(text);
+  if (!match) return { id: null, text };
+  return { id: match[1], text: text.replace(CONTAINER_MARKER, "") };
+}
+
+// The line customers most need: the JVM's own complaint if there is one,
+// otherwise the last thing the process printed.
+function summarizeOutput(text) {
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .filter((line) => !/cannot attach to a stopped container/i.test(line));
+  const pick =
+    lines.find((line) => /unrecognized|could not create the java virtual machine|invalid|error|exception/i.test(line)) ||
+    lines[lines.length - 1] ||
+    "";
+  return pick.slice(0, 300);
+}
+
+// deps.execFile(cmd, args) -> Promise<{ stdout, stderr }> (rejects on non-zero exit).
+// Reads the real exit code and output of the container Quartz started, then
+// removes it only if Docker reports it exited. A container still running (e.g.
+// the CLI attach died during a code refresh) is left alone.
+function createStartFailureCapture(deps) {
+  const execFile = deps.execFile;
+  return async function captureExit(containerId, fallbackText) {
+    const result = { exitCode: null, logs: "", message: "", removed: false };
+    if (containerId && /^[0-9a-f]{12,64}$/.test(containerId)) {
+      let status = null;
+      try {
+        const out = await execFile("docker", ["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", containerId]);
+        const [s, code] = String(out.stdout).trim().split(/\s+/);
+        status = s;
+        if (code !== undefined && /^-?\d+$/.test(code)) result.exitCode = Number(code);
+      } catch (_) {}
+      try {
+        const out = await execFile("docker", ["logs", "--tail", "50", containerId]);
+        result.logs = (String(out.stdout || "") + String(out.stderr || "")).trim();
+      } catch (_) {}
+      if (status === "exited") {
+        try {
+          await execFile("docker", ["rm", containerId]);
+          result.removed = true;
+        } catch (_) {}
+      }
+    }
+    result.message = summarizeOutput(result.logs) || summarizeOutput(fallbackText) || "The server process exited before it finished starting.";
+    return result;
+  };
+}
+
+// One watchdog tick for one server. Pure: returns the updated details plus
+// what to do. A start that never reached "true" is counted through
+// `startFailure` (mc.getLastStartFailure), which the old true->false check
+// missed. After MAX_RETRIES consecutive failures it stops for good
+// (shouldBeRunning=false) instead of resetting itself and looping.
+const MAX_RETRIES = 3;
+const RETRY_DELAY_MS = 5 * 60 * 1000;
+
+function watchdogStep(previous, input) {
+  const { currentState, previousState, startFailure, now } = input;
+  const d = Object.assign(
+    { shouldBeRunning: currentState === "true", lastState: currentState, failureCount: 0, lastFailure: null, lastSuccess: null },
+    previous || {}
+  );
+  let action = "none";
+
+  if (currentState === "true") {
+    d.failureCount = 0;
+    d.lastSuccess = now;
+    d.shouldBeRunning = true;
+    delete d.gaveUp;
+    delete d.lastStartFailure;
+  } else if (currentState === "false" && previousState === "true") {
+    d.failureCount++;
+    d.lastFailure = now;
+  } else if (startFailure && startFailure.at > (d.lastCountedStartFailure || 0)) {
+    d.failureCount++;
+    d.lastFailure = startFailure.at;
+    d.lastCountedStartFailure = startFailure.at;
+  }
+  if (startFailure && currentState !== "true") d.lastStartFailure = startFailure;
+
+  if (d.shouldBeRunning && currentState === "false") {
+    if (d.failureCount >= MAX_RETRIES) {
+      d.shouldBeRunning = false;
+      d.gaveUp = now;
+      action = "giveUp";
+    } else if (now - (d.lastFailure || 0) > RETRY_DELAY_MS) {
+      action = "restart";
+    }
+  }
+  d.lastState = currentState;
+  return { details: d, action };
+}
+
+module.exports = {
+  validateStartupFlags,
+  takeContainerId,
+  summarizeOutput,
+  createStartFailureCapture,
+  watchdogStep,
+  MAX_RETRIES,
+};

@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router({ mergeParams: true }); 
 const files = require("../../scripts/files.js");
 const f = require("../../scripts/mc.js");
+const startFailure = require("../../scripts/startFailure.js");
 const path = require("path");
 const utils = require("../../scripts/utils.js");
 const multer = require("multer");
@@ -249,6 +250,17 @@ router.post(`/setStartupFlags`, function (req, res) {
         return res.status(400).json({
           msg: "Invalid startup flags: only letters, numbers, and the punctuation used in JVM flags (- . : = , / @ _) are allowed.",
         });
+      }
+      // The charset check above keeps the shell safe; this one keeps Java
+      // from refusing to start (ticket #617 saved "-XmX4G" and the server
+      // never booted again) and caps -Xmx at the memory the plan provides.
+      if (startupFlags.trim()) {
+        const check = startFailure.validateStartupFlags(startupFlags, {
+          maxRamGB: f.allocatedRamGB(server),
+        });
+        if (!check.ok) {
+          return res.status(400).json({ msg: "Invalid startup flags: " + check.msg });
+        }
       }
       server.startupFlags = startupFlags;
       writeJSON("servers/" + req.params.id + "/server.json", server);

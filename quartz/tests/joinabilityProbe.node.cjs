@@ -584,7 +584,7 @@ test('checkServer and survey agree for managed, manual and configured Geyser', (
   const source = fs.readFileSync(path.join(__dirname,'../scripts/mc.js'),'utf8');
   const body = source.slice(source.indexOf('function checkServer(id)'), source.indexOf('function readBedrockPort', source.indexOf('function checkServer(id)')));
   const metadata = {software:'paper',specialPlugins:[],specialDatapacks:[]};
-  const sandbox = { fs, manualBridge:bridge, states:{'8':'false'}, console, readJSON:()=>JSON.parse(JSON.stringify(metadata)), readBedrockPort:()=>null };
+  const sandbox = { fs, manualBridge:bridge, states:{'8':'false'}, console, readJSON:()=>JSON.parse(JSON.stringify(metadata)), readBedrockPort:()=>null, getLastStartFailure:()=>null };
   vm.runInNewContext(body, sandbox);
   write('servers/8/server.json',JSON.stringify(metadata)); fs.mkdirSync('servers/8/plugins',{recursive:true});
   for (const scenario of ['missing','managed','manual','configured']) {

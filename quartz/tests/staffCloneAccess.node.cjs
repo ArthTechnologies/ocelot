@@ -49,7 +49,7 @@ function fixture(fn) {
     const utils=load('scripts/utils.js');
     const runs=[], inputs=[]; let state='false';
     const mc={ getState:()=>state, checkServer:id=>({state,software:'fabric'}),
-      run:(...args)=>runs.push(args),stop:(...args)=>{runs.push(args);state='false';},
+      run:(...args)=>runs.push(args),resetWatchdogFailures:()=>{},stop:(...args)=>{runs.push(args);state='false';},
       readTerminal:()=> 'CLONE-CONSOLE', writeTerminal:(id,cmd)=>inputs.push([id,cmd]),getTerminalTail:()=> 'CLONE-CONSOLE' };
     const files={readFilesRecursiveAsync:async()=>['example.properties:servers/51000/config/example.properties:11']};
     const access=createCloneAccess(utils,mc);

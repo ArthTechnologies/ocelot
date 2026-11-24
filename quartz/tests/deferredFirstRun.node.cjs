@@ -123,7 +123,8 @@ test('a never-started server gets no auto-restart record and is not restarted', 
       writeJSON: (p, d) => { db = JSON.parse(JSON.stringify(d)); },
       fs, console: quiet, Date: { now: () => now }, isIsolatedSlot: () => false,
       setTimeout: (cb, ms) => timers.push({ at: now + ms, cb }),
-      f: { getState: () => 'false', run: (id) => runs.push(String(id)) },
+      f: { getState: () => 'false', getLastStartFailure: () => null, run: (id) => runs.push(String(id)) },
+      startFailure: require('../scripts/startFailure.js'),
     };
     vm.runInNewContext(`${fn}\nthis.tick = getServerStates;`, sandbox);
     for (let i = 0; i < 6; i++) { sandbox.tick(); now += 180000; for (const t of timers.splice(0)) t.cb(); }
