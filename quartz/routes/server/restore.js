@@ -8,6 +8,7 @@ const writeJSON = require("../../scripts/utils.js").writeJSON;
 const stripeKey = config.stripeKey;
 const stripe = require("stripe")(stripeKey);
 const mode = config.mode;
+const entitlementLock = require("../../scripts/entitlementLock.js");
 
 function getDirectorySize(dirPath) {
   let size = 0;
@@ -1415,6 +1416,7 @@ async function runRestore(job, email, account, rawId, restoreWorld) {
     );
   } finally {
     if (job.reservedSlot) pendingSlots.delete(job.reservedSlot);
+    if (job.releaseEntitlement) job.releaseEntitlement();
     if (job.status === "running") {
       // Nothing above set a terminal status — never leave a job polling forever.
       failJob(job, null, "The restore ended unexpectedly. Please contact support.");
@@ -1467,13 +1469,17 @@ router.post("/:id", function (req, res) {
   }
   // Check before starting the asynchronous job: simultaneous restores in the
   // same billing group must not both consume the same remaining entitlement.
-  const groupAccounts = new Set(members.map(m => m.file.replace(/\.json$/, "")));
+  const groupAccounts = new Set(members.map(m => m.name));
   if ([...restoreJobs.values()].some(job => job.status === "running" && groupAccounts.has(job.account))) {
     return res.status(409).json({ msg: "Another server on this account is being restored. Please wait for it to finish." });
   }
   // A finished job is history, not a result to hand back: a server can expire
   // again, and a failed attempt is meant to be retried. Replaying the old job
   // here reported success for a restore that never ran.
+  const releaseEntitlement = entitlementLock.acquire(auth.email, auth.account);
+  if (!releaseEntitlement) {
+    return res.status(409).json({ msg: "Another server operation is in progress. Please try again." });
+  }
   restoreJobs.delete(rawId);
 
   // restoreWorld defaults to true: the safe reading of a missing field is
@@ -1481,6 +1487,7 @@ router.post("/:id", function (req, res) {
   const restoreWorld = req.body && req.body.restoreWorld === false ? false : true;
 
   const job = createJob(rawId, auth.email);
+  job.releaseEntitlement = releaseEntitlement;
   restoreJobs.set(rawId, job);
   res.status(202).json(publicJob(job));
 

@@ -20,6 +20,17 @@ function decide(stage, c) {
       for (let i in c.account.servers) if (c.account.servers[i] != undefined && c.exists(`servers/${c.account.servers[i]}/server.json`)) full++;
       return { full };
     }
+    case 'groupFullCount': {
+      const accountIds = c.members.map(member => member.accountId).filter(Boolean);
+      const live = new Set();
+      for (const member of c.members) for (const entry of member.servers || []) {
+        const id = String(entry);
+        if (!/^\d+$/.test(id) || !c.exists(`servers/${id}/server.json`)) continue;
+        const server = c.read(`servers/${id}/server.json`);
+        if (accountIds.includes(server.accountId) || c.allowed(server).some(value => accountIds.includes(value))) live.add(id);
+      }
+      return { full: live.size };
+    }
     case 'nodeCount': {
       let count = 0;
       // Preserve the route's index-based count, including sparse folder names.

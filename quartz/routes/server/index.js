@@ -32,6 +32,8 @@ const checkSubscriptions = require("../../scripts/utils.js").checkSubscriptions;
 
 const { detectJavaVersion } = require("../../scripts/serverJavaVersion.js");
 const creationDecision = require("../../scripts/serverCreationDecision.js");
+const entitlementLock = require("../../scripts/entitlementLock.js");
+const accountLinking = require("../../scripts/accountLinking.js");
 const stripeSubscriptions = require("../../scripts/stripeSubscriptions.js");
 
 // Creating a server only prepares it; it is not booted. The choices made on the
@@ -169,6 +171,9 @@ router.get(`/claim/:id`, function (req, res) {
     return res.status(401).json({ msg: `Invalid credentials.` });
   }
   if ((token === account.token && account != undefined) || mode === "solo") {
+    const release = entitlementLock.acquire(email, account);
+    if (!release) return res.status(409).json({ msg: "Another server operation is in progress. Please try again." });
+    entitlementLock.holdResponse(res, release);
     if (id < idOffset + parseInt(config.maxServers)) {
       console.log(account.servers + " servers");
       let hasPayedForServer = false;
@@ -897,6 +902,9 @@ router.post(`/new/:id`, function (req, res) {
     console.log("account", account);
     const authDecision = creationDecision.decide('auth', { token, account, mode });
     if (authDecision.outcome === 'continue') {
+      const release = entitlementLock.acquire(email, account);
+      if (!release) return res.status(409).json({ success: false, msg: "Another server operation is in progress. Please try again." });
+      entitlementLock.holdResponse(res, release);
       const slotDecision = creationDecision.decide('slot', { id, exists: fs.existsSync("servers/" + id + "/server.json") });
       if (slotDecision.outcome === 'continue') {
         console.log(id);
@@ -906,6 +914,15 @@ router.post(`/new/:id`, function (req, res) {
           console.log("debug: " + email + req.headers.username);
           if (account.servers == undefined) account.servers = [];
           let fullServers = creationDecision.decide('fullCount', { account, exists: fs.existsSync }).full;
+          if (mode === "provider") {
+            // Restoration counts live servers across linked logins. Use the same
+            // group when creation checks remaining subscription capacity.
+            const members = accountLinking.getLinkedAccountFiles(email, account)
+              .map(file => readJSON(`accounts/${file}`));
+            fullServers = creationDecision.decide('groupFullCount', {
+              members, exists: fs.existsSync, read: readJSON, allowed: accountLinking.parseAllowedAccounts,
+            }).full;
+          }
           //add cors header
           res.header("Access-Control-Allow-Origin", "*");
 
@@ -918,7 +935,9 @@ router.post(`/new/:id`, function (req, res) {
 
           let cid = "";
           console.log("debug: " + email + req.headers.username + em);
-          const capacityDecision = creationDecision.decide('capacity', { mode, account, max: config.maxServers, count: datajson.numServers });
+          const capacityAccount = mode === "provider" && fullServers >= (parseInt(account.freeServers) || 0)
+            ? { ...account, freeServers: 0 } : account;
+          const capacityDecision = creationDecision.decide('capacity', { mode, account: capacityAccount, max: config.maxServers, count: datajson.numServers });
           if (capacityDecision.outcome === 'free') {
             console.log("debug");
             if (creationDecision.decide('inputs', { branch: 'free', username: em, body: req.body }).writeServer) {

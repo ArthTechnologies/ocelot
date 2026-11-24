@@ -92,7 +92,7 @@ test('survey matches the real creation route across its blocker branches', fixtu
   assert.ok(start>=0 && end>start);
   let handler;
   const sandbox={router:{post:(_path,fn)=>{handler=fn;}},fs,mode:'provider',config,stripe,
-    creationDecision:require('../scripts/serverCreationDecision'),stripeSubscriptions:require('../scripts/stripeSubscriptions'),console:{log(){}},
+    creationDecision:require('../scripts/serverCreationDecision'),stripeSubscriptions:require('../scripts/stripeSubscriptions'),entitlementLock:require('../scripts/entitlementLock'),accountLinking:{getLinkedAccountFiles:name=>[name+'.json'],parseAllowedAccounts:s=>String(s.allowedAccounts||'').split(',')},console:{log(){}},
     readJSON:file=>{try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {};}},
     writeJSON:(file,data)=>fs.writeFileSync(file,JSON.stringify(data)),
     schedules:{createTask(){}},security:{refreshKeys(){}},ftp:{startFtpServer(){}},deferFirstRun(){} };

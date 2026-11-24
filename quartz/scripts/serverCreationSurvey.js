@@ -107,11 +107,16 @@ async function survey({ id, accountName, config, stripe, inputs }) {
   let folders, count, full;
   try {
     for (const value of account.servers) if (!/^\d{1,9}(?::freed)?$/.test(String(value))) throw new Error('Invalid server entry');
-    full = decide('fullCount', { account, exists }).full;
+    full = config.mode === 'provider'
+      ? decide('groupFullCount', { members: linked.map(x => x.data), exists, read: readJson,
+          allowed: s => typeof s.allowedAccounts === 'string' ? s.allowedAccounts.split(',').filter(Boolean) : [] }).full
+      : decide('fullCount', { account, exists }).full;
     folders = fs.readdirSync('servers');
     count = decide('nodeCount', { folders, exists }).count;
   } catch (_) { result.creation = { outcome: 'unknown', message: 'Capacity or account slot evidence unavailable.' }; return result; }
-  const capacityDecision = decide('capacity', { mode: config.mode, account, max: config.maxServers, count });
+  const capacityAccount = config.mode === 'provider' && full >= (parseInt(account.freeServers) || 0)
+    ? { ...account, freeServers: 0 } : account;
+  const capacityDecision = decide('capacity', { mode: config.mode, account: capacityAccount, max: config.maxServers, count });
   const branch = capacityDecision.outcome;
   const beforeStripe = JSON.stringify({ account, target: server, folders: folders.slice().sort(), count, full });
   if (branch === 'blocked') { result.creation = creationResult(capacityDecision); return result; }
@@ -137,7 +142,10 @@ async function survey({ id, accountName, config, stripe, inputs }) {
   const afterFolders = fs.readdirSync('servers');
   for (const value of afterAccount.servers || []) if (!/^\d{1,9}(?::freed)?$/.test(String(value))) throw new Error('Account changed during survey.');
   const afterCount = decide('nodeCount', { folders: afterFolders, exists }).count;
-  const afterFull = decide('fullCount', { account: afterAccount, exists }).full;
+  const afterFull = config.mode === 'provider'
+    ? decide('groupFullCount', { members: linked.map(x => readJson(path.join('accounts', x.file))), exists, read: readJson,
+        allowed: s => typeof s.allowedAccounts === 'string' ? s.allowedAccounts.split(',').filter(Boolean) : [] }).full
+    : decide('fullCount', { account: afterAccount, exists }).full;
   if (beforeStripe !== JSON.stringify({ account: afterAccount, target: readJson(targetPath, true), folders: afterFolders.slice().sort(), count: afterCount, full: afterFull })) {
     result.created = null; result.info = { code: 'unknown', listed: null, billing: null }; result.directAccess = null;
     result.creation = { outcome: 'unknown', message: 'Evidence changed during the survey; retry.' }; return result;
