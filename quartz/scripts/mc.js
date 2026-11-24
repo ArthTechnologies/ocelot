@@ -198,6 +198,7 @@ function getLastExitInfo(id) {
 // counts these as failures and persists them in data.json's
 // serverStateDetails, and checkServer() hands them to the panel banner.
 const lastStartFailure = {};
+const latestLaunchTokens = new Map();
 function getLastStartFailure(id) {
   return lastStartFailure[id] || null;
 }
@@ -214,11 +215,11 @@ const captureLaunchExit = startFailure.createStartFailureCapture({
 // so the container's own output and exit code are read back and shown. The
 // exited container is then removed: nothing else ever did, and a server stuck
 // in a restart loop left thousands of them behind.
-function handleLaunchExit(id, containerId, wasStarting, code) {
+function handleLaunchExit(id, containerId, wasStarting, code, token) {
   if (!containerId && !wasStarting) return;
   const fallback = String(terminalOutput[id] || "").slice(-4000);
   captureLaunchExit(containerId, fallback).then((result) => {
-    if (!wasStarting) return;
+    if (!wasStarting || latestLaunchTokens.get(String(id)) !== token) return;
     const exitCode = result.exitCode !== null ? result.exitCode : code;
     recordStartFailure(id, exitCode, result.message);
     console.log("Server " + id + " failed to start (exit code " + exitCode + ")");
@@ -328,8 +329,14 @@ function checkServer(id) {
     state: states[id],
     bedrockPort: readBedrockPort(id, server),
     // Only while stopped: the panel shows it as "Your server failed to start".
-    lastStartFailure: states[id] === "false" ? getLastStartFailure(id) || persistedStartFailure(id) : null,
+    lastStartFailure: states[id] === "false" ? displayedStartFailure(id) : null,
   };
+}
+function displayedStartFailure(id) {
+  const current = getLastStartFailure(id);
+  const persisted = persistedStartFailure(id);
+  if (!current) return persisted;
+  return Object.assign({}, current, persisted && persisted.gaveUp ? { gaveUp: persisted.gaveUp } : {});
 }
 // After a Quartz restart the in-memory record is gone; the watchdog keeps a
 // copy (with gaveUp) in data.json so the banner survives it.
@@ -342,9 +349,13 @@ function persistedStartFailure(id) {
 // watchdog waits for after giving up: start counting failures from zero again.
 function resetWatchdogFailures(id) {
   const data = readJSON("assets/data.json");
-  const details = data.serverStateDetails && data.serverStateDetails[id];
-  if (!details || (!details.failureCount && !details.gaveUp)) return;
+  if (!data.serverStateDetails) data.serverStateDetails = {};
+  const details = data.serverStateDetails[id] || (data.serverStateDetails[id] = {});
   details.failureCount = 0;
+  details.shouldBeRunning = true;
+  // Do not count the previous attempt again on the next watchdog tick.
+  const prior = getLastStartFailure(id) || details.lastStartFailure;
+  if (prior && prior.at) details.lastCountedStartFailure = prior.at;
   delete details.gaveUp;
   writeJSON("assets/data.json", data);
 }
@@ -500,6 +511,7 @@ function run(
 ) {
   if (getState(id) !== "false") return;
   const runtimeToken = trackServerRun(id);
+  latestLaunchTokens.set(String(id), runtimeToken);
   try {
     const { exec, execSync, spawn } = require("child_process");
     //this looks for servers running on the same port that may obstruct startup
@@ -1422,6 +1434,13 @@ function run(
           let timestamp = new Date().toLocaleTimeString();
           console.log(timestamp + " :t starting server " + id + " with:\n" + execLine);
           let containerId = null;
+          let wentOnline = false;
+          let exitWasStarting = false;
+          let exitCode = null;
+          const stderrReader = startFailure.createContainerOutputReader(
+            value => { containerId = value; },
+            text => { if (terminalOutput[id].length < 100 * 1024 * 1024) terminalOutput[id] += "\n" + text; }
+          );
           ls = spawn(
             attachLaunch(execLine),
             { cwd: cwd, stdio: ["pipe", "pipe", "pipe"], shell: true },
@@ -1451,6 +1470,7 @@ function run(
             ) {
               //replace states[id] with true
               states[id] = "true";
+              wentOnline = true;
               delete lastStartFailure[id];
             } else if (
               terminalOutput[id].includes(
@@ -1465,13 +1485,7 @@ function run(
             }
           });
           ls.stderr.on("data", data => {
-  const taken = startFailure.takeContainerId(data.toString("utf8"));
-  if (taken.id) containerId = taken.id;
-  const text = taken.text;
-  // Prevent stderr from growing unbounded (100MB limit)
-  if (terminalOutput[id].length < 100 * 1024 * 1024) {
-    terminalOutput[id]+= "\n" + text;
-  }
+  stderrReader.write(data);
 
     if (terminalOutput[id].includes("to the Docker daemon")) {
       terminalOutput[id] = "[Crash]: Docker is not properly setup. Contact an admin.";
@@ -1498,9 +1512,14 @@ function run(
           eventEmitter.on("writeCmd:" + id, function () {
             ls.stdin.write(terminalInput + "\n");
           });
+          ls.on("close", () => {
+            stderrReader.end();
+            handleLaunchExit(id, containerId, exitWasStarting, exitCode, runtimeToken);
+          });
           ls.on("exit", (code, signal) => {
             finishServerRun(id, runtimeToken);
-            handleLaunchExit(id, containerId, states[id] === "starting", code);
+            exitWasStarting = !wentOnline && (states[id] === "starting" || (states[id] === "false" && code !== 0));
+            exitCode = code;
             states[id] = "false";
             lastExitInfo[id] = { code, signal, at: Date.now() };
             console.log("setting status of " + id + " to false on line #7");
@@ -1519,6 +1538,13 @@ function run(
       let timestamp = new Date().toLocaleTimeString();
       console.log(timestamp + " :t starting server " + id + " with:\n" + prefix + " " + args);
       let containerId = null;
+      let wentOnline = false;
+      let exitWasStarting = false;
+      let exitCode = null;
+      const stderrReader = startFailure.createContainerOutputReader(
+        value => { containerId = value; },
+        text => { if (terminalOutput[id].length < 100 * 1024 * 1024) terminalOutput[id] += "\n" + text; }
+      );
       ls = spawn(
         attachLaunch(prefix + " " + args),
         { cwd: folder, stdio: ["pipe", "pipe", "pipe"], shell: true },
@@ -1543,6 +1569,7 @@ function run(
         if ((readinessText.includes("Done (") || terminalOutput[id].includes("Done (")) && states[id] != "stopping") {
           //replace states[id] with true
           states[id] = "true";
+          wentOnline = true;
           delete lastStartFailure[id];
         } else if (
           terminalOutput[id].includes("Failed to start the minecraft server")
@@ -1555,13 +1582,7 @@ function run(
         }
       });
 ls.stderr.on("data", data => {
-  const taken = startFailure.takeContainerId(data.toString("utf8"));
-  if (taken.id) containerId = taken.id;
-  const text = taken.text;
-  // Prevent stderr from growing unbounded (100MB limit)
-  if (terminalOutput[id].length < 100 * 1024 * 1024) {
-    terminalOutput[id] += "\n" + text;
-  }
+  stderrReader.write(data);
     if (terminalOutput[id].includes("to the Docker daemon")) {
       terminalOutput[id] = "[Crash]: Docker is not properly setup. Contact an admin.";
       states[id] = "false";
@@ -1583,10 +1604,15 @@ ls.stderr.on("data", data => {
       eventEmitter.on("writeCmd:" + id, function () {
         ls.stdin.write(terminalInput + "\n");
       });
+      ls.on("close", () => {
+        stderrReader.end();
+        handleLaunchExit(id, containerId, exitWasStarting, exitCode, runtimeToken);
+      });
       ls.on("exit", (code, signal) => {
         finishServerRun(id, runtimeToken);
                   // terminalOutput[id] already up to date via stdout append
-        handleLaunchExit(id, containerId, states[id] === "starting", code);
+        exitWasStarting = !wentOnline && (states[id] === "starting" || (states[id] === "false" && code !== 0));
+        exitCode = code;
         states[id] = "false";
         lastExitInfo[id] = { code, signal, at: Date.now() };
         console.log("Server " + id + " stopped (exit code " + code + ")");

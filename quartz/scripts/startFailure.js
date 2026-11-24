@@ -93,6 +93,32 @@ function takeContainerId(text) {
   return { id: match[1], text: text.replace(CONTAINER_MARKER, "") };
 }
 
+// stderr is a byte stream: Docker's marker can be split across data events.
+function createContainerOutputReader(onId, onText) {
+  const { StringDecoder } = require("string_decoder");
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  function drain(final) {
+    let newline;
+    while ((newline = pending.indexOf("\n")) !== -1) {
+      const line = pending.slice(0, newline + 1);
+      pending = pending.slice(newline + 1);
+      const parsed = takeContainerId(line);
+      if (parsed.id) onId(parsed.id);
+      if (parsed.text) onText(parsed.text);
+    }
+    // Bound memory for diagnostics that have no newline.
+    if (final || pending.length > 8192) {
+      if (pending) onText(pending);
+      pending = "";
+    }
+  }
+  return {
+    write(chunk) { pending += decoder.write(chunk); drain(false); },
+    end() { pending += decoder.end(); drain(true); },
+  };
+}
+
 // The line customers most need: the JVM's own complaint if there is one,
 // otherwise the last thing the process printed.
 function summarizeOutput(text) {
@@ -165,6 +191,8 @@ function watchdogStep(previous, input) {
   } else if (currentState === "false" && previousState === "true") {
     d.failureCount++;
     d.lastFailure = now;
+    // The same failed boot may have happened entirely between ticks.
+    if (startFailure) d.lastCountedStartFailure = startFailure.at;
   } else if (startFailure && startFailure.at > (d.lastCountedStartFailure || 0)) {
     d.failureCount++;
     d.lastFailure = startFailure.at;
@@ -188,6 +216,7 @@ function watchdogStep(previous, input) {
 module.exports = {
   validateStartupFlags,
   takeContainerId,
+  createContainerOutputReader,
   summarizeOutput,
   createStartFailureCapture,
   watchdogStep,

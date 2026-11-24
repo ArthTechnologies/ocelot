@@ -134,3 +134,86 @@ test('watchdog does not count the same start failure twice', () => {
   ({ details } = sf.watchdogStep(details, { currentState: 'false', previousState: 'false', startFailure: failure, now: now + 180000 }));
   assert.equal(details.failureCount, 1);
 });
+
+test('container marker survives split UTF-8 stderr chunks and is never displayed', () => {
+  const id = 'a'.repeat(64), seen = [], output = [];
+  const reader = sf.createContainerOutputReader(value => seen.push(value), value => output.push(value));
+  const bytes = Buffer.from(`[quartz-container] ${id}\nÉchec: invalid flag\n`);
+  for (const byte of bytes) reader.write(Buffer.from([byte]));
+  reader.end();
+  assert.deepEqual(seen, [id]);
+  assert.equal(output.join(''), 'Échec: invalid flag\n');
+});
+
+test('manual start after give-up resets the production watchdog state and allows retries', () => {
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+  const src = fs.readFileSync(path.join(__dirname, '../scripts/mc.js'), 'utf8');
+  const from = src.indexOf('function resetWatchdogFailures('), to = src.indexOf('function readBedrockPort(', from);
+  const saved = {serverStateDetails:{'7':{shouldBeRunning:false,failureCount:3,gaveUp:10,lastCountedStartFailure:100}}};
+  const oldFailure = {at:100, message:'bad flags'};
+  const context = {readJSON:()=>saved,writeJSON:(_p,data)=>Object.assign(saved,data),getLastStartFailure:()=>oldFailure};
+  vm.runInNewContext(src.slice(from,to)+'\nthis.reset=resetWatchdogFailures;',context);
+  context.reset('7');
+  assert.equal(saved.serverStateDetails['7'].shouldBeRunning,true);
+  assert.equal(saved.serverStateDetails['7'].failureCount,0);
+  assert.equal(saved.serverStateDetails['7'].gaveUp,undefined);
+  let step=sf.watchdogStep(saved.serverStateDetails['7'],{currentState:'false',previousState:'false',startFailure:{at:200},now:200});
+  assert.equal(step.details.failureCount,1);
+  step=sf.watchdogStep(step.details,{currentState:'false',previousState:'false',startFailure:{at:200},now:200+6*60*1000});
+  assert.equal(step.action,'restart');
+});
+
+test('both launch handlers capture a split marker delivered after exit', () => {
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+  const src=fs.readFileSync(path.join(__dirname,'../scripts/mc.js'),'utf8');
+  const stderrPositions=[...src.matchAll(/ls\.stderr\.on\("data"/g)].map(m=>m.index);
+  const closePositions=[...src.matchAll(/ls\.on\("close"/g)].map(m=>m.index);
+  assert.equal(stderrPositions.length,2);assert.equal(closePositions.length,2);
+  for(let i=0;i<2;i++) {
+    const callbacks={}, captured=[], output=[]; const id='a'.repeat(64);
+    const context={id:'7',containerId:null,exitWasStarting:true,exitCode:1,runtimeToken:{},
+      terminalOutput:{7:''},states:{7:'false'},console:{log(){}},
+      ls:{stderr:{on:(event,fn)=>callbacks['stderr:'+event]=fn},on:(event,fn)=>callbacks[event]=fn},
+      handleLaunchExit:(...args)=>captured.push(args)};
+    context.stderrReader=sf.createContainerOutputReader(value=>context.containerId=value,text=>output.push(text));
+    const stderrEnd=src.indexOf('let count2 = 0;',stderrPositions[i]);
+    const closeEnd=src.indexOf('ls.on("exit"',closePositions[i]);
+    vm.runInNewContext(src.slice(stderrPositions[i],stderrEnd)+src.slice(closePositions[i],closeEnd),context);
+    const marker=Buffer.from(`[quartz-container] ${id}\n`);
+    callbacks['stderr:data'](marker.subarray(0,15));callbacks['stderr:data'](marker.subarray(15));
+    assert.equal(captured.length,0);callbacks.close();
+    assert.equal(captured.length,1);assert.equal(captured[0][1],id);assert.equal(captured[0][2],true);
+    assert.equal(output.join(''),'');
+  }
+});
+
+test('a failed start after an online tick is counted only once', () => {
+  const failure={at:200,message:'failed'};
+  let step=sf.watchdogStep({shouldBeRunning:true,failureCount:0},{currentState:'false',previousState:'true',startFailure:failure,now:300});
+  step=sf.watchdogStep(step.details,{currentState:'false',previousState:'false',startFailure:failure,now:400});
+  assert.equal(step.details.failureCount,1);
+});
+
+test('late Docker diagnostics cannot overwrite a newer launch failure', async () => {
+  const fs=require('node:fs'), path=require('node:path'), vm=require('node:vm');
+  const src=fs.readFileSync(path.join(__dirname,'../scripts/mc.js'),'utf8');
+  const from=src.indexOf('function handleLaunchExit('),to=src.indexOf('// Polls a server',from);
+  const oldToken={}, newToken={}; let finishCapture, recorded=0;
+  const context={terminalOutput:{7:'old'},states:{7:'false'},latestLaunchTokens:new Map([['7',newToken]]),
+    captureLaunchExit:()=>new Promise(resolve=>{finishCapture=resolve;}),recordStartFailure(){recorded++;},console};
+  vm.runInNewContext(src.slice(from,to)+'\nthis.handle=handleLaunchExit;',context);
+  context.handle(7,'a'.repeat(64),true,1,oldToken);
+  finishCapture({exitCode:1,message:'old error',logs:'old error'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(recorded,0);assert.equal(context.terminalOutput[7],'old');
+});
+
+test('failure banner keeps the watchdog give-up status with an in-memory failure', () => {
+  const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+  const src=fs.readFileSync(path.join(__dirname,'../scripts/mc.js'),'utf8');
+  const from=src.indexOf('function displayedStartFailure('),to=src.indexOf('// A customer pressing Start',from);
+  const failure={at:200,message:'Invalid flag'};
+  const context={getLastStartFailure:()=>failure,readJSON:()=>({serverStateDetails:{7:{lastStartFailure:failure,gaveUp:300}}})};
+  vm.runInNewContext(src.slice(from,to)+'\nthis.displayed=displayedStartFailure;',context);
+  assert.equal(context.displayed('7').gaveUp,300);assert.equal(context.displayed('7').message,'Invalid flag');
+});
