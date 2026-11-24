@@ -1,4 +1,5 @@
 const { decide } = require('./serverCreationDecision.js');
+const stripeSubscriptions = require('./stripeSubscriptions.js');
 const fs = require('fs');
 const path = require('path');
 function isAllowed(server, id) { return !!id && typeof server.allowedAccounts === 'string' && server.allowedAccounts.split(',').includes(id); }
@@ -9,9 +10,6 @@ function readJson(file, optional = false) {
 function exists(file) {
   try { fs.statSync(file); return true; }
   catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; throw error; }
-}
-function listStripe(resource, params) {
-  return new Promise((resolve, reject) => resource.list(params, (err, result) => err ? reject(err) : resolve(result)));
 }
 // This observes the same inputs as the current customer routes, not the writes
 // they perform. It is a snapshot and cannot reserve a slot or guarantee a later request.
@@ -121,12 +119,12 @@ async function survey({ id, accountName, config, stripe, inputs }) {
   if (branch === 'stripe') {
     try {
       let customers, customerError;
-      try { customers = await listStripe(stripe.customers, { limit: 100, email: account.email }); } catch (error) { customerError = error; }
+      try { if (typeof account.email !== 'string' || !account.email.trim()) throw new Error('Billing identity is missing'); customers = { data: await stripeSubscriptions.listAll(stripe.customers, { email: account.email }) }; } catch (error) { customerError = error; }
       const customersDecision = decide('customers', { error: customerError, customers });
       if (customersDecision.outcome !== 'continue') stripeDecision = customersDecision;
       else {
         let subscriptions, subscriptionError;
-        try { subscriptions = await listStripe(stripe.subscriptions, { customer: customersDecision.customerId, limit: 100 }); } catch (error) { subscriptionError = error; }
+        try { subscriptions = { data: (await stripeSubscriptions.collect(stripe, [], customers.data.map(c => c.id))).subscriptions }; } catch (error) { subscriptionError = error; }
         const subscriptionDecision = decide('subscriptions', { error: subscriptionError, subscriptions, account, full });
         subs = subscriptionDecision.subs;
         if (subscriptionDecision.outcome !== 'continue') stripeDecision = subscriptionDecision;

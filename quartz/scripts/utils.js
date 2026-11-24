@@ -88,7 +88,9 @@ function sanitizePath(userInput) {
 // that as "we don't know" and leave the server alone, which is deliberately
 // different from a customer that exists with zero subscriptions (expired).
 async function fetchSubscriptionsForEmail(email) {
-  const customers = await stripe.customers.list({ limit: 100, email: email });
+  if (typeof email !== "string" || !email.trim()) throw new Error("Billing identity is missing");
+  const { listAll } = require("./stripeSubscriptions.js");
+  const customers = { data: await listAll(stripe.customers, { email }) };
   if (customers.data.length === 0) {
     console.log("No customer found for " + email);
     return null;
@@ -99,12 +101,8 @@ async function fetchSubscriptionsForEmail(email) {
   for (const customer of customers.data) {
     if (!customer.id) continue;
     console.log("Getting subscriptions for customer " + customer.id);
-    const list = await stripe.subscriptions.list({
-      customer: customer.id,
-      status: "all",
-      limit: 100,
-    });
-    for (const sub of list.data) {
+    const list = await listAll(stripe.subscriptions, { customer: customer.id, status: "all" });
+    for (const sub of list) {
       const price = sub.items?.data[0]?.price;
       subscriptions.push({
         status: sub.status,
@@ -123,17 +121,9 @@ async function fetchSubscriptionsForEmail(email) {
 
 // Live second opinion, asked immediately before anything destructive.
 async function hasActiveStripeSubscription(email) {
-  const customers = await stripe.customers.list({ email: email, limit: 1 });
-  if (customers.data.length === 0) return false;
-
-  const subscriptions = await stripe.subscriptions.list({
-    customer: customers.data[0].id,
-    status: "all",
-    limit: 100,
-  });
-  return subscriptions.data.some(
-    (s) => s.status === "active" || s.status === "trialing"
-  );
+  const { collect } = require("./stripeSubscriptions.js");
+  const result = await collect(stripe, [email]);
+  return result.subscriptions.some(s => s.status === "active" || s.status === "trialing");
 }
 
 // Billing email for an account: email logins carry it in the filename, OAuth

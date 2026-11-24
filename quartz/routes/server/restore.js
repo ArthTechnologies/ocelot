@@ -596,38 +596,10 @@ function liveServerIds(members, accountIds) {
 // files sharing a billing email usually resolve to the same Stripe customer,
 // and counting that customer twice would hand out a server they never paid for.
 async function fetchGroupSubscriptions(members) {
-  const subscriptions = new Map();
-  const customerIds = new Set();
-  const seenEmails = new Set();
-
-  for (const member of members) {
-    const email = member.data.email;
-    if (email && !seenEmails.has(String(email).toLowerCase())) {
-      seenEmails.add(String(email).toLowerCase());
-      try {
-        const customers = await stripe.customers.list({ email, limit: 100 });
-        for (const customer of customers.data) customerIds.add(customer.id);
-      } catch (e) {
-        console.error("Stripe customer lookup failed for " + email + ":", e.message);
-      }
-    }
-    if (member.data.stripeCustomerId) customerIds.add(member.data.stripeCustomerId);
-  }
-
-  for (const customerId of customerIds) {
-    try {
-      const list = await stripe.subscriptions.list({
-        customer: customerId,
-        status: "all",
-        limit: 100,
-      });
-      for (const sub of list.data) subscriptions.set(sub.id, sub);
-    } catch (e) {
-      console.error("Stripe subscription lookup failed for " + customerId + ":", e.message);
-    }
-  }
-
-  return Array.from(subscriptions.values());
+  const { collect } = require("../../scripts/stripeSubscriptions.js");
+  const result = await collect(stripe, members.map(m => m.data.email),
+    members.map(m => m.data.stripeCustomerId));
+  return result.subscriptions;
 }
 
 // Only "active" and "trialing" count. "past_due" looks tempting — the customer
@@ -811,19 +783,25 @@ async function buildRestorePlan(email, account, rawId) {
   let rawSubscriptions = [];
 
   if (mode === "provider") {
-    rawSubscriptions = await fetchGroupSubscriptions(members);
+    try {
+      rawSubscriptions = await fetchGroupSubscriptions(members);
+    } catch (error) {
+      console.error("Stripe subscription verification failed:", error.message);
+      blockers.push({ code: "subscription_unavailable", message: "We couldn't verify your subscription right now. Please try again." });
+      subscription.sufficient = false;
+    }
     const summary = summariseSubscriptions(rawSubscriptions);
     subscription = {
-      checked: true,
+      checked: !blockers.some(b => b.code === "subscription_unavailable"),
       active: summary.active,
       pastDue: summary.pastDue,
       freeServers,
       liveServers: live.size,
       required,
-      sufficient: summary.active + freeServers >= required,
+      sufficient: !blockers.some(b => b.code === "subscription_unavailable") && summary.active + freeServers >= required,
     };
 
-    if (!subscription.sufficient) {
+    if (!subscription.sufficient && !blockers.some(b => b.code === "subscription_unavailable")) {
       // freeServers can cover the shortfall on its own (a free-tier account
       // with no Stripe subscription at all), so "no active subscription"
       // is only the right message when there's also no free-slot allowance
@@ -1486,6 +1464,12 @@ router.post("/:id", function (req, res) {
   if (existing && existing.status === "running") {
     // A double-tapped button, or the page reopened mid-restore.
     return res.status(200).json({ ...publicJob(existing), alreadyRunning: true });
+  }
+  // Check before starting the asynchronous job: simultaneous restores in the
+  // same billing group must not both consume the same remaining entitlement.
+  const groupAccounts = new Set(members.map(m => m.file.replace(/\.json$/, "")));
+  if ([...restoreJobs.values()].some(job => job.status === "running" && groupAccounts.has(job.account))) {
+    return res.status(409).json({ msg: "Another server on this account is being restored. Please wait for it to finish." });
   }
   // A finished job is history, not a result to hand back: a server can expire
   // again, and a failed attempt is meant to be retried. Replaying the old job

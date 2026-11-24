@@ -76,7 +76,7 @@
     return plan?.blockers?.find((b) => b.code === code) ?? null;
   }
   $: subscriptionBlocker =
-    blocker("no_subscription") || blocker("payment_pending") || blocker("insufficient_subscriptions");
+    blocker("subscription_unavailable") || blocker("no_subscription") || blocker("payment_pending") || blocker("insufficient_subscriptions");
 
   type WorldCopy = {
     worldSize: string;
@@ -311,8 +311,8 @@
               ? ` Your final payment was on ${formatDate(lastPaymentDate)}.`
               : ""
           } Renew your plan to continue.`,
-      button: subscriptionLoading || planLoading || subscriptionDone ? null : "Renew subscription",
-      href: subscriptionLoading || planLoading || subscriptionDone ? null : "/billing",
+      button: subscriptionLoading || planLoading || subscriptionDone || blocker("subscription_unavailable") ? null : "Renew subscription",
+      href: subscriptionLoading || planLoading || subscriptionDone || blocker("subscription_unavailable") ? null : "/billing",
     },
     slotStep,
     worldStep,
@@ -321,6 +321,7 @@
   // Blockers the three steps above don't already explain in their own text.
   $: otherBlockers = (plan?.blockers ?? []).filter(
     (b) =>
+      b.code !== "subscription_unavailable" &&
       b.code !== "no_subscription" &&
       b.code !== "payment_pending" &&
       b.code !== "insufficient_subscriptions" &&

@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { decide } = require('../scripts/serverCreationDecision');
+const stripeSubscriptions = require('../scripts/stripeSubscriptions');
 const routeSource = fs.readFileSync(path.join(__dirname, '../routes/server/index.js'), 'utf8');
 const start = routeSource.indexOf('router.post(`/new/:id`'), end = routeSource.indexOf('router.delete(`/:id`', start);
 assert.ok(start >= 0 && end > start);
@@ -28,10 +29,10 @@ function run(source, scenario) {
       mkdirSync(dir) { events.push(['mkdir',dir]); },
     };
     const stripe={customers:{list(options,cb){ events.push(['customers',options.email]); setImmediate(()=>cb(scenario.customerError ? new Error('customer') : null,scenario.customers || {data:[]})); }},
-      subscriptions:{list(options,cb){ events.push(['subscriptions',options.customer]); setImmediate(()=>{ if(scenario.changeDuringStripe) records.set('servers/7/server.json',JSON.stringify({id:'7',accountId:'other'})); cb(scenario.subscriptionError ? new Error('subscription') : null,scenario.subscriptions || {data:[]}); }); }}};
+      subscriptions:{list(options,cb){ events.push(['subscriptions',options.customer]); setImmediate(()=>{ if(scenario.changeDuringStripe) records.set('servers/7/server.json',JSON.stringify({id:'7',accountId:'other'})); cb(scenario.subscriptionError ? new Error('subscription') : null,(scenario.byCustomer && scenario.byCustomer[options.customer]) || scenario.subscriptions || {data:[]}); }); }}};
     let handler;
     const context={router:{post:(_p,fn)=>handler=fn},fs:fakeFs,mode:scenario.mode || 'provider',config:{maxServers:scenario.max ?? 100},stripe,
-      creationSurvey:legacy,creationDecision:{decide}, console:{log(){},error(){}},
+      creationSurvey:legacy,creationDecision:{decide}, stripeSubscriptions, console:{log(){},error(){}},
       readJSON(file){events.push(['read',file]);try{return JSON.parse(records.get(file) || '{}');}catch{return {};}},
       writeJSON(file,data){events.push(['write',file,JSON.parse(JSON.stringify(data))]);records.set(file,JSON.stringify(data));},
       schedules:{createTask(...args){events.push(['schedule',...args]);}}, security:{refreshKeys(){events.push(['keys']);}},
@@ -53,10 +54,10 @@ const scenarios=[
   ['customer error',{customerError:true}],
   ['subscription error',{customers:{data:[{id:'customer'}]},subscriptionError:true}],
   ['no subscription',{customers:{data:[{id:'customer'}]},subscriptions:{data:[]}}],
-  ['paid slot including side effects',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{status:'active',plan:{product:'plan'}}]}}],
+  ['paid slot including side effects',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{id:'sub1',status:'active',plan:{product:'plan'}}]}}],
   ['literal undefined still follows route side effects',{free:1,body:{name:'undefined',software:'paper',version:'1'}}],
   ['missing body follows route error after prior writes',{free:1,body:'missing'}],
-  ['occupied after Stripe lookup is not rechecked',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{status:'active',plan:{product:'plan'}}]},changeDuringStripe:true}],
+  ['occupied after Stripe lookup is not rechecked',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{id:'sub1',status:'active',plan:{product:'plan'}}]},changeDuringStripe:true}],
   ['missing account server list errors before auth',{token:'bad',records:{'accounts/email:test.json':JSON.stringify({token:'good'})}}],
   ['substring ownership is preserved',{free:1,records:{'accounts/email:test.json':JSON.stringify({accountId:'owner',token:'good',servers:['70'],freeServers:1})}}],
   ['string server list follows old coercion',{free:1,records:{'accounts/email:test.json':JSON.stringify({accountId:'owner',token:'good',servers:'7',freeServers:1})}}],
@@ -92,7 +93,7 @@ test('creation chooses plan from eligible subscription and retains free slot cov
   assert.equal(result.outcome,'continue');assert.equal(result.subs,0);
 });
 test('real creation route blocks an incomplete subscription without creating files',async()=>{
- const result=await run(routeSource.slice(start,end),{customers:{data:[{id:'customer'}]},subscriptions:{data:[{status:'incomplete',plan:{product:'p'}}]}});
+ const result=await run(routeSource.slice(start,end),{customers:{data:[{id:'customer'}]},subscriptions:{data:[{id:'sub1',status:'incomplete',plan:{product:'p'}}]}});
  assert.equal(result.body.success,false);assert.match(result.body.msg,/another server/);
  assert.equal(result.events.some(e=>e[0]==='write' && e[1]==='servers/7/server.json'),false);
 });
@@ -101,11 +102,16 @@ test('claim route uses shared subscription status decision before reserving a sl
  const start=routeSource.indexOf('router.get(`/claim/:id`'),end=routeSource.indexOf('router.',start+12);assert.ok(start>=0&&end>start);
  async function claim(status){
   let handler, made=false;const account={token:'good',servers:[],freeServers:0,email:'a@example'};
-  const context={router:{get:(_p,fn)=>handler=fn},readJSON:()=>account,writeJSON(){},idOffset:0,config:{maxServers:100},mode:'provider',creationDecision:{decide},console:{log(){}},fs:{existsSync:()=>false,mkdirSync:()=>{made=true;}},stripe:{customers:{list:(_p,cb)=>cb(null,{data:[{id:'c'}]})},subscriptions:{list:(_p,cb)=>cb(null,{data:[{status,plan:{product:'p'}}]})}}};
+  const context={router:{get:(_p,fn)=>handler=fn},readJSON:()=>account,writeJSON(){},idOffset:0,config:{maxServers:100},mode:'provider',creationDecision:{decide},stripeSubscriptions,console:{log(){}},fs:{existsSync:()=>false,mkdirSync:()=>{made=true;}},stripe:{customers:{list:(_p,cb)=>cb(null,{data:[{id:'c'}]})},subscriptions:{list:(_p,cb)=>cb(null,{data:[{id:'sub1',status,plan:{product:'p'}}]})}}};
   vm.runInNewContext(routeSource.slice(start,end),context);
   const response=await new Promise(resolve=>handler({params:{id:'7'},headers:{username:'email:a',token:'good'}},{status(n){this.code=n;return this;},json(body){resolve({code:this.code,body});}}));
   return {...response,made};
  }
  const denied=await claim('incomplete');assert.equal(denied.code,400);assert.equal(denied.made,false);
  const allowed=await claim('active');assert.equal(allowed.code,200);assert.equal(allowed.made,true);
+});
+
+test('creation uses an active subscription on a second customer',async()=>{
+ const result=await run(routeSource.slice(start,end),{customers:{data:[{id:'first'},{id:'second'}]},byCustomer:{first:{data:[]},second:{data:[{id:'sub2',status:'active',plan:{product:'plan'}}]}}});
+ assert.equal(result.status,202); assert.ok(result.events.some(e=>e[0]==='write' && e[1]==='servers/7/server.json'));
 });

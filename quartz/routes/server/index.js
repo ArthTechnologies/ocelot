@@ -32,6 +32,7 @@ const checkSubscriptions = require("../../scripts/utils.js").checkSubscriptions;
 
 const { detectJavaVersion } = require("../../scripts/serverJavaVersion.js");
 const creationDecision = require("../../scripts/serverCreationDecision.js");
+const stripeSubscriptions = require("../../scripts/stripeSubscriptions.js");
 
 // Creating a server only prepares it; it is not booted. The choices made on the
 // create page are kept in server.json and mc.run() applies them as a brand-new
@@ -173,12 +174,13 @@ router.get(`/claim/:id`, function (req, res) {
       let hasPayedForServer = false;
       console.log("claiming server " + id);
       if (mode === "provider") {
-        stripe.customers.list(
-          {
-            limit: 100,
-            email: account.email,
-          },
-          function (err, customers) {
+        if (typeof account.email !== "string" || !account.email.trim()) {
+          return res.status(502).json({ msg: "Could not verify subscription. Please try again." });
+        }
+        stripeSubscriptions.listAll(stripe.customers, { email: account.email }).then(
+          data => onCustomers(null, { data }), error => onCustomers(error)
+        );
+        function onCustomers(err, customers) {
             if (err) {
               console.log("Error listing Stripe customers for " + account.email);
               console.log(err);
@@ -225,12 +227,10 @@ router.get(`/claim/:id`, function (req, res) {
                 return;
               }
 
-              stripe.subscriptions.list(
-                {
-                  customer: customers.data[0].id,
-                  limit: 100,
-                },
-                function (err, subscriptions) {
+              stripeSubscriptions.collect(stripe, [], customers.data.map(c => c.id)).then(
+                result => onSubscriptions(null, { data: result.subscriptions }), error => onSubscriptions(error)
+              );
+              function onSubscriptions(err, subscriptions) {
                   if (err) {
                     console.log("Error listing Stripe subscriptions for " + account.email);
                     console.log(err);
@@ -283,10 +283,8 @@ router.get(`/claim/:id`, function (req, res) {
                       .json({ msg: `You have not paid for this server.` });
                   }
                 }
-              );
             }
           }
-        );
       } else {
         if (!account.servers.includes(id)) {
           account.servers.push(id);
@@ -977,12 +975,13 @@ router.post(`/new/:id`, function (req, res) {
               .json(capacityDecision.body);
           } else {
             console.log("debug: " + email + req.headers.username + em);
-            stripe.customers.list(
-              {
-                limit: 100,
-                email: account.email,
-              },
-              function (err, customers) {
+            if (typeof account.email !== "string" || !account.email.trim()) {
+              return res.status(502).json({ success: false, msg: "Could not verify subscription. Please try again." });
+            }
+            stripeSubscriptions.listAll(stripe.customers, { email: account.email }).then(
+              data => onCustomers(null, { data }), error => onCustomers(error)
+            );
+            function onCustomers(err, customers) {
                 const customersDecision = creationDecision.decide('customers', { error: err, customers });
                 if (customersDecision.status === 502) {
                   console.log("Error listing Stripe customers for " + account.email);
@@ -995,12 +994,10 @@ router.post(`/new/:id`, function (req, res) {
                     cid = customersDecision.customerId;
 
                     //check the customer's subscriptions and return it
-                    stripe.subscriptions.list(
-                      {
-                        customer: cid,
-                        limit: 100,
-                      },
-                      function (err, subscriptions) {
+                    stripeSubscriptions.collect(stripe, [], customers.data.map(c => c.id)).then(
+                      result => onSubscriptions(null, { data: result.subscriptions }), error => onSubscriptions(error)
+                    );
+                    function onSubscriptions(err, subscriptions) {
                         const subscriptionsDecision = creationDecision.decide('subscriptions', {
                           error: err, subscriptions, account, full: fullServers,
                           beforePlan: () => console.log("plan object"), logPlan: plan => console.log(plan)
@@ -1094,7 +1091,6 @@ router.post(`/new/:id`, function (req, res) {
                           res.status(subscriptionsDecision.status).json(subscriptionsDecision.body);
                         }
                       }
-                    );
                   } else {
                     console.log("No customers found.");
 
@@ -1102,7 +1098,6 @@ router.post(`/new/:id`, function (req, res) {
                   }
                 }
               }
-            );
           }
         } else {
           res.status(ownershipDecision.status).json(ownershipDecision.body);

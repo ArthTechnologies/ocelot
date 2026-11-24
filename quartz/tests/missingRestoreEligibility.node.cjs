@@ -2,7 +2,7 @@ const {test}=require('node:test'),assert=require('node:assert/strict'),fs=requir
 const source=fs.readFileSync(path.join(__dirname,'../routes/server/restore.js'),'utf8');
 const from=source.indexOf('function resolveGroup('), to=source.indexOf('function publicPlan(',from);
 assert.ok(from>0 && to>from);
-async function scenario({kind='missing',status=null,free=0}={}) {
+async function scenario({kind='missing',status=null,free=0,offline=false}={}) {
  const old=process.cwd(),dir=fs.mkdtempSync(path.join(os.tmpdir(),'restore-elig-'));process.chdir(dir);
  try {
   for(const d of ['accounts','servers','trashbin'])fs.mkdirSync(d);
@@ -11,10 +11,10 @@ async function scenario({kind='missing',status=null,free=0}={}) {
   if(kind==='live'){fs.mkdirSync('servers/7');fs.writeFileSync('servers/7/server.json',JSON.stringify({id:'7',accountId:'owner'}));}
   if(kind==='incomplete'){fs.mkdirSync('trashbin/7-email:a');fs.writeFileSync('trashbin/7-email:a/world.dat','keep');}
   if(kind==='archive'){fs.mkdirSync('trashbin/7-email:a');fs.writeFileSync('trashbin/7-email:a/server.json',JSON.stringify({id:'7',accountId:'owner'}));}
-  const context={fs,mode:'provider',config:{idOffset:'0',maxServers:'100'},console,
+  const context={fs,require:()=>require('../scripts/stripeSubscriptions.js'),mode:'provider',config:{idOffset:'0',maxServers:'100'},console,
    accountLinking:{getLinkedAccountFiles:()=>['email:a.json'],parseAllowedAccounts:()=>[]},
    readJSON:p=>{try{return JSON.parse(fs.readFileSync(p,'utf8'));}catch{return {};}},writeJSON(){},
-   stripe:{customers:{list:async()=>({data:[{id:'c'}]})},subscriptions:{list:async()=>({data:status?[{id:'s',status}]:[]})}}};
+   stripe:{customers:{list:async()=>{if(offline) throw Error('offline'); return {data:[{id:'c'}]};}},subscriptions:{list:async()=>({data:status?[{id:'s',status}]:[]})}}};
   vm.createContext(context);vm.runInContext(source.slice(from,to)+'\nthis.build=buildRestorePlan;',context);
   const result = await context.build('email:a',account,'7');
   if(kind==='incomplete') assert.equal(fs.readFileSync('trashbin/7-email:a/world.dat','utf8'),'keep');
@@ -31,3 +31,18 @@ test('existing live and archived restores still require exactly one entitlement'
 });
 
 test('checking an incomplete archive preserves it and blocks restore',async()=>{const p=await scenario({kind:'incomplete',status:'active'});assert.equal(p.kind,'archive');assert.ok(p.blockers.some(b=>b.code==='archive_incomplete'));assert.equal(p.canRestore,false);});
+
+test('Stripe outages block restoration with a retry message rather than claiming no subscription',async()=>{const p=await scenario({offline:true,free:1});assert.equal(p.canRestore,false);assert.equal(p.blockers[0].code,'subscription_unavailable');assert.match(p.blockers[0].message,/try again/);});
+test('linked logins cannot restore two servers at the same time', () => {
+ const start=source.indexOf('router.post("/:id", function'),end=source.indexOf('router.get("/:id/progress"',start);
+ let handler, started=0;
+ const jobs=new Map([['8',{status:'running',account:'google:a'}]]);
+ const context={router:{post:(_path,fn)=>handler=fn},authenticate:()=>({email:'email:a',account:{}}),
+  resolveGroup:()=>[{file:'email:a.json'},{file:'google:a.json'}],groupClaimsId:()=>true,
+  restoreJobs:jobs,pruneJobs(){},publicJob:j=>j,createJob:(id,account)=>({serverId:id,account,status:'running'}),
+  runRestore(){started++;}};
+ vm.runInNewContext(source.slice(start,end),context);
+ const request=()=>{const res={status(n){this.code=n;return this;},json(body){this.body=body;return this;}};handler({params:{id:'7'},body:{}},res);return res;};
+ const blocked=request();assert.equal(blocked.code,409);assert.equal(started,0);
+ jobs.get('8').status='done';const allowed=request();assert.equal(allowed.code,202);assert.equal(started,1);
+});
