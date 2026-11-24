@@ -53,6 +53,7 @@
     Database,
     CogIcon,
     SettingsIcon,
+    AlertCircle,
   } from "lucide-svelte";
   import StorageLimit from "$lib/components/ui/StorageLimit.svelte";
   import Versions from "$lib/components/buttons/Versions.svelte";
@@ -87,6 +88,8 @@
   let rawDesc: string = "";
   let email: string = "";
   let state = "false";
+  // { at, exitCode, message, gaveUp? } while stopped after a failed start.
+  let lastStartFailure: { message: string; gaveUp?: number } | null = null;
 
   let secret = "";
   let geyser = false;
@@ -193,6 +196,7 @@
 
       //set state to response
       state = response.state;
+      lastStartFailure = response.lastStartFailure ?? null;
     });
   }
 
@@ -472,6 +476,20 @@
         {/if}
         <Updates />
       </div>
+      {#if state == "false" && lastStartFailure}
+        <div class="alert alert-error gap-3 mt-2 text-sm max-w-2xl">
+          <AlertCircle size={20} class="shrink-0" />
+          <div>
+            <p class="font-semibold">Your server failed to start: {lastStartFailure.message}</p>
+            {#if /startup flag|xm[sx]|jvm|java virtual machine|unrecognized/i.test(lastStartFailure.message)}
+              <p>Check Settings &gt; Startup Flags, or clear them to use the defaults.</p>
+            {/if}
+            {#if lastStartFailure.gaveUp}
+              <p>It failed several times in a row, so automatic restarts are paused until you start it again.</p>
+            {/if}
+          </div>
+        </div>
+      {/if}
     </div>
 
     <div class="flex gap-1.5 hidden lg:flex scale-95 w-[20rem]">

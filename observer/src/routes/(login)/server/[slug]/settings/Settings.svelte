@@ -211,7 +211,9 @@
       });
   }
 
+  let startupFlagsError = "";
   function setStartupFlags() {
+    startupFlagsError = "";
     fetch(apiurl + "server/" + id + "/settings/setStartupFlags", {
       method: "POST",
       headers: {
@@ -226,6 +228,8 @@
         if (x.msg === "Done") {
           alert("Startup flags saved successfully", "success");
         } else {
+          // e.g. "-XmX4G": Quartz explains what Java would reject and why.
+          startupFlagsError = x.msg;
           alert("Error: " + x.msg);
         }
       })
@@ -683,6 +687,12 @@
             class="textarea textarea-bordered w-full h-32 font-mono text-xs"
             placeholder="Enter JVM startup flags..."
           ></textarea>
+          {#if startupFlagsError}
+            <div class="alert alert-error gap-3 text-sm">
+              <AlertCircle size={20} />
+              <span>{startupFlagsError}</span>
+            </div>
+          {/if}
           <button class="btn btn-primary w-full" on:click={setStartupFlags}>
             Save Startup Flags
           </button>

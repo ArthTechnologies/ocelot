@@ -966,16 +966,14 @@ export function getServer(id: number) {
       getServerNode(id);
   const url = baseurl + "server/" + id;
   return fetch(url, GET)
-    .then((res) => res.text())
-    .then((input: string) => {
-      if (input.indexOf("400") > -1) {
+    .then(async (res) => {
+      const input = await res.text();
+      // Check the status, not the body: a body containing "400" anywhere (a
+      // port, a lastStartFailure timestamp) used to be read as an error.
+      if (res.status === 400) {
         return "error";
-      } else {
-
-
-        //return input as json
-        return JSON.parse(input);
       }
+      return JSON.parse(input);
     });
   }
 }
