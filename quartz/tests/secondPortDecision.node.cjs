@@ -14,3 +14,9 @@ test('stopped server can save a selection when no container has the port',()=>{c
 test('unknown state cannot claim ports',()=>{const a=input();a.record.state=null;assert.equal(decide(a).ok,false)});
 
 test('refuses a port reserved by a stopped server',()=>{const a=input();a.serverIds=['121','187'];assert.equal(decide(a).ok,false);a.serverIds=['121','154'];assert.equal(decide(a).ok,false)});
+
+test('refuses a stopped server migration if a local listener uses the target port',()=>{
+  const record={state:'false',installed:{geyser:'detected',voice:'not_detected',dynmap:'not_detected',bluemap:'not_detected'},configured:{geyserSpigot:{status:'configured',port:10121}}};
+  const d=decide({id:'121',server:{},record,docker:{status:'ok',mappings:[]},serverIds:['121'],sockets:{sockets:[{port:10187,protocol:'udp'}]}});
+  assert.equal(d.ok,false); assert.match(d.reason,/local service/);
+});

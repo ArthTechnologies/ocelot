@@ -1,5 +1,5 @@
 // Decide from observed evidence only. Absence of evidence is not availability.
-function decide({id, server, record, docker, serverIds=[]}) {
+function decide({id, server, record, docker, serverIds=[], sockets}) {
   const base = 10000 + Number(id), target = base + 66;
   if (!Number.isSafeInteger(Number(id)) || target > 65535) return {ok:false, reason:'Invalid port.'};
   if (server.adminServer === true && server.staffClone !== true && server.geyserProbe !== true) return {ok:false, reason:'This server uses custom port settings.'};
@@ -16,6 +16,8 @@ function decide({id, server, record, docker, serverIds=[]}) {
     return {ok:false, reason:'The additional port is already mapped by another service.'};
   const own = docker.mappings.filter(m => m.serverId === String(id) && m.hostPort === target);
   if (record.state === 'false') {
+    if (sockets?.sockets?.some(s => s.port === target))
+      return {ok:false, reason:'A local service is using the additional port. Contact support.'};
     // Docker binds both ports again on start. A host conflict makes the start
     // fail instead of redirecting traffic to another server.
     if (own.length) return {ok:false, reason:'The server state and port mappings disagree.'};

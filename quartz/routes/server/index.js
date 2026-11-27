@@ -155,7 +155,7 @@ router.post("/:id/migrate-bedrock-port", async function (req, res) {
     // Re-read after asynchronous inspection to avoid overwriting other changes.
     if (!utils.hasAccess(req.headers.token, readJSON("accounts/" + req.headers.username + ".json"), id)) return res.status(401).json({msg:"Invalid credentials."});
     const server = readJSON(`servers/${id}/server.json`);
-    const decision = require("../../scripts/secondPortDecision.js").decide({id, server, record:report.servers?.[0], docker, serverIds:names});
+    const decision = require("../../scripts/secondPortDecision.js").decide({id, server, record:report.servers?.[0], docker, serverIds:names, sockets:report.namespaceSockets});
     if (!decision.ok) return res.status(409).json({msg:decision.reason});
     if (!decision.alreadySelected) {
       server.differentGeyserPort = 2;
