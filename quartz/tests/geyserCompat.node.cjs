@@ -89,3 +89,45 @@ test('GET /info/geyser answers with the recorded status', inTemp(async () => {
     assert.equal((await fetch(base + '?software=paper&version=../x')).status, 400);
   } finally { server.closeAllConnections(); await new Promise((r) => server.close(r)); }
 }));
+
+test('recognizes the exact Geyser-Spigot initialization line but not generic or misleading output', () => {
+  const line='[15:20:58 INFO]: [Geyser-Spigot] Done (1.842s)! Run /geyser help for help!';
+  assert.equal(classify(line),'ready');
+  assert.equal(classify('[15:20:58 INFO]: [Geyser-Spigot] Done (1,842s)! Run /geyser help for help!'),'ready');
+  for (const text of [
+    '[15:20:58 INFO]: Done (1.842s)! For help, type "help"',
+    '[15:20:58 INFO]: Done (1.842s)! Run /geyser help for help!',
+    '[Geyser-Spigot] Done (1.842s)! Run /geyser help',
+    '[Geyser-Spigot] Done (1.842s)! Run /geyser help for help! failed',
+    'Error: [Geyser-Spigot] Done (1.842s)! Run /geyser help for help!',
+    '[15:20:58 ERROR]: [Geyser-Spigot] Done (1.842s)! Run /geyser help for help!',
+    '[15:20:58 WARN]: [Geyser-Spigot] Done (1.842s)! Run /geyser help for help!',
+    '[chat] Failed to start Geyser on my other server',
+  ]) assert.equal(classify(text),null,text);
+  assert.equal(classify('[Geyser-Spigot] Failed to start Geyser on 0.0.0.0:19132\n'+line),'notready');
+});
+
+test('full new line survives chunk boundaries, rejects partial lines and resets at the next boot', inTemp(() => {
+  fs.writeFileSync('assets/jars/'+stamp(1312),'');
+  const compat=createGeyserCompat(),server={software:'paper',version:'26.3'};
+  const line='[15:20:58 INFO]: [Geyser-Spigot] Done (1.842s)! Run /geyser help for help!';
+  compat.startBoot('1');
+  for(const part of [line.slice(0,20),line.slice(20,55),line.slice(55)]) assert.equal(compat.observe('1',server,part),null);
+  assert.equal(compat.lookup('paper','26.3').status,'unknown');
+  assert.equal(compat.observe('1',server,'\n'),'ready');
+  assert.deepEqual(compat.lookup('paper','26.3'),{build:'1312',status:'ready'});
+  compat.startBoot('1');
+  assert.equal(compat.observe('1',server,'[Geyser-Spigot] Done (1.842s)! Run /geyser help for help! failed\n'),null);
+  assert.equal(compat.observe('1',server,'[Geyser-Spigot] Failed to start Geyser on 0.0.0.0:19132\n'+line+'\n'),'notready');
+  assert.equal(compat.lookup('paper','26.3').status,'notready');
+}));
+
+test('truncated or oversized lines cannot turn a suffix into a ready verdict', inTemp(() => {
+  fs.writeFileSync('assets/jars/'+stamp(1312),'');
+  const compat=createGeyserCompat(),server={software:'paper',version:'26.3'};
+  compat.startBoot('1');
+  assert.equal(compat.observe('1',server,'x'.repeat(9000)),null);
+  assert.equal(compat.observe('1',server,'[Geyser-Spigot] Done (1s)! Run /geyser help for help!\n'),null);
+  assert.equal(compat.lookup('paper','26.3').status,'unknown');
+  assert.equal(compat.observe('1',server,'[Geyser-Spigot] Done (1s)! Run /geyser help for help!\n'),'ready');
+}));

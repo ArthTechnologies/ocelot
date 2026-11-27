@@ -11,10 +11,11 @@ const handlers = [...source.matchAll(/ls\.stdout\.on\("data", \(data\) => \{([\s
 assert.equal(handlers.length, 2, 'both launch handlers must be exercised');
 function launch(index, state = 'starting') {
   let killed = 0;
+  const observed = [];
   const context = { count: 0, readinessTail: '', id: '2', server: {}, states: { 2: state }, terminalOutput: { 2: '' }, lastStartFailure: {},
-    geyserCompat: { observe() {} }, console: { log() {} }, ls: { kill() { killed++; } }, killObstructingProcess() { killed++; } };
+    geyserCompat: { observe(_id, _server, text) { observed.push(text); } }, console: { log() {} }, ls: { kill() { killed++; } }, killObstructingProcess() { killed++; } };
   const callback = vm.runInNewContext(`(data) => {${handlers[index][1]}\n}`, context);
-  return { push: text => callback(Buffer.from(text)), context, killed: () => killed };
+  return { push: text => callback(Buffer.from(text)), context, observed, killed: () => killed };
 }
 for (const [name, index] of [['installer', 0], ['regular', 1]]) {
   test(`${name}: first and second stdout chunks can mark the server online`, () => {
@@ -51,5 +52,13 @@ for (const [name, index] of [['installer', 0], ['regular', 1]]) {
     ['Do', 'ne (3s)!', 'later'].forEach(server.push);
     assert.equal(server.context.states[2], 'stopping');
     assert.equal(server.killed(), 0);
+  });
+}
+
+for (const [name,index] of [['installer',0],['regular',1]]) {
+  test(`${name}: Geyser receives the first stdout chunks without changing console display`, () => {
+    const server=launch(index);server.push('first');server.push('second');
+    assert.deepEqual(server.observed,['first','second']);
+    assert.equal(server.context.terminalOutput[2],'');
   });
 }

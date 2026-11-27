@@ -119,4 +119,7 @@
       {/if}
     </div>
   {/each}
+  {#if rows.some((row) => row.name === "Geyser" && row.status === "ready")}
+    <p class="text-xs text-base-content/70">{$t("readiness.geyserStartupOnly")}</p>
+  {/if}
 </div>
