@@ -4,6 +4,7 @@ function create({config, security, readServer, isCurrent, schedule=setTimeout, l
   function start(id) { id=String(id); generations.set(id,(generations.get(id)||0)+1); tails.delete(id); activePorts.delete(id); }
   async function reconcile(id, port, generation) {
     if (generations.get(id)!==generation || !isCurrent(id)) return;
+    try {
     const server=readServer(id), name=server?.subdomain;
     if (!name || !security.isSafeDnsLabel(name) || !security.isSafeDnsLabel(config.address?.split('.')[0] || '')) return;
     const url=`https://api.cloudflare.com/client/v4/zones/${config.cloudflareZone}/dns_records`;
@@ -11,7 +12,6 @@ function create({config, security, readServer, isCurrent, schedule=setTimeout, l
     const address = String(config.address || '').split('.').slice(-2).join('.');
     if (address.split('.').length !== 2 || !address.split('.').every(security.isSafeDnsLabel)) return;
     const fqdn=`_minecraft._udp.${name}.${address}`;
-    try {
       const found=await security.curlGetJSON(`${url}?${new URLSearchParams({type:'SRV',name:fqdn})}`,headers);
       if (!found?.success || !Array.isArray(found.result) || found.result.length!==1) throw Error('DNS record unavailable');
       const record=found.result[0];
