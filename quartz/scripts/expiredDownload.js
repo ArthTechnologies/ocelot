@@ -3,8 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
-const { pipeline } = require('stream');
-const yazl = require('yazl');
+const { spawn } = require('child_process');
 const C = fs.constants;
 const MAX_SIZE = 25 * 1024 ** 3, MAX_FILES = 100000, MAX_NAME_BYTES = 16 * 1024 ** 2;
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
@@ -98,7 +97,7 @@ function snapshot(root) {
   const fd = openDir(root); try { rootDevice = fs.fstatSync(fd).dev; walk(fd, '', 0); return { entries, root: fs.fstatSync(fd) }; } finally { fs.closeSync(fd); }
 }
 // Open every component relative to a pinned directory, and compare it with the
-// preflight snapshot. Never let the ZIP library reopen customer-controlled paths.
+// preflight snapshot.
 function checkedOpen(rootFd, index, e) {
   let parentFd = rootFd, prefix = '';
   const parts = e.rel.split('/'); const base = parts.pop();
@@ -120,66 +119,53 @@ function checkedOpen(rootFd, index, e) {
   } finally { if (parentFd !== rootFd) fs.closeSync(parentFd); }
 }
 
-// Only one lazy file stream is open at a time. The ZIP writer emits UTF-8
-// names and ZIP64 records when required; no temporary archive is written.
-function zip(root, snap) {
+// Recheck every snapshot entry through descriptor-anchored opens.
+function verify(root, snap) {
   const rootFd = openDir(root);
-  let archive, input = null, closed = false;
   try {
     const rs = fs.fstatSync(rootFd);
     if (rs.ino !== snap.root.ino || rs.dev !== snap.root.dev) throw Error('Server changed');
     const index = new Map(snap.entries.map(e => [e.rel, e]));
-    archive = new yazl.ZipFile();
-    const output = archive.outputStream;
-    archive.on('error', err => output.destroy(err));
-    output.on('close', () => {
-      closed = true;
-      if (input) input.destroy();
-      fs.closeSync(rootFd);
-    });
-    for (const e of snap.entries) {
-      if (e.dir) {
-        // Check empty directories too; no file will otherwise open them.
-        const fd = checkedOpen(rootFd, index, e); fs.closeSync(fd);
-        archive.addEmptyDirectory(e.rel, { mtime: new Date(e.mtime) });
-      } else {
-        archive.addReadStreamLazy(e.rel, { mtime: new Date(e.mtime), size: e.size }, callback => {
-          if (closed) return callback(Error('Download interrupted'));
-          try {
-            const fd = checkedOpen(rootFd, index, e);
-            let fileOpen = true;
-            function closeFile() { if (fileOpen) { fileOpen = false; fs.closeSync(fd); } }
-            async function* contents() {
-              try {
-                let count = 0;
-                while (count < e.size) {
-                  const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, e.size - count));
-                  const read = await new Promise((resolve, reject) => fs.read(fd, chunk, 0, chunk.length, count, (err, n) => err ? reject(err) : resolve(n)));
-                  if (!read) throw Error('Server changed');
-                  count += read;
-                  yield chunk.subarray(0, read);
-                }
-                const after = fs.fstatSync(fd);
-                if (after.size !== e.size || after.mtimeMs !== e.mtime || after.nlink !== 1) throw Error('Server changed');
-              } finally { closeFile(); }
-            }
-            const current = Readable.from(contents());
-            input = current;
-            current.on('error', err => output.destroy(err));
-            current.on('close', () => { closeFile(); if (input === current) input = null; });
-            callback(null, current);
-          } catch (err) { callback(err); }
-        });
-      }
-    }
-    archive.end();
-    return output;
-  } catch (err) {
-    if (archive) archive.outputStream.destroy(); else fs.closeSync(rootFd);
-    throw err;
-  }
+    for (const e of snap.entries) fs.closeSync(checkedOpen(rootFd, index, e));
+  } catch { throw fail('Server data changed. Try again.'); }
+  finally { fs.closeSync(rootFd); }
 }
-function create({ root = process.cwd(), stripe }) {
+
+// Stream the system zip (Info-ZIP 3.0) to stdout. zip gets only the validated
+// names on stdin: -y stores links instead of following them, -nw disables
+// wildcard matching, and -MM makes a missing or unreadable file a hard error
+// (exit 18) instead of a silent skip. The environment is minimal, so ZIP and
+// ZIPOPT cannot add options. Every exit except 0 is a failure, including 12.
+// zip opens paths itself, so the tree is rechecked once it has finished, and
+// the last chunk (with the end-of-archive record) is held until that check passes.
+function zip(root, snap, { command = 'zip' } = {}) {
+  verify(root, snap);
+  const child = spawn(command, ['-q', '-y', '-nw', '-MM', '-', '-@'], {
+    cwd: root, env: { PATH: process.env.PATH || '/usr/bin:/bin', LC_ALL: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let held = null, stderr = '', running = true;
+  const output = new Readable({
+    read() { child.stdout.resume(); },
+    destroy(err, callback) { if (running) child.kill('SIGKILL'); child.stdout.destroy(); callback(err); },
+  });
+  output.child = child;
+  child.stdout.on('data', chunk => { if (held && !output.push(held)) child.stdout.pause(); held = chunk; });
+  child.stderr.on('data', data => { if (stderr.length < 4096) stderr += data; });
+  child.stdin.on('error', () => {}); // zip's exit status reports the failure.
+  child.on('exit', () => { running = false; });
+  child.on('error', err => { running = false; output.destroy(err); });
+  child.on('close', (code, signal) => {
+    running = false;
+    if (output.destroyed) return;
+    if (code !== 0) return output.destroy(Object.assign(Error(`zip failed (${code ?? signal}): ${stderr.trim()}`), { zipCode: code }));
+    try { verify(root, snap); } catch (err) { return output.destroy(err); }
+    if (held) output.push(held);
+    output.push(null);
+  });
+  child.stdin.end(snap.entries.map(e => e.rel).join('\n') + '\n');
+  return output;
+}
+function create({ root = process.cwd(), stripe, zipCommand = 'zip' }) {
   const tickets = new Map(); let active = 0;
   return {
     async info(req, res) {
@@ -225,10 +211,26 @@ function create({ root = process.cwd(), stripe }) {
         if (active >= 2) throw fail('Downloads are busy. Try again shortly.', 503);
         const target = resolve(root, item.username, item.token, item.id);
         if (target.p !== item.target.p || target.rootStat.ino !== item.snap.root.ino || target.rootStat.dev !== item.snap.root.dev) throw fail('Server data changed. Try again.');
-        const source = zip(target.p, item.snap);
-        res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="server-${item.id}.zip"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+        const source = zip(target.p, item.snap, { command: zipCommand });
         active++;
-        pipeline(source, res, () => { active--; });
+        let done = false;
+        const finish = () => { if (!done) { done = true; active--; } };
+        // Headers wait for zip's first bytes, so a zip that cannot start is a
+        // plain error. Later failures abort the response: the client sees a
+        // broken transfer, never a short file that looks complete.
+        source.once('data', first => {
+          res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="server-${item.id}.zip"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          res.write(first);
+          source.pipe(res);
+        });
+        source.on('error', err => {
+          if (!err.status) console.error(`Expired download of server ${item.id} failed: ${err.message}`);
+          if (!res.headersSent) res.status(err.status || 500).send(err.status ? err.message : 'Could not create the download.');
+          else res.destroy(err);
+          finish();
+        });
+        source.on('end', finish);
+        res.on('close', () => { if (!res.writableFinished) source.destroy(); finish(); });
       } catch (e) { res.status(e.status || 500).send(e.status ? e.message : 'Could not start the download.'); }
     },
   };
