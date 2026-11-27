@@ -18,6 +18,8 @@
   let version = "1.19.4";
   export let software = $t("software.paper");
   let requestedSubdomain = "";
+  let creating = false;
+  let createdServerId = null;
   let visible = false;
   let gamemode: string;
   let admin = "";
@@ -397,6 +399,7 @@
   }
 
   function send() {
+    if (creating) return;
     const chosenSubdomain = requestedSubdomain.trim().toLowerCase();
     if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(chosenSubdomain)) {
       alert("Enter a subdomain using letters, numbers and hyphens.");
@@ -430,7 +433,8 @@
       let modpackURL = localStorage.getItem("modpackURL");
       let modpackID = localStorage.getItem("modpackID");
       let versionID = localStorage.getItem("modpackVersionID");
-      createServer(
+      creating = true;
+      (createdServerId !== null ? Promise.resolve(true) : createServer(
         id,
         chosenSubdomain,
         sSoftware,
@@ -440,25 +444,28 @@
         modpackURL,
         modpackID,
         versionID
-      ).then(async (res) => {
+      )).then(async (res) => {
         localStorage.setItem("modpackURL", "");
         localStorage.setItem("modpackID", "");
         localStorage.setItem("modpackVersionID", "");
         localStorage.setItem("serverSoftware", sSoftware);
         if (res == true) {
+          if (createdServerId === null) createdServerId = id;
           if (chosenSubdomain) {
             try {
-              const nodeUrl = getServerNode(id) || apiurl;
+              const nodeUrl = getServerNode(createdServerId) || apiurl;
               const baseUrl = new URL(nodeUrl).hostname.split(".")[0];
               const query = new URLSearchParams({ subdomain: chosenSubdomain, baseUrl });
-              const response = await fetch(`${nodeUrl}server/${id}/claimSubdomain?${query}`, {
+              const response = await fetch(`${nodeUrl}server/${createdServerId}/claimSubdomain?${query}`, {
                 method: "POST",
                 headers: { username: localStorage.getItem("accountEmail") || "", token: localStorage.getItem("token") || "" },
               });
               const result = await response.json();
               if (!response.ok || result.msg !== "Done") throw new Error(result.msg || "Could not claim subdomain.");
             } catch (error) {
-              alert(`Your server was created, but its subdomain could not be claimed: ${error.message}. You can try again in Settings.`);
+              alert(`Your server was created, but its subdomain could not be claimed: ${error.message}. Choose another subdomain or try again here.`);
+              creating = false;
+              return;
             }
           }
           console.log("redricting to homepage...");
@@ -470,13 +477,14 @@
           // path. That made Nav think the user wasn't viewing the server
           // they just created, so it force-navigated back to /newserver -
           // and the location.reload() below then reloaded THAT wrong page.
-          goto("/server/"+(10000 + id)).then(() => {
+          goto("/server/"+(10000 + createdServerId)).then(() => {
             window.dispatchEvent(new Event("redrict"));
           });
           setTimeout(() => {
       location.reload();
     }, 300);
         } else {
+          creating = false;
           const resMsg = typeof res === "string" ? res : "";
           if (resMsg.includes("Maximum servers"))
             alert($t("alert.maximumServersReached"));
@@ -486,7 +494,7 @@
             alert($t("alert.subscribe"));
           else alert(resMsg);
         }
-      });
+      }).catch(() => { creating = false; alert("Could not create the server. Please check your servers before retrying."); });
     } else if (browser) {
       alert($t("alert.enterName"));
     }
