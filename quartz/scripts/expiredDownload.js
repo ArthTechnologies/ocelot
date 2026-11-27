@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 const { spawn } = require('child_process');
+const os = require('os');
 const C = fs.constants;
 const MAX_SIZE = 25 * 1024 ** 3, MAX_FILES = 100000, MAX_NAME_BYTES = 16 * 1024 ** 2;
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
@@ -119,50 +120,93 @@ function checkedOpen(rootFd, index, e) {
   } finally { if (parentFd !== rootFd) fs.closeSync(parentFd); }
 }
 
-// Recheck every snapshot entry through descriptor-anchored opens.
-function verify(root, snap) {
-  const rootFd = openDir(root);
-  try {
-    const rs = fs.fstatSync(rootFd);
-    if (rs.ino !== snap.root.ino || rs.dev !== snap.root.dev) throw Error('Server changed');
-    const index = new Map(snap.entries.map(e => [e.rel, e]));
-    for (const e of snap.entries) fs.closeSync(checkedOpen(rootFd, index, e));
-  } catch { throw fail('Server data changed. Try again.'); }
-  finally { fs.closeSync(rootFd); }
+// Reserve remaining copy bytes within this worker. Keep a safety margin on the
+// filesystem that actually holds the private staging directory.
+const MIN_FREE = 1024 ** 3;
+let reservedBytes = 0;
+function availableBytes(dir) {
+  const stat = fs.statfsSync(dir, { bigint: true });
+  return stat.bavail * stat.bsize;
 }
-
-// Stream the system zip (Info-ZIP 3.0) to stdout. zip gets only the validated
-// names on stdin: -y stores links instead of following them, -nw disables
-// wildcard matching, and -MM makes a missing or unreadable file a hard error
-// (exit 18) instead of a silent skip. The environment is minimal, so ZIP and
-// ZIPOPT cannot add options. Every exit except 0 is a failure, including 12.
-// zip opens paths itself, so the tree is rechecked once it has finished, and
-// the last chunk (with the end-of-archive record) is held until that check passes.
 function zip(root, snap, { command = 'zip' } = {}) {
-  verify(root, snap);
-  const child = spawn(command, ['-q', '-y', '-nw', '-MM', '-', '-@'], {
-    cwd: root, env: { PATH: process.env.PATH || '/usr/bin:/bin', LC_ALL: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  let held = null, stderr = '', running = true;
-  const output = new Readable({
-    read() { child.stdout.resume(); },
-    destroy(err, callback) { if (running) child.kill('SIGKILL'); child.stdout.destroy(); callback(err); },
-  });
-  output.child = child;
-  child.stdout.on('data', chunk => { if (held && !output.push(held)) child.stdout.pause(); held = chunk; });
-  child.stderr.on('data', data => { if (stderr.length < 4096) stderr += data; });
-  child.stdin.on('error', () => {}); // zip's exit status reports the failure.
-  child.on('exit', () => { running = false; });
-  child.on('error', err => { running = false; output.destroy(err); });
-  child.on('close', (code, signal) => {
-    running = false;
-    if (output.destroyed) return;
-    if (code !== 0) return output.destroy(Object.assign(Error(`zip failed (${code ?? signal}): ${stderr.trim()}`), { zipCode: code }));
-    try { verify(root, snap); } catch (err) { return output.destroy(err); }
-    if (held) output.push(held);
-    output.push(null);
-  });
-  child.stdin.end(snap.entries.map(e => e.rel).join('\n') + '\n');
+  const base = os.tmpdir();
+  const size = snap.entries.reduce((sum, e) => sum + (e.dir ? 0 : e.size), 0);
+  if (availableBytes(base) < BigInt(size + reservedBytes + MIN_FREE)) {
+    throw fail('Not enough free disk space to prepare this download. Try again later.', 503);
+  }
+  reservedBytes += size;
+  let remaining = size, child = null, cancelled = false;
+  const release = n => { remaining -= n; reservedBytes -= n; };
+  async function* generate() {
+    let dir, rootFd;
+    try {
+      dir = await fs.promises.mkdtemp(path.join(base, 'arth-export-'));
+      await fs.promises.chmod(dir, 0o700);
+      rootFd = openDir(root);
+      const st = fs.fstatSync(rootFd);
+      if (st.dev !== snap.root.dev || st.ino !== snap.root.ino) throw fail('Server data changed. Try again.');
+      const index = new Map(snap.entries.map(e => [e.rel, e]));
+      const buffer = Buffer.allocUnsafe(65536);
+      for (const entry of snap.entries) {
+        if (cancelled) throw Error('Download interrupted');
+        const fd = checkedOpen(rootFd, index, entry);
+        try {
+          const destination = path.join(dir, entry.rel);
+          if (entry.dir) {
+            await fs.promises.mkdir(destination, { mode: 0o700 });
+          } else {
+            const out = await fs.promises.open(destination, 'wx', 0o600);
+            try {
+              let position = 0;
+              while (position < entry.size) {
+                if (cancelled) throw Error('Download interrupted');
+                if (availableBytes(base) < BigInt(reservedBytes + MIN_FREE)) throw fail('Not enough free disk space to prepare this download. Try again later.', 503);
+                const n = await new Promise((resolve, reject) => fs.read(fd, buffer, 0, Math.min(buffer.length, entry.size - position), position, (err, count) => err ? reject(err) : resolve(count)));
+                if (!n) throw fail('Server data changed. Try again.');
+                let written = 0;
+                while (written < n) {
+                  const result = await out.write(buffer, written, n - written, position + written);
+                  if (!result.bytesWritten) throw Error('Could not write temporary copy');
+                  written += result.bytesWritten;
+                }
+                position += n; release(n);
+              }
+              const after = fs.fstatSync(fd);
+              if (after.size !== entry.size || after.mtimeMs !== entry.mtime || after.nlink !== 1) throw fail('Server data changed. Try again.');
+            } finally { await out.close(); }
+            await fs.promises.utimes(destination, entry.mtime / 1000, entry.mtime / 1000);
+          }
+        } finally { fs.closeSync(fd); }
+      }
+      if (cancelled) throw Error('Download interrupted');
+      child = spawn(command, ['-q', '-y', '-nw', '-MM', '-', '-@'], {
+        cwd: dir, env: { PATH: process.env.PATH || '/usr/bin:/bin', LC_ALL: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', data => { if (stderr.length < 4096) stderr += data; });
+      child.stdin.on('error', () => {});
+      const exited = new Promise(resolve => {
+        child.once('error', error => resolve({ error }));
+        child.once('close', (code, signal) => resolve({ code, signal }));
+      });
+      child.stdin.end(snap.entries.map(e => e.rel).join('\n') + '\n');
+      let held = null;
+      for await (const chunk of child.stdout) { if (held) yield held; held = chunk; }
+      const result = await exited;
+      if (result.error || result.code !== 0) throw Error(`zip failed: ${result.error?.message || result.code || result.signal}: ${stderr.trim()}`);
+      if (held) yield held;
+    } catch (error) {
+      if (error.code === 'ENOSPC' || error.code === 'EDQUOT') throw fail('Not enough free disk space to prepare this download. Try again later.', 503);
+      throw error;
+    } finally {
+      if (child && child.exitCode === null) child.kill('SIGKILL');
+      if (rootFd !== undefined) fs.closeSync(rootFd);
+      if (remaining) release(remaining);
+      if (dir) await fs.promises.rm(dir, { recursive: true, force: true });
+    }
+  }
+  const output = Readable.from(generate());
+  output.on('close', () => { cancelled = true; if (child && child.exitCode === null) child.kill('SIGKILL'); });
   return output;
 }
 function create({ root = process.cwd(), stripe, zipCommand = 'zip' }) {
