@@ -673,6 +673,9 @@
     <div id="serverForm">
       <form>
         <div class="flex flex-col w-[22rem] xl:w-[30rem]">
+          {#if createdServerId !== null}
+            <p class="alert mb-4" role="status">A server creation is pending. Enter a subdomain and press Create Server to retry its claim. This will not create another server.</p>
+          {/if}
           <label class="label" for="subdomainInput">Subdomain</label>
           <label class="input input-bordered flex items-center gap-2">
             <input id="subdomainInput" class="grow" type="text" bind:value={requestedSubdomain} maxlength="63" placeholder="Choose subdomain" required />
