@@ -15,6 +15,17 @@
   let portError = "";
   let migrationMessage = "";
   let migrating = false;
+  function portUse(port) {
+    const uses = [];
+    for (const [name, key, configKeys] of [
+      ["Geyser", "geyser", ["geyserSpigot", "geyserVelocity"]],
+      ["Simple Voice Chat", "voice", ["voice"]],
+      ["Dynmap", "dynmap", ["dynmap"]], ["BlueMap", "bluemap", ["bluemap"]],
+    ]) {
+      if (portInfo.installed[key] === "detected" && configKeys.some(k => portInfo.configured[k]?.status === "configured" && portInfo.configured[k].port === port)) uses.push(name);
+    }
+    return uses.length ? `Used by ${uses.join(", ")}` : "Availability unknown";
+  }
   async function migrateBedrock() {
     if (!confirm("Move Bedrock to the second port? Restart the server to apply it. Bedrock players must use the new port; the Java address stays the same.")) return;
     migrating = true;
@@ -112,7 +123,8 @@
 <div class="rounded-lg bg-base-200 p-3 text-sm space-y-1">
   <p class="font-semibold">Additional ports</p>
   {#if portInfo}
-    <p>Extra port 1: {portInfo.expectedLaunch.voiceUdp} (TCP and UDP). Extra port 2: {portInfo.expectedLaunch.mapTcp} (TCP and UDP).</p>
+    <p>Extra port 1: {portInfo.expectedLaunch.voiceUdp} (TCP and UDP) — {portUse(portInfo.expectedLaunch.voiceUdp)}.</p>
+    <p>Extra port 2: {portInfo.expectedLaunch.mapTcp} (TCP and UDP) — {portUse(portInfo.expectedLaunch.mapTcp)}.</p>
     {#each [["Geyser", "geyser", "geyserSpigot", "geyserVelocity"], ["Simple Voice Chat", "voice", "voice"], ["Dynmap", "dynmap", "dynmap"], ["BlueMap", "bluemap", "bluemap"]] as item}
       {#if portInfo.installed[item[1]] !== "not_detected"}
         <p>{item[0]}: {portInfo.installed[item[1]] === "unknown" ? "installation unknown" :
