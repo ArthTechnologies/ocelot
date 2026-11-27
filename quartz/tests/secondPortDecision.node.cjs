@@ -20,3 +20,5 @@ test('refuses a stopped server migration if a local listener uses the target por
   const d=decide({id:'121',server:{},record,docker:{status:'ok',mappings:[]},serverIds:['121'],sockets:{sockets:[{port:10187,protocol:'udp'}]}});
   assert.equal(d.ok,false); assert.match(d.reason,/local service/);
 });
+
+test('refuses a port reserved for file access',()=>{const a=input();a.reserved={sftpPort:10187};assert.equal(decide(a).ok,false);assert.match(decide(a).reason,/file access/)});

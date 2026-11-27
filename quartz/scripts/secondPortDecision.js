@@ -1,5 +1,5 @@
 // Decide from observed evidence only. Absence of evidence is not availability.
-function decide({id, server, record, docker, serverIds=[], sockets}) {
+function decide({id, server, record, docker, serverIds=[], sockets, reserved}) {
   const base = 10000 + Number(id), target = base + 66;
   if (!Number.isSafeInteger(Number(id)) || target > 65535) return {ok:false, reason:'Invalid port.'};
   if (server.adminServer === true && server.staffClone !== true && server.geyserProbe !== true) return {ok:false, reason:'This server uses custom port settings.'};
@@ -8,6 +8,7 @@ function decide({id, server, record, docker, serverIds=[], sockets}) {
   const key = server.software === 'velocity' ? 'geyserVelocity' : 'geyserSpigot';
   if (record.configured?.[key]?.status !== 'configured' || record.configured[key].port !== base)
     return {ok:false, reason:'The current shared Geyser port could not be confirmed.'};
+  if (reserved?.sftpPort === target) return {ok:false, reason:'This port is reserved for file access. Contact support.'};
   if (serverIds.some(other => String(other) !== String(id) && [0,33,66].some(offset => 10000 + Number(other) + offset === target)))
     return {ok:false, reason:'This port is reserved by another server. Contact support.'};
   if (!docker || docker.status !== 'ok' || docker.truncated || docker.malformed)
