@@ -3,8 +3,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
-const { pipeline } = require('stream');
-const yazl = require('yazl');
+const { spawn } = require('child_process');
+const os = require('os');
 const C = fs.constants;
 const MAX_SIZE = 25 * 1024 ** 3, MAX_FILES = 100000, MAX_NAME_BYTES = 16 * 1024 ** 2;
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
@@ -98,7 +98,7 @@ function snapshot(root) {
   const fd = openDir(root); try { rootDevice = fs.fstatSync(fd).dev; walk(fd, '', 0); return { entries, root: fs.fstatSync(fd) }; } finally { fs.closeSync(fd); }
 }
 // Open every component relative to a pinned directory, and compare it with the
-// preflight snapshot. Never let the ZIP library reopen customer-controlled paths.
+// preflight snapshot.
 function checkedOpen(rootFd, index, e) {
   let parentFd = rootFd, prefix = '';
   const parts = e.rel.split('/'); const base = parts.pop();
@@ -120,66 +120,106 @@ function checkedOpen(rootFd, index, e) {
   } finally { if (parentFd !== rootFd) fs.closeSync(parentFd); }
 }
 
-// Only one lazy file stream is open at a time. The ZIP writer emits UTF-8
-// names and ZIP64 records when required; no temporary archive is written.
-function zip(root, snap) {
-  const rootFd = openDir(root);
-  let archive, input = null, closed = false;
-  try {
-    const rs = fs.fstatSync(rootFd);
-    if (rs.ino !== snap.root.ino || rs.dev !== snap.root.dev) throw Error('Server changed');
-    const index = new Map(snap.entries.map(e => [e.rel, e]));
-    archive = new yazl.ZipFile();
-    const output = archive.outputStream;
-    archive.on('error', err => output.destroy(err));
-    output.on('close', () => {
-      closed = true;
-      if (input) input.destroy();
-      fs.closeSync(rootFd);
-    });
-    for (const e of snap.entries) {
-      if (e.dir) {
-        // Check empty directories too; no file will otherwise open them.
-        const fd = checkedOpen(rootFd, index, e); fs.closeSync(fd);
-        archive.addEmptyDirectory(e.rel, { mtime: new Date(e.mtime) });
-      } else {
-        archive.addReadStreamLazy(e.rel, { mtime: new Date(e.mtime), size: e.size }, callback => {
-          if (closed) return callback(Error('Download interrupted'));
-          try {
-            const fd = checkedOpen(rootFd, index, e);
-            let fileOpen = true;
-            function closeFile() { if (fileOpen) { fileOpen = false; fs.closeSync(fd); } }
-            async function* contents() {
-              try {
-                let count = 0;
-                while (count < e.size) {
-                  const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, e.size - count));
-                  const read = await new Promise((resolve, reject) => fs.read(fd, chunk, 0, chunk.length, count, (err, n) => err ? reject(err) : resolve(n)));
-                  if (!read) throw Error('Server changed');
-                  count += read;
-                  yield chunk.subarray(0, read);
-                }
-                const after = fs.fstatSync(fd);
-                if (after.size !== e.size || after.mtimeMs !== e.mtime || after.nlink !== 1) throw Error('Server changed');
-              } finally { closeFile(); }
-            }
-            const current = Readable.from(contents());
-            input = current;
-            current.on('error', err => output.destroy(err));
-            current.on('close', () => { closeFile(); if (input === current) input = null; });
-            callback(null, current);
-          } catch (err) { callback(err); }
-        });
-      }
-    }
-    archive.end();
-    return output;
-  } catch (err) {
-    if (archive) archive.outputStream.destroy(); else fs.closeSync(rootFd);
-    throw err;
-  }
+// Reserve remaining copy bytes within this worker. Keep a safety margin on the
+// filesystem that actually holds the private staging directory.
+const MIN_FREE = 1024 ** 3;
+let reservedBytes = 0;
+function availableBytes(dir) {
+  const stat = fs.statfsSync(dir, { bigint: true });
+  return stat.bavail * stat.bsize;
 }
-function create({ root = process.cwd(), stripe }) {
+function zip(root, snap, { command = 'zip' } = {}) {
+  const base = os.tmpdir();
+  const size = snap.entries.reduce((sum, e) => sum + (e.dir ? 0 : e.size), 0);
+  if (availableBytes(base) < BigInt(size + reservedBytes + MIN_FREE)) {
+    throw fail('Not enough free disk space to prepare this download. Try again later.', 503);
+  }
+  reservedBytes += size;
+  let remaining = size, child = null, cancelled = false, started = false;
+  const release = n => { remaining -= n; reservedBytes -= n; };
+  async function* generate() {
+    let dir, rootFd;
+    started = true;
+    try {
+      dir = await fs.promises.mkdtemp(path.join(base, 'arth-export-'));
+      await fs.promises.chmod(dir, 0o700);
+      rootFd = openDir(root);
+      const st = fs.fstatSync(rootFd);
+      if (st.dev !== snap.root.dev || st.ino !== snap.root.ino) throw fail('Server data changed. Try again.');
+      const index = new Map(snap.entries.map(e => [e.rel, e]));
+      const buffer = Buffer.allocUnsafe(65536);
+      for (const entry of snap.entries) {
+        if (cancelled) throw Error('Download interrupted');
+        const fd = checkedOpen(rootFd, index, entry);
+        try {
+          const destination = path.join(dir, entry.rel);
+          if (entry.dir) {
+            await fs.promises.mkdir(destination, { mode: 0o700 });
+          } else {
+            const out = await fs.promises.open(destination, 'wx', 0o600);
+            try {
+              let position = 0;
+              while (position < entry.size) {
+                if (cancelled) throw Error('Download interrupted');
+                if (availableBytes(base) < BigInt(reservedBytes + MIN_FREE)) throw fail('Not enough free disk space to prepare this download. Try again later.', 503);
+                const n = await new Promise((resolve, reject) => fs.read(fd, buffer, 0, Math.min(buffer.length, entry.size - position), position, (err, count) => err ? reject(err) : resolve(count)));
+                if (!n) throw fail('Server data changed. Try again.');
+                let written = 0;
+                while (written < n) {
+                  const result = await out.write(buffer, written, n - written, position + written);
+                  if (!result.bytesWritten) throw Error('Could not write temporary copy');
+                  written += result.bytesWritten;
+                }
+                position += n; release(n);
+              }
+              const after = fs.fstatSync(fd);
+              if (after.size !== entry.size || after.mtimeMs !== entry.mtime || after.nlink !== 1) throw fail('Server data changed. Try again.');
+            } finally { await out.close(); }
+            await fs.promises.utimes(destination, entry.mtime / 1000, entry.mtime / 1000);
+          }
+        } finally { fs.closeSync(fd); }
+      }
+      if (cancelled) throw Error('Download interrupted');
+      child = spawn(command, ['-q', '-y', '-nw', '-MM', '-', '-@'], {
+        cwd: dir, env: { PATH: process.env.PATH || '/usr/bin:/bin', LC_ALL: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', data => { if (stderr.length < 4096) stderr += data; });
+      child.stdin.on('error', () => {});
+      const exited = new Promise(resolve => {
+        child.once('error', error => resolve({ error }));
+        child.once('close', (code, signal) => resolve({ code, signal }));
+      });
+      child.stdin.end(snap.entries.map(e => e.rel).join('\n') + '\n');
+      let held = null;
+      for await (const chunk of child.stdout) { if (held) yield held; held = chunk; }
+      const result = await exited;
+      if (result.error || result.code !== 0) throw Error(`zip failed: ${result.error?.message || result.code || result.signal}: ${stderr.trim()}`);
+      if (held) yield held;
+    } catch (error) {
+      if (error.code === 'ENOSPC' || error.code === 'EDQUOT') throw fail('Not enough free disk space to prepare this download. Try again later.', 503);
+      throw error;
+    } finally {
+      if (child && child.exitCode === null) child.kill('SIGKILL');
+      if (rootFd !== undefined) fs.closeSync(rootFd);
+      if (remaining) release(remaining);
+      if (dir) await fs.promises.rm(dir, { recursive: true, force: true });
+    }
+  }
+  const output = Readable.from(generate());
+  // Stop the child before destroying the stream: iterator cleanup may wait
+  // for stdout to close, so waiting for the stream's close event can deadlock.
+  const destroy = output.destroy.bind(output);
+  output.destroy = error => {
+    cancelled = true;
+    // If the iterator never started, its finally block cannot release space.
+    if (!started && remaining) release(remaining);
+    if (child && child.exitCode === null) child.kill('SIGKILL');
+    return destroy(error);
+  };
+  return output;
+}
+function create({ root = process.cwd(), stripe, zipCommand = 'zip' }) {
   const tickets = new Map(); let active = 0;
   return {
     async info(req, res) {
@@ -225,10 +265,26 @@ function create({ root = process.cwd(), stripe }) {
         if (active >= 2) throw fail('Downloads are busy. Try again shortly.', 503);
         const target = resolve(root, item.username, item.token, item.id);
         if (target.p !== item.target.p || target.rootStat.ino !== item.snap.root.ino || target.rootStat.dev !== item.snap.root.dev) throw fail('Server data changed. Try again.');
-        const source = zip(target.p, item.snap);
-        res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="server-${item.id}.zip"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+        const source = zip(target.p, item.snap, { command: zipCommand });
         active++;
-        pipeline(source, res, () => { active--; });
+        let done = false;
+        const finish = () => { if (!done) { done = true; active--; } };
+        // Headers wait for zip's first bytes, so a zip that cannot start is a
+        // plain error. Later failures abort the response: the client sees a
+        // broken transfer, never a short file that looks complete.
+        source.once('data', first => {
+          res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="server-${item.id}.zip"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          res.write(first);
+          source.pipe(res);
+        });
+        source.on('error', err => {
+          if (!err.status) console.error(`Expired download of server ${item.id} failed: ${err.message}`);
+          if (!res.headersSent) res.status(err.status || 500).send(err.status ? err.message : 'Could not create the download.');
+          else res.destroy(err);
+          finish();
+        });
+        source.on('end', finish);
+        res.on('close', () => { if (!res.writableFinished) source.destroy(); finish(); });
       } catch (e) { res.status(e.status || 500).send(e.status ? e.message : 'Could not start the download.'); }
     },
   };
