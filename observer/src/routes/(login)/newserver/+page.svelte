@@ -836,6 +836,10 @@
             </div>
           </div>
 
+          {#if showGeyserBar && isPaper && geyserCompatibility === "ready"}
+            <p class="mt-2 text-xs text-base-content/70">{$t("readiness.geyserStartupOnly")}</p>
+          {/if}
+
           <div id="worldgen">
             <div class="justify-center flex mt-2 mb-1">
               <p class="label">Worldgen Mods</p>

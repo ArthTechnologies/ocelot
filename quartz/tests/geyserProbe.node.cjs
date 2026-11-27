@@ -46,7 +46,7 @@ function temp(fn) {
   };
 }
 const args = { software: 'paper', version: '26.3' };
-for (const [line, verdict] of [['Started Geyser on UDP port 61000', 'ready'], ['Error occurred while enabling Geyser', 'notready']]) {
+for (const [line, verdict] of [['Started Geyser on UDP port 61000', 'ready'], ['[15:20:58 INFO]: [Geyser-Spigot] Done (1.842s)! Run /geyser help for help!\n', 'ready'], ['Error occurred while enabling Geyser', 'notready']]) {
   test(`a fresh isolated boot records ${verdict} and cleans up`, temp(async () => {
     const { engine, compat, boots, removed } = fixture({ line });
     assert.equal(compat.lookup('paper', '26.3').status, 'unknown');

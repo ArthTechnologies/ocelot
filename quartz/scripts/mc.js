@@ -1457,9 +1457,9 @@ function run(
             // the display buffer's newlines or dropping the first two chunks.
             const readinessText = readinessTail + data.toString();
             readinessTail = readinessText.slice(-5);
+            geyserCompat.observe(id, server, data.toString());
             if (count >= 3) {
               terminalOutput[id] += "\n" + data.toString();
-              geyserCompat.observe(id, server, data.toString());
               if (terminalOutput[id].length > 100 * 1024 * 1024) {
                 terminalOutput[id] = "[...pruned first 50MB of logs...]\n" + terminalOutput[id].slice(50 * 1024 * 1024);
               }
@@ -1559,9 +1559,9 @@ function run(
         // Keep readiness detection independent from console display chunks.
         const readinessText = readinessTail + data.toString();
         readinessTail = readinessText.slice(-5);
+        geyserCompat.observe(id, server, data.toString());
         if (count >= 3) {
           terminalOutput[id] += "\n" + data.toString();
-          geyserCompat.observe(id, server, data.toString());
           if (terminalOutput[id].length > 100 * 1024 * 1024) {
             terminalOutput[id] = "[...pruned first 50MB of logs...]\n" + terminalOutput[id].slice(50 * 1024 * 1024);
           }
