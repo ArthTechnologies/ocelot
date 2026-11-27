@@ -3,9 +3,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-function fixture({failSecond=false, failWrite=false, failRollback=false, concurrentChange=false, failReconcile=false}={}) {
+function fixture({failSecond=false, failWrite=false, failRollback=false, concurrentChange=false, failReconcile=false, existingSubdomain}={}) {
   let handler, count=0, deleted=[], written=null;
-  const server={};
+  const server=existingSubdomain ? {subdomain:existingSubdomain} : {};
   const security={isSafeDnsLabel:s=>/^[a-z0-9-]+$/i.test(s),curlPostJSON:async()=>{count++;if(count===2 && concurrentChange)server.differentGeyserPort=2;return count===2 && failSecond?{success:false}:{success:true,result:{id:count===1?'aaaa':'bbbb'}}},curlDeleteJSON:async url=>{deleted.push(url.split('/').pop());return {success:!failRollback}}};
   const src=fs.readFileSync(path.join(__dirname,'../routes/server/index.js'),'utf8');
   const start=src.indexOf('router.post("/:id/claimSubdomain"'),end=src.indexOf('router.post("/:id/deleteSubdomain"',start);assert(start>=0&&end>start);
@@ -24,3 +24,5 @@ test('tries both cleanup operations even if one fails',async()=>{const a=fixture
 test('preserves server settings changed during DNS creation',async()=>{const a=fixture({concurrentChange:true});const r=await a.call();assert.equal(r.code,200);assert.equal(a.written.differentGeyserPort,2)});
 
 test('keeps a saved subdomain if reconciliation cannot start',async()=>{const a=fixture({failReconcile:true});const r=await a.call();assert.equal(r.code,200);assert.equal(a.written.subdomain,'example');assert.deepEqual(a.deleted,[])});
+
+test('repeating a completed claim returns success without changing DNS',async()=>{const a=fixture({existingSubdomain:'example'});const r=await a.call();assert.equal(r.code,200);assert.equal(r.body.msg,'Done');assert.deepEqual(a.deleted,[]);assert.equal(a.written,null)});

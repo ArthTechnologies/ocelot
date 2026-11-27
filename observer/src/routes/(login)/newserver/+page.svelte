@@ -236,6 +236,13 @@
   }
 
   onMount(() => {
+    try {
+      const pending = JSON.parse(localStorage.getItem("pendingSubdomainCreation") || "null");
+      if (pending && pending.account === localStorage.getItem("accountEmail") && Number.isSafeInteger(pending.id) && pending.id >= 0) {
+        createdServerId = pending.id;
+        requestedSubdomain = pending.subdomain || "";
+      }
+    } catch (_) { /* Ignore invalid local recovery data. */ }
     syncSoftwareDropdownTo(quickSoftware);
   });
 
@@ -434,6 +441,10 @@
       let modpackID = localStorage.getItem("modpackID");
       let versionID = localStorage.getItem("modpackVersionID");
       creating = true;
+      if (createdServerId === null) {
+        // Save before sending: an interrupted response must not trigger a second creation.
+        localStorage.setItem("pendingSubdomainCreation", JSON.stringify({id: Number(id), subdomain: chosenSubdomain, account: localStorage.getItem("accountEmail")}));
+      }
       (createdServerId !== null ? Promise.resolve(true) : createServer(
         id,
         chosenSubdomain,
@@ -468,6 +479,7 @@
               return;
             }
           }
+          localStorage.removeItem("pendingSubdomainCreation");
           console.log("redricting to homepage...");
           // dispatch "redrict" (tells the navbar to refresh its server list
           // and update the highlighted icon) only after the navigation has
@@ -484,6 +496,7 @@
       location.reload();
     }, 300);
         } else {
+          localStorage.removeItem("pendingSubdomainCreation");
           creating = false;
           const resMsg = typeof res === "string" ? res : "";
           if (resMsg.includes("Maximum servers"))
@@ -494,7 +507,7 @@
             alert($t("alert.subscribe"));
           else alert(resMsg);
         }
-      }).catch(() => { creating = false; alert("Could not create the server. Please check your servers before retrying."); });
+      }).catch(() => { createdServerId = Number(id); creating = false; alert("The creation result is unknown. Retry the subdomain claim here; if the server was not created, contact support."); });
     } else if (browser) {
       alert($t("alert.enterName"));
     }

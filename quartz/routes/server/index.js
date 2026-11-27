@@ -1665,6 +1665,7 @@ router.post("/:id/claimSubdomain", async function (req, res) {
     fs.existsSync(`servers/${req.params.id}`)
   ) {
     if (server.subdomain !== undefined) {
+      if (server.subdomain === subdomain) return res.status(200).json({ msg: "Done" });
       return res.status(400).json({ msg: "Server already has a subdomain." });
     }
     // Both values get embedded in a Cloudflare DNS record (name + target),
