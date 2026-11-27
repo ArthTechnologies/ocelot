@@ -17,7 +17,6 @@
 
   let version = "1.19.4";
   export let software = $t("software.paper");
-  let name = "";
   let requestedSubdomain = "";
   let visible = false;
   let gamemode: string;
@@ -399,8 +398,8 @@
 
   function send() {
     const chosenSubdomain = requestedSubdomain.trim().toLowerCase();
-    if (chosenSubdomain && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(chosenSubdomain)) {
-      alert("Enter a valid subdomain using letters, numbers and hyphens.");
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(chosenSubdomain)) {
+      alert("Enter a subdomain using letters, numbers and hyphens.");
       return;
     }
     let addons = [];
@@ -427,14 +426,13 @@
 
     console.log("cmd = " + cmd);
 
-    console.log(browser && name != "");
-    if (browser && name != "") {
+    if (browser) {
       let modpackURL = localStorage.getItem("modpackURL");
       let modpackID = localStorage.getItem("modpackID");
       let versionID = localStorage.getItem("modpackVersionID");
       createServer(
         id,
-        name,
+        chosenSubdomain,
         sSoftware,
         sVersion,
         addons,
@@ -654,14 +652,11 @@
     <div id="serverForm">
       <form>
         <div class="flex flex-col w-[22rem] xl:w-[30rem]">
-          <label class="label" for="1">{$t("newserver.l.name")}</label>
-          <input
-            bind:value={name}
-            id="nameInput"
-            class="input-bordered input "
-            type="text"
-            placeholder="{$t('general.ex')} My Minecraft Server"
-          />
+          <label class="label" for="subdomainInput">Subdomain</label>
+          <label class="input input-bordered flex items-center gap-2">
+            <input id="subdomainInput" class="grow" type="text" bind:value={requestedSubdomain} maxlength="63" placeholder="Choose subdomain" required />
+            <span class="text-xs text-gray-500">.arthmc.xyz</span>
+          </label>
 
           <!-- svelte-ignore a11y-label-has-associated-control -->
           <label class="label" for="softwareDropdown"
@@ -903,10 +898,6 @@
               <Modpacks />{/if}
           </div>
 
-          <label class="form-control mt-4">
-            <span class="label-text">Choose a subdomain (optional)</span>
-            <input class="input input-bordered" type="text" bind:value={requestedSubdomain} maxlength="63" placeholder="your-server" />
-          </label>
           <a on:click={send} class="btn btn-neutral mt-4"
             >{$t("button.createServer")}</a
           >
