@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { apiurl, createServer, getServers } from "$lib/scripts/req";
+  import { apiurl, createServer, getServers, getServerNode } from "$lib/scripts/req";
   import { t, locale, locales } from "$lib/scripts/i18n";
   import Helper from "$lib/components/ui/Helper.svelte";
   import { goto } from "$app/navigation";
@@ -18,6 +18,7 @@
   let version = "1.19.4";
   export let software = $t("software.paper");
   let name = "";
+  let requestedSubdomain = "";
   let visible = false;
   let gamemode: string;
   let admin = "";
@@ -397,6 +398,11 @@
   }
 
   function send() {
+    const chosenSubdomain = requestedSubdomain.trim().toLowerCase();
+    if (chosenSubdomain && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(chosenSubdomain)) {
+      alert("Enter a valid subdomain using letters, numbers and hyphens.");
+      return;
+    }
     let addons = [];
     let cmd = [];
     let sSoftware = software.toLowerCase().split(" - ")[0];
@@ -436,12 +442,27 @@
         modpackURL,
         modpackID,
         versionID
-      ).then((res) => {
+      ).then(async (res) => {
         localStorage.setItem("modpackURL", "");
         localStorage.setItem("modpackID", "");
         localStorage.setItem("modpackVersionID", "");
         localStorage.setItem("serverSoftware", sSoftware);
         if (res == true) {
+          if (chosenSubdomain) {
+            try {
+              const nodeUrl = getServerNode(id) || apiurl;
+              const baseUrl = new URL(nodeUrl).hostname.split(".")[0];
+              const query = new URLSearchParams({ subdomain: chosenSubdomain, baseUrl });
+              const response = await fetch(`${nodeUrl}server/${id}/claimSubdomain?${query}`, {
+                method: "POST",
+                headers: { username: localStorage.getItem("accountEmail") || "", token: localStorage.getItem("token") || "" },
+              });
+              const result = await response.json();
+              if (!response.ok || result.msg !== "Done") throw new Error(result.msg || "Could not claim subdomain.");
+            } catch (error) {
+              alert(`Your server was created, but its subdomain could not be claimed: ${error.message}. You can try again in Settings.`);
+            }
+          }
           console.log("redricting to homepage...");
           // dispatch "redrict" (tells the navbar to refresh its server list
           // and update the highlighted icon) only after the navigation has
@@ -882,6 +903,10 @@
               <Modpacks />{/if}
           </div>
 
+          <label class="form-control mt-4">
+            <span class="label-text">Choose a subdomain (optional)</span>
+            <input class="input input-bordered" type="text" bind:value={requestedSubdomain} maxlength="63" placeholder="your-server" />
+          </label>
           <a on:click={send} class="btn btn-neutral mt-4"
             >{$t("button.createServer")}</a
           >
