@@ -1714,7 +1714,8 @@ router.post("/:id/claimSubdomain", async function (req, res) {
       if (server.subdomain !== undefined) throw new Error("Subdomain changed.");
       server.subdomain = subdomain;
       fs.writeFileSync(`servers/${req.params.id}/server.json`, JSON.stringify(server, null, 2));
-      f.reconcileBedrockSubdomain(req.params.id);
+      try { f.reconcileBedrockSubdomain(req.params.id); }
+      catch (err) { console.error(`Bedrock DNS reconciliation could not start for server ${req.params.id}: ${err.message}`); }
       return res.status(200).json({ msg: "Done" });
     } catch (err) {
       let cleanupFailed = false;
