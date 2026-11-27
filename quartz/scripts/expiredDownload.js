@@ -206,7 +206,14 @@ function zip(root, snap, { command = 'zip' } = {}) {
     }
   }
   const output = Readable.from(generate());
-  output.on('close', () => { cancelled = true; if (child && child.exitCode === null) child.kill('SIGKILL'); });
+  // Stop the child before destroying the stream: iterator cleanup may wait
+  // for stdout to close, so waiting for the stream's close event can deadlock.
+  const destroy = output.destroy.bind(output);
+  output.destroy = error => {
+    cancelled = true;
+    if (child && child.exitCode === null) child.kill('SIGKILL');
+    return destroy(error);
+  };
   return output;
 }
 function create({ root = process.cwd(), stripe, zipCommand = 'zip' }) {
