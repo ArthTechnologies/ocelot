@@ -19,3 +19,5 @@ test('does not trust unrelated or incomplete startup lines',async()=>{const a=fi
 
 test('claiming a subdomain after startup updates the active port',async()=>{const a=fixture();a.unclaim();a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.equal(a.writes.length,0);a.claim();a.dns.subdomainClaimed('121');await tick();assert.equal(a.writes[0].body.data.port,10187)});
 test('a new boot clears the previously observed port',async()=>{const a=fixture();a.unclaim();a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();a.dns.start('121');a.claim();a.dns.subdomainClaimed('121');await tick();assert.equal(a.writes.length,0)});
+
+test('recognizes coloured startup output',async()=>{const a=fixture();a.dns.observe('121','[Geyser] \x1b[32mStarted Geyser on UDP port 10187\x1b[0m\n');await tick();assert.equal(a.writes[0].body.data.port,10187)});

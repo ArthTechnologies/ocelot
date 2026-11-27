@@ -31,7 +31,8 @@ function create({config, security, readServer, isCurrent, schedule=setTimeout, l
     tails.set(id,lines.pop().slice(-4096));
     for (const line of lines) {
       // Geyser emits either a suppressed-address form or host:port.
-      const m=line.match(/Started Geyser on (?:UDP port |(?:\[[0-9a-f:.]+\]|[0-9a-z.-]+):)(\d{1,5})\s*$/i);
+      const plain = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+      const m=plain.match(/Started Geyser on (?:UDP port |(?:\[[0-9a-f:.]+\]|[0-9a-z.-]+):)(\d{1,5})\s*$/i);
       const port=m && Number(m[1]);
       if (port>0 && port<=65535) { activePorts.set(id, port); void reconcile(id,port,generations.get(id)); }
     }
