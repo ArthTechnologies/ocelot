@@ -135,10 +135,11 @@ function zip(root, snap, { command = 'zip' } = {}) {
     throw fail('Not enough free disk space to prepare this download. Try again later.', 503);
   }
   reservedBytes += size;
-  let remaining = size, child = null, cancelled = false;
+  let remaining = size, child = null, cancelled = false, started = false;
   const release = n => { remaining -= n; reservedBytes -= n; };
   async function* generate() {
     let dir, rootFd;
+    started = true;
     try {
       dir = await fs.promises.mkdtemp(path.join(base, 'arth-export-'));
       await fs.promises.chmod(dir, 0o700);
@@ -211,6 +212,8 @@ function zip(root, snap, { command = 'zip' } = {}) {
   const destroy = output.destroy.bind(output);
   output.destroy = error => {
     cancelled = true;
+    // If the iterator never started, its finally block cannot release space.
+    if (!started && remaining) release(remaining);
     if (child && child.exitCode === null) child.kill('SIGKILL');
     return destroy(error);
   };
