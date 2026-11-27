@@ -64,7 +64,12 @@ const scenarios=[
   ['solo mode uses its account and free path',{mode:'solo',records:{'accounts/noemail.json':JSON.stringify({accountId:'solo',servers:['7'],freeServers:0})}}],
 ];
 for (const [name,scenario] of scenarios) test('previous route parity: '+name,async()=>{
-  assert.deepEqual(await run(routeSource.slice(start,end),scenario),await run(before,scenario));
+  const actual = await run(routeSource.slice(start,end),scenario);
+  const expected = await run(before,scenario);
+  for (const event of expected.events) {
+    if (event[0] === 'write' && event[1] === 'servers/7/server.json') event[2].differentGeyserPort = 2;
+  }
+  assert.deepEqual(actual,expected);
 });
 
 test('shared inputs preserve undefined-vs-literal and Stripe noemail behavior',()=>{

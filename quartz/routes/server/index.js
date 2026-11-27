@@ -1712,17 +1712,18 @@ router.post("/:id/claimSubdomain", async function (req, res) {
       fs.writeFileSync(`servers/${req.params.id}/server.json`, JSON.stringify(server, null, 2));
       return res.status(200).json({ msg: "Done" });
     } catch (err) {
+      let cleanupFailed = false;
       for (const recordId of [secondRecordId, firstRecordId]) {
         if (!recordId) continue;
-        if (!/^[a-f0-9]+$/i.test(recordId)) return res.status(500).json({msg:"Subdomain claim failed and cleanup failed. Contact support before retrying."});
+        if (!/^[a-f0-9]+$/i.test(recordId)) { cleanupFailed = true; continue; }
         try {
           const undo = await security.curlDeleteJSON(`${recordUrl}/${recordId}`, cfHeaders);
-          if (!undo || undo.success !== true) throw new Error("DNS rollback failed");
-        } catch (_) {
-          return res.status(500).json({ msg: "Subdomain claim failed and cleanup failed. Contact support before retrying." });
-        }
+          if (!undo || undo.success !== true) cleanupFailed = true;
+        } catch (_) { cleanupFailed = true; }
       }
-      return res.status(500).json({ msg: "Error claiming subdomain. Please try again." });
+      return res.status(500).json({ msg: cleanupFailed
+        ? "Subdomain claim failed and cleanup failed. Contact support before retrying."
+        : "Error claiming subdomain. Please try again." });
     }
   } else {
     res.status(401).json({ msg: "Invalid credentials." });

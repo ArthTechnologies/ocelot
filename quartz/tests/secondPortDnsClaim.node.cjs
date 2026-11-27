@@ -18,3 +18,5 @@ test('claims both records before recording the subdomain',async()=>{const a=fixt
 test('cleans up the first record if the second fails',async()=>{const a=fixture({failSecond:true});const r=await a.call();assert.equal(r.code,500);assert.deepEqual(a.deleted,['aaaa']);assert.equal(a.written,null)});
 test('cleans up both records if saving fails',async()=>{const a=fixture({failWrite:true});const r=await a.call();assert.equal(r.code,500);assert.deepEqual(a.deleted,['bbbb','aaaa'])});
 test('reports failed cleanup instead of claiming success',async()=>{const a=fixture({failSecond:true,failRollback:true});const r=await a.call();assert.match(r.body.msg,/cleanup failed/i)});
+
+test('tries both cleanup operations even if one fails',async()=>{const a=fixture({failWrite:true,failRollback:true});const r=await a.call();assert.equal(r.code,500);assert.deepEqual(a.deleted,['bbbb','aaaa'])});
