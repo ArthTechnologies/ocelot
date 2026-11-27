@@ -1708,6 +1708,10 @@ router.post("/:id/claimSubdomain", async function (req, res) {
       const res2 = await security.curlPostJSON(recordUrl, cfHeaders, makeRecord("udp"));
       if (!res2 || res2.success !== true || !res2.result?.id) throw new Error("Second DNS record could not be created.");
       secondRecordId = res2.result.id;
+      // DNS calls are asynchronous; preserve changes made while they ran.
+      if (!utils.hasAccess(token, readJSON("accounts/" + email + ".json"), req.params.id)) throw new Error("Access changed.");
+      server = readJSON(`servers/${req.params.id}/server.json`);
+      if (server.subdomain !== undefined) throw new Error("Subdomain changed.");
       server.subdomain = subdomain;
       fs.writeFileSync(`servers/${req.params.id}/server.json`, JSON.stringify(server, null, 2));
       f.reconcileBedrockSubdomain(req.params.id);
