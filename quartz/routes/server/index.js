@@ -382,6 +382,9 @@ router.post(`/:id/state/:state`, function (req, res) {
   console.log(token + " " + account.token + utils.hasAccess(token, account, req.params.id));
   if (utils.hasAccess(token, account, req.params.id)) {
     let state = req.params.state;
+    if ((state === "start" || state === "restart") && server.pendingSubdomain && !server.subdomain) {
+      return res.status(409).json({msg:"Claim the required subdomain before starting this server."});
+    }
     let id = req.params.id;
     let token = req.headers.token;
 

@@ -511,6 +511,17 @@ function run(
   modpackVersionID
 ) {
   if (getState(id) !== "false") return;
+  // Check before touching processes or world files, including non-panel starts.
+  try {
+    const server = readJSON(`servers/${id}/server.json`);
+    if (server.pendingSubdomain && !server.subdomain) {
+      recordStartFailure(id, null, "Claim the required subdomain before starting this server.");
+      return;
+    }
+  } catch (error) {
+    recordStartFailure(id, null, "Could not read server settings.");
+    return;
+  }
   const runtimeToken = trackServerRun(id);
   latestLaunchTokens.set(String(id), runtimeToken);
   try {
