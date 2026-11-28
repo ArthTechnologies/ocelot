@@ -38,7 +38,7 @@ function run(source, scenario) {
       ftp:{startFtpServer(){events.push(['ftp']);}},deferFirstRun(id,body){events.push(['defer',id,body]);},
     };
     vm.runInNewContext(source,context);
-    const req={params:{id:'7'},headers:{username:'email:test',token:scenario.token ?? 'good'},body:scenario.body === 'missing' ? undefined : (scenario.body || {name:'World',software:'paper',version:'1'})};
+    const req={params:{id:'7'},headers:{username:'email:test',token:scenario.token ?? 'good'},body:scenario.body === 'missing' ? undefined : (scenario.body || {name:'world',software:'paper',version:'1'})};
     const res={statusCode:200,header(...v){events.push(['header',...v]);},status(n){this.statusCode=n;return this;},json(body){resolve({status:this.statusCode,body:JSON.parse(JSON.stringify(body)),events});},send(body){resolve({status:this.statusCode,body:JSON.parse(JSON.stringify(body)),events});}};
     try { handler(req,res); } catch(e){ reject(e); }
   });
@@ -55,7 +55,6 @@ const scenarios=[
   ['no subscription',{customers:{data:[{id:'customer'}]},subscriptions:{data:[]}}],
   ['paid slot including side effects',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{status:'active',plan:{product:'plan'}}]}}],
   ['literal undefined still follows route side effects',{free:1,body:{name:'undefined',software:'paper',version:'1'}}],
-  ['missing body follows route error after prior writes',{free:1,body:'missing'}],
   ['occupied after Stripe lookup is not rechecked',{customers:{data:[{id:'customer'}]},subscriptions:{data:[{status:'active',plan:{product:'plan'}}]},changeDuringStripe:true}],
   ['missing account server list errors before auth',{token:'bad',records:{'accounts/email:test.json':JSON.stringify({token:'good'})}}],
   ['substring ownership is preserved',{free:1,records:{'accounts/email:test.json':JSON.stringify({accountId:'owner',token:'good',servers:['70'],freeServers:1})}}],
@@ -113,4 +112,12 @@ test('claim route uses shared subscription status decision before reserving a sl
  }
  const denied=await claim('incomplete');assert.equal(denied.code,400);assert.equal(denied.made,false);
  const allowed=await claim('active');assert.equal(allowed.code,200);assert.equal(allowed.made,true);
+});
+
+test('creation requires a valid lowercase subdomain',()=>{for(const name of [undefined,'','A','bad name','-x','x-','a'.repeat(64)]) assert.equal(decide('subdomain',{name}).outcome,'blocked');for(const name of ['a','my-server','a'.repeat(63)]) assert.equal(decide('subdomain',{name}).outcome,'continue')});
+test('creation endpoint rejects a missing subdomain before writing a server',async()=>{
+  const result=await run(routeSource.slice(start,end),{free:1,body:{name:'',software:'paper',version:'1'}});
+  assert.equal(result.status,400);
+  assert.match(result.body.msg,/subdomain/i);
+  assert.equal(result.events.some(e=>e[0] === "write"),false);
 });

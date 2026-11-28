@@ -948,6 +948,8 @@ router.post(`/new/:id`, function (req, res) {
     console.log("account", account);
     const authDecision = creationDecision.decide('auth', { token, account, mode });
     if (authDecision.outcome === 'continue') {
+      const subdomainDecision = creationDecision.decide('subdomain', { name: req.body?.name });
+      if (subdomainDecision.outcome !== 'continue') return res.status(subdomainDecision.status).json(subdomainDecision.body);
       const slotDecision = creationDecision.decide('slot', { id, exists: fs.existsSync("servers/" + id + "/server.json") });
       if (slotDecision.outcome === 'continue') {
         console.log(id);
