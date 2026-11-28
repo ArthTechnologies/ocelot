@@ -130,15 +130,14 @@ router.get(`/`, function (req, res) {
     let id = req.params.id;
 
     if (f.checkServer(id).software == "velocity") {
-      var text = fs.readFileSync(`servers/${id}/velocity.toml`).toString();
+      var text = fs.existsSync(`servers/${id}/velocity.toml`)
+        ? fs.readFileSync(`servers/${id}/velocity.toml`).toString() : "";
       var textByLine = text.split("\n");
-      let index = textByLine.findIndex((line) => {
-        return line.includes("motd");
-      });
-      desc = textByLine[index].split("=")[1];
-
-      //cut off the quotes
-      desc = desc.substring(2, desc.length - 1);
+      let index = textByLine.findIndex((line) => line.includes("motd"));
+      if (index !== -1) {
+        desc = (textByLine[index].split("=")[1] || "").trim();
+        if (desc.startsWith('"') && desc.endsWith('"')) desc = desc.slice(1, -1);
+      }
     } else {
       // A server that was created but never started has no server.properties
       // yet (the first Start writes it from the template).
