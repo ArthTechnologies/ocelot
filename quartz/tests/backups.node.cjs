@@ -313,3 +313,158 @@ test('triggering the backup cycle while one is already running does not start a 
     assert.equal(zipsForServer30, 1, 'server 30 must only be zipped once even though the cycle was triggered twice');
   });
 });
+
+// ---------------------------------------------------------------------------
+// planPreZipRetention: refusing to start, and never wiping the last backup
+// before a replacement has actually succeeded.
+// ---------------------------------------------------------------------------
+
+test('planPreZipRetention refuses to start when there are zero or negative slots, without marking anything for deletion', async () => {
+  await withTmpCwd(async () => {
+    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    const existing = ['100.zip', '200.zip', '300.zip'];
+    for (const slots of [0, -1, -5]) {
+      const result = backups.planPreZipRetention(existing, slots);
+      assert.equal(result.allowed, false, `slots=${slots} must refuse to start`);
+      assert.equal(result.toDelete.length, 0, `slots=${slots} must not delete any existing backup`);
+    }
+  });
+});
+
+test('planPreZipRetention always keeps at least one existing backup until the replacement succeeds', async () => {
+  await withTmpCwd(async () => {
+    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    // Exactly 1 slot: the new backup being written needs the slot, so 0 of the
+    // existing ones should survive the pre-zip trim target - but since only 1
+    // already exists, the floor at 1 means it is NOT deleted pre-zip.
+    const oneExisting = backups.planPreZipRetention(['100.zip'], 1);
+    assert.equal(oneExisting.allowed, true);
+    assert.equal(oneExisting.toDelete.length, 0, 'the only existing backup must survive pre-zip even with just 1 slot');
+
+    // 5 existing backups, 3 slots -> keep (3-1)=2 before zip, delete the 3 oldest.
+    const many = backups.planPreZipRetention(['100.zip', '200.zip', '300.zip', '400.zip', '500.zip'], 3);
+    assert.equal(many.allowed, true);
+    assert.deepEqual(Array.from(many.toDelete), ['100.zip', '200.zip', '300.zip']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// End-to-end: refusing to start a backup that cannot respect the reserve, and
+// never losing an existing good backup to a refused or failed attempt.
+// ---------------------------------------------------------------------------
+
+test('backupSingleServer refuses to start, and does not touch the existing backup, when disk space is below the reserve', async () => {
+  await withTmpCwd(async () => {
+    makeServer(40);
+    fs.mkdirSync('backups/40', { recursive: true });
+    fs.writeFileSync('backups/40/1000.zip', 'existing-good-backup');
+    // spaceAvailable (50GB) is below RESERVE_FREE_BYTES (100GB) -> slots go
+    // deeply negative regardless of world size.
+    const { backups } = load({ spaceAvailable: 50 * GB, worldSize: 10 * 1024 * 1024, backupsFolderSize: 0 }, [], []);
+    await assert.rejects(backups.backupSingleServer('40'), /[Nn]ot enough free disk space/);
+    assert.deepEqual(fs.readdirSync('backups/40'), ['1000.zip'], 'the pre-existing backup must survive a refused attempt untouched');
+  });
+});
+
+test('the scheduled cycle skips a server below the reserve without deleting its existing backup', async () => {
+  await withTmpCwd(async () => {
+    makeServer(41);
+    fs.mkdirSync('backups/41', { recursive: true });
+    fs.writeFileSync('backups/41/1000.zip', 'existing-good-backup');
+    const calls = [];
+    const { backups } = load({ spaceAvailable: 50 * GB, worldSize: 10 * 1024 * 1024, backupsFolderSize: 0 }, [], calls);
+    backups.triggerBackupCycle();
+    await waitUntilIdle(backups);
+    assert.equal(calls.length, 0, 'no zip should ever be attempted when below the reserve');
+    assert.deepEqual(fs.readdirSync('backups/41'), ['1000.zip'], 'the pre-existing backup must survive the skipped cycle untouched');
+  });
+});
+
+test('a real failed zip attempt leaves a pre-existing good backup from before the attempt fully intact', async () => {
+  await withTmpCwd(async () => {
+    makeServer(42);
+    fs.mkdirSync('backups/42', { recursive: true });
+    fs.writeFileSync('backups/42/1000.zip', 'existing-good-backup');
+    // Only 1 slot: planPreZipRetention must not delete the existing backup
+    // pre-zip (floor-of-1 rule), so it is still there when the zip fails.
+    const queue = [{ code: 1, leavePartialFile: true }];
+    const { backups } = load({ spaceAvailable: 110 * GB, worldSize: 10 * GB, backupsFolderSize: 0 }, queue, []);
+    await assert.rejects(backups.backupSingleServer('42'), /Zip failed/);
+    assert.deepEqual(
+      fs.readdirSync('backups/42'),
+      ['1000.zip'],
+      'the pre-existing good backup must still be present, and the failed attempt\'s partial file must be gone'
+    );
+    assert.equal(fs.readFileSync('backups/42/1000.zip', 'utf8'), 'existing-good-backup', 'content must be untouched, not truncated/replaced');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Concurrency: enforceGlobalCap is serialized across different servers/paths.
+// ---------------------------------------------------------------------------
+
+test('enforceGlobalCap handles concurrent calls safely and still enforces the cap correctly', async () => {
+  await withTmpCwd(async () => {
+    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    fs.mkdirSync('backups/1', { recursive: true });
+    fs.mkdirSync('backups/2', { recursive: true });
+    fs.mkdirSync('backups/3', { recursive: true });
+    fs.writeFileSync('backups/1/50.zip', 'a'.repeat(40)); // evictable (not server 1's newest)
+    fs.writeFileSync('backups/1/100.zip', 'a'.repeat(40)); // server 1's newest -> protected
+    fs.writeFileSync('backups/2/150.zip', 'a'.repeat(40)); // server 2's only/newest -> protected
+    fs.writeFileSync('backups/3/250.zip', 'a'.repeat(40)); // server 3's only/newest -> protected
+    // Total 160; cap 150 requires exactly one eviction (the 40-byte 50.zip).
+    const [r1, r2] = await Promise.all([backups.enforceGlobalCap(150), backups.enforceGlobalCap(150)]);
+    assert.equal(r1, undefined);
+    assert.equal(r2, undefined);
+    assert.equal(fs.existsSync('backups/1/50.zip'), false, 'the one evictable file must be gone');
+    assert.equal(fs.existsSync('backups/1/100.zip'), true, 'server 1 newest must survive concurrent cap passes');
+    assert.equal(fs.existsSync('backups/2/150.zip'), true, 'server 2 newest must survive concurrent cap passes');
+    assert.equal(fs.existsSync('backups/3/250.zip'), true, 'server 3 newest must survive concurrent cap passes');
+  });
+});
+
+test('manual backups for two different servers can complete concurrently without errors or interference', async () => {
+  await withTmpCwd(async () => {
+    makeServer(50);
+    makeServer(51);
+    const queue = [{ code: 0, delayMs: 20 }, { code: 0, delayMs: 10 }];
+    const { backups } = load({ spaceAvailable: 500 * GB, worldSize: 10 * 1024 * 1024, backupsFolderSize: 0 }, queue, []);
+    await Promise.all([backups.backupSingleServer('50'), backups.backupSingleServer('51')]);
+    assert.equal(fs.readdirSync('backups/50').length, 1);
+    assert.equal(fs.readdirSync('backups/51').length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// planCapEviction: an in-progress backup must never be mistaken for "the
+// protected newest" in place of the last backup that actually completed.
+// ---------------------------------------------------------------------------
+
+test('planCapEviction protects a server\'s newest *completed* backup, not a newer in-progress one, from eviction', async () => {
+  await withTmpCwd(async () => {
+    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    const all = [
+      // Server 1: an older completed backup, the real last-good completed
+      // backup, and a newer in-progress replacement that might still fail.
+      { serverId: '1', filename: '100.zip', timestamp: 100, size: 40 },
+      { serverId: '1', filename: '300.zip', timestamp: 300, size: 40 },
+      { serverId: '1', filename: '500.zip', timestamp: 500, size: 40, inProgress: true },
+      // Server 2's only/newest backup.
+      { serverId: '2', filename: '200.zip', timestamp: 200, size: 40 },
+    ];
+    // Total 160 > cap 100. Only 100.zip (server 1's oldest, not its newest
+    // completed) is evictable; 300.zip (newest completed), 500.zip
+    // (in-progress), and 200.zip (server 2's newest) are all protected, so
+    // even after evicting everything evictable the node is still over cap.
+    // Before the fix, 500.zip's higher timestamp would have been picked as
+    // "the protected newest" for server 1, leaving 300.zip - the actual last
+    // completed backup - eligible for eviction instead.
+    const result = backups.planCapEviction(all, 100);
+    const deletedFilenames = Array.from(result.toDelete, (b) => b.filename);
+    assert.deepEqual(deletedFilenames, ['100.zip']);
+    assert.equal(deletedFilenames.includes('300.zip'), false, 'the last completed backup must never be evicted in place of an in-progress one');
+    assert.equal(result.overCap, true, 'the cap cannot be met without evicting a protected backup, and that must be reported');
+    assert.equal(result.remainingSize, 120);
+  });
+});

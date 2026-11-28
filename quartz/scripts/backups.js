@@ -101,6 +101,52 @@ function computeBackupSlots(spaceAvailableBytes, backupsFolderSizeBytes, worldSi
   return Math.floor((spaceAvailableBytes - RESERVE_FREE_BYTES + backupsFolderSizeBytes) / worldSizeBytes);
 }
 
+// Decides which of a server's existing backups (filenames, sorted
+// oldest-first) to delete *before* attempting a new one, and whether
+// starting a new backup is safe at all.
+//
+//  - backupSlots < 1 means `computeBackupSlots` already determined that even
+//    deleting *every* backup on the whole node wouldn't leave room for one
+//    more world-sized backup while respecting RESERVE_FREE_BYTES (a failed
+//    real disk measurement - which commands.js reports as 0 - conservatively
+//    reads as "no room" here too). Refuse to start rather than deleting a
+//    server's backups for a new one that was never going to safely fit.
+//  - Otherwise, trims toward keeping `backupSlots - 1` existing backups
+//    (reserving one slot for the backup about to be written), but never
+//    below 1 kept when at least 1 already exists: the single most recent
+//    existing backup always survives pre-zip and is only ever removed (by
+//    `pruneAfterSuccess`) after the new backup actually succeeds. This way
+//    a failed zip can never leave a server with zero backups.
+function planPreZipRetention(sortedFilenames, backupSlots) {
+  if (backupSlots < 1) {
+    return { allowed: false, toDelete: [] };
+  }
+  if (sortedFilenames.length === 0) {
+    return { allowed: true, toDelete: [] };
+  }
+  const targetKeepBeforeZip = Math.max(backupSlots - 1, 1);
+  const amountToDelete = Math.max(0, sortedFilenames.length - targetKeepBeforeZip);
+  return { allowed: true, toDelete: sortedFilenames.slice(0, amountToDelete) };
+}
+
+// After a new backup succeeds, trims a server's backups down to
+// `backupSlots` total (now including the one just written). Reuses the
+// `backupSlots` value computed before the zip ran - real disk state may
+// have shifted slightly during the zip, but that value already justified
+// starting the backup, and this only ever deletes older files, never the
+// one just created.
+async function pruneAfterSuccess(serverId, backupSlots) {
+  const files = (await fs.readdir(`./backups/${serverId}`)).sort();
+  const amountToDelete = Math.max(0, files.length - Math.max(backupSlots, 1));
+  for (let j = 0; j < amountToDelete; j++) {
+    try {
+      await fs.rm(`./backups/${serverId}/${files[j]}`, { recursive: true, force: true });
+    } catch (err) {
+      console.error(`Error pruning old backup ./backups/${serverId}/${files[j]}:`, err.message);
+    }
+  }
+}
+
 // Every backup file on disk across every server, for the global cap pass.
 async function listAllBackups() {
   let serverDirs;
@@ -151,14 +197,21 @@ function planCapEviction(all, capBytes) {
   let totalSize = all.reduce((sum, b) => sum + b.size, 0);
   if (totalSize <= capBytes) return { toDelete: [], remainingSize: totalSize, overCap: false };
 
-  const newestByServer = new Map();
+  // "Newest" for the "always keep a server's last backup" rule must mean the
+  // newest *completed* backup. An in-progress file is separately protected
+  // below (it's not evictable), but it isn't a usable backup yet - treating
+  // it as "the one we keep" would let the last real completed backup get
+  // evicted while the replacement is still being written, and might still
+  // fail, leaving the server with zero usable backups.
+  const newestCompletedByServer = new Map();
   for (const b of all) {
-    const current = newestByServer.get(b.serverId);
-    if (!current || b.timestamp > current.timestamp) newestByServer.set(b.serverId, b);
+    if (b.inProgress) continue;
+    const current = newestCompletedByServer.get(b.serverId);
+    if (!current || b.timestamp > current.timestamp) newestCompletedByServer.set(b.serverId, b);
   }
 
   const candidates = all
-    .filter((b) => newestByServer.get(b.serverId) !== b && !b.inProgress)
+    .filter((b) => !b.inProgress && newestCompletedByServer.get(b.serverId) !== b)
     .sort((a, b) => a.timestamp - b.timestamp);
 
   const toDelete = [];
@@ -178,7 +231,7 @@ function planCapEviction(all, capBytes) {
 // needing a special one-time migration. `capBytes` defaults to
 // MAX_BACKUPS_BYTES; tests pass a small override so they can exercise this
 // against real (tiny) fixture files instead of needing terabytes of data.
-async function enforceGlobalCap(capBytes = MAX_BACKUPS_BYTES) {
+async function enforceGlobalCapUnserialized(capBytes = MAX_BACKUPS_BYTES) {
   const all = await listAllBackups();
   if (all.length === 0) return;
 
@@ -203,6 +256,26 @@ async function enforceGlobalCap(capBytes = MAX_BACKUPS_BYTES) {
   if (overCap) {
     console.error(`Backup cap: ./backups is still ${remainingSize} bytes (over the ${capBytes}-byte cap) after removing every backup that isn't a server's last remaining one or currently being written.`);
   }
+}
+
+// The scheduled cycle and a manual backup for a *different* server can each
+// finish their own zip and call this around the same time. Two concurrent
+// passes would each compute `listAllBackups()`/totalSize from a snapshot
+// that doesn't see the other's in-flight deletions, risking evicting more
+// backups than the cap actually requires. Serialize every call behind one
+// queue (per module instance) so only one enforcement pass ever runs at a
+// time, regardless of which path or server triggered it.
+let capEnforcementQueue = Promise.resolve();
+function enforceGlobalCap(capBytes = MAX_BACKUPS_BYTES) {
+  const run = capEnforcementQueue.then(
+    () => enforceGlobalCapUnserialized(capBytes),
+    () => enforceGlobalCapUnserialized(capBytes)
+  );
+  capEnforcementQueue = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
 }
 
 async function getWorldFileCount(serverId) {
@@ -366,26 +439,28 @@ async function runCycle() {
       console.log(`Attempting to backup server ${serverIds[i]}...`);
       await fs.mkdir(`./backups/${serverId}`, { recursive: true });
 
-      const backupFolder = await fs.readdir(`./backups/${serverId}`);
+      const backupFolder = (await fs.readdir(`./backups/${serverId}`)).sort();
+      const { allowed, toDelete } = planPreZipRetention(backupFolder, backupSlots);
 
-      if (backupFolder.length >= backupSlots) {
-        // Clamped: backupSlots can go negative when the node is already
-        // under the free-space reserve, which must not make us index past
-        // the end of `sorted` or attempt to delete more files than exist.
-        const amountToDelete = Math.min(backupFolder.length, Math.max(0, backupFolder.length - backupSlots));
-        const sorted = backupFolder.sort();
-
-        for (let j = 0; j < amountToDelete; j++) {
-          await fs.rm(`./backups/${serverId}/${sorted[j]}`, {
-            recursive: true,
-            force: true,
-          });
-        }
+      if (!allowed) {
+        console.log(
+          `Skipping backup for server ${serverId}: not enough free disk space to respect the ${RESERVE_FREE_BYTES}-byte reserve, even after deleting every backup on the node.`
+        );
+        continue;
       }
+
+      for (const filename of toDelete) {
+        await fs.rm(`./backups/${serverId}/${filename}`, {
+          recursive: true,
+          force: true,
+        });
+      }
+
       console.log(`Attempting to zip server ${serverIds[i]}...`);
       const timestamp = Date.now();
       try {
         await runZip(serverId, timestamp);
+        await pruneAfterSuccess(serverId, backupSlots);
       } catch (err) {
         console.error(`Error backing up server ${serverId}:`, err.message);
       }
@@ -482,7 +557,7 @@ async function backupSingleServer(serverId) {
     // Create backup folder
     await fs.mkdir(`./backups/${serverId}`, { recursive: true });
 
-    const backupFolder = await fs.readdir(`./backups/${serverId}`);
+    const backupFolder = (await fs.readdir(`./backups/${serverId}`)).sort();
 
     // Get space available and world size for this specific server
     const worldSize = await getWorldTotalSize(serverId);
@@ -491,17 +566,21 @@ async function backupSingleServer(serverId) {
 
     const backupSlots = computeBackupSlots(spaceAvailable, backupsFolderSize, worldSize);
 
-    // Delete old backups if necessary
-    if (backupFolder.length >= backupSlots) {
-      const amountToDelete = Math.min(backupFolder.length, Math.max(0, backupFolder.length - backupSlots + 1));
-      const sorted = backupFolder.sort();
+    // Delete old backups if necessary, but never the last one still on disk -
+    // if there isn't room to safely keep at least one backup while writing a
+    // new one, refuse to start rather than risk leaving the server with none.
+    const { allowed, toDelete } = planPreZipRetention(backupFolder, backupSlots);
+    if (!allowed) {
+      throw new Error(
+        `Not enough free disk space to safely back up server ${serverId} while keeping the ${RESERVE_FREE_BYTES}-byte reserve free, even after deleting every backup on the node.`
+      );
+    }
 
-      for (let j = 0; j < amountToDelete; j++) {
-        await fs.rm(`./backups/${serverId}/${sorted[j]}`, {
-          recursive: true,
-          force: true,
-        });
-      }
+    for (const filename of toDelete) {
+      await fs.rm(`./backups/${serverId}/${filename}`, {
+        recursive: true,
+        force: true,
+      });
     }
 
     const timestamp = Date.now();
@@ -511,6 +590,7 @@ async function backupSingleServer(serverId) {
       console.error(`Error backing up server ${serverId}:`, err.message);
       throw err;
     }
+    await pruneAfterSuccess(serverId, backupSlots);
 
     try {
       await enforceGlobalCap();
@@ -559,6 +639,7 @@ module.exports = {
   RESERVE_FREE_BYTES,
   MAX_BACKUPS_BYTES,
   computeBackupSlots,
+  planPreZipRetention,
   planCapEviction,
   enforceGlobalCap,
 };
