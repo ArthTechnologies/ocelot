@@ -977,6 +977,7 @@ router.post(`/new/:id`, function (req, res) {
             if (creationDecision.decide('inputs', { branch: 'free', username: em, body: req.body }).writeServer) {
               let server = {};
               server.name = req.body.name;
+              server.pendingSubdomain = req.body.name;
               server.software = req.body.software;
               server.version = req.body.version;
               server.specialDatapacks = req.body.addons;
@@ -1109,6 +1110,7 @@ router.post(`/new/:id`, function (req, res) {
                             );
                             let server = {};
                             server.name = req.body.name;
+                            server.pendingSubdomain = req.body.name;
                             server.software = req.body.software;
                             server.version = req.body.version;
                             server.addons = req.body.addons;
@@ -1716,6 +1718,7 @@ router.post("/:id/claimSubdomain", async function (req, res) {
       server = readJSON(`servers/${req.params.id}/server.json`);
       if (server.subdomain !== undefined) throw new Error("Subdomain changed.");
       server.subdomain = subdomain;
+      delete server.pendingSubdomain;
       fs.writeFileSync(`servers/${req.params.id}/server.json`, JSON.stringify(server, null, 2));
       try { f.reconcileBedrockSubdomain(req.params.id); }
       catch (err) { console.error(`Bedrock DNS reconciliation could not start for server ${req.params.id}: ${err.message}`); }

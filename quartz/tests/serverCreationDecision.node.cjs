@@ -68,6 +68,8 @@ for (const [name,scenario] of scenarios) test('previous route parity: '+name,asy
   for (const event of expected.events) {
     if (event[0] === 'write' && event[1] === 'servers/7/server.json') event[2].differentGeyserPort = 2;
   }
+  // New servers record the required subdomain until the DNS claim succeeds.
+  for (const event of actual.events) if (event[0] === 'write' && event[1] === 'servers/7/server.json') delete event[2].pendingSubdomain;
   assert.deepEqual(actual,expected);
 });
 
