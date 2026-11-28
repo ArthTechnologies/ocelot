@@ -23,3 +23,5 @@ test('a new boot clears the previously observed port',async()=>{const a=fixture(
 test('recognizes coloured startup output',async()=>{const a=fixture();a.dns.observe('121','[Geyser] \x1b[32mStarted Geyser on UDP port 10187\x1b[0m\n');await tick();assert.equal(a.writes[0].body.data.port,10187)});
 
 test('retries when reading server settings fails temporarily',async()=>{const a=fixture();a.readFail(true);a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.equal(a.timers.length,1);a.readFail(false);await a.timers.shift()();assert.equal(a.writes[0].body.data.port,10187)});
+
+test('an older port retry cannot overwrite a newer startup report',async()=>{const a=fixture();a.fail(true);a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.equal(a.timers.length,1);a.fail(false);a.dns.observe('121','Started Geyser on UDP port 10188\n');await tick();await a.timers.shift()();assert.equal(a.writes.length,2);assert.equal(a.writes[1].body.data.port,10188)});

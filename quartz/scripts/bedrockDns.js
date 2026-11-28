@@ -3,7 +3,7 @@ function create({config, security, readServer, isCurrent, schedule=setTimeout, l
   const generations = new Map(), tails = new Map(), activePorts = new Map();
   function start(id) { id=String(id); generations.set(id,(generations.get(id)||0)+1); tails.delete(id); activePorts.delete(id); }
   async function reconcile(id, port, generation) {
-    if (generations.get(id)!==generation || !isCurrent(id)) return;
+    if (generations.get(id)!==generation || activePorts.get(id)!==port || !isCurrent(id)) return;
     try {
     const server=readServer(id), name=server?.subdomain;
     if (!name || !security.isSafeDnsLabel(name) || !security.isSafeDnsLabel(config.address?.split('.')[0] || '')) return;
@@ -17,7 +17,7 @@ function create({config, security, readServer, isCurrent, schedule=setTimeout, l
       const record=found.result[0];
       if (record.name!==fqdn || !/^[a-f0-9]+$/i.test(record.id) || !record.data || record.type!=='SRV') throw Error('Unexpected DNS record');
       if (Number(record.data.port)===port) return;
-      if (generations.get(id)!==generation || !isCurrent(id) || readServer(id)?.subdomain !== name) return;
+      if (generations.get(id)!==generation || activePorts.get(id)!==port || !isCurrent(id) || readServer(id)?.subdomain !== name) return;
       const result=await security.curlPatchJSON(`${url}/${record.id}`,headers,{data:{...record.data,port}});
       if (!result?.success) throw Error('DNS update failed');
     } catch (err) {
