@@ -224,6 +224,7 @@ try {
       allowedAccounts: allowedAccounts,
       javaVersion: server.javaVersion,
       startupFlags: server.startupFlags || "",
+      pendingSubdomain: server.pendingSubdomain || null,
       autoUpdate: server.autoUpdate === true,
       software: server.software,
     });
