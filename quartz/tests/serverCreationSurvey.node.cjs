@@ -69,7 +69,8 @@ test('Stripe entitlement, no entitlement and API errors match the first-customer
 }));
 test('missing parameters, literal undefined, trash and unreadable evidence are reported honestly', fixture(async ({input,put}) => {
   // A missing name is a missing subdomain label first; the route never reaches the inputs check.
-  input.inputs={}; assert.equal((await survey(input)).creation.message,'Enter a valid subdomain.');
+  input.inputs={}; assert.equal((await survey(input)).creation.outcome,'unknown');
+  input.inputs=undefined; assert.equal((await survey(input)).creation.outcome,'unknown');
   input.inputs={name:'world'}; assert.deepEqual((await survey(input)).creation.missingInputs,['software','version']);
   input.inputs={name:'undefined',software:'paper',version:'1'}; assert.equal((await survey(input)).creation.outcome,'not_created');
   fs.mkdirSync('trashbin/7-email:a'); assert.equal((await survey(input)).info.code,100);
