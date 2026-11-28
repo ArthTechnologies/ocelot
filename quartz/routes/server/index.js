@@ -1777,7 +1777,11 @@ router.post("/:id/backup", async function (req, res) {
       res.status(202).json({ msg: "Backup started." });
     } catch (e) {
       console.log(e);
-      res.status(500).json({ msg: "Error starting backup." });
+      if (/already in progress/i.test(e.message)) {
+        res.status(409).json({ msg: e.message });
+      } else {
+        res.status(500).json({ msg: "Error starting backup." });
+      }
     }
   } else {
     res.status(401).json({ msg: "Invalid credentials." });
