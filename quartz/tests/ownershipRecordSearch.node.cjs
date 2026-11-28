@@ -256,7 +256,7 @@ test('slot search and creation survey do not write files', fixture(async ({put})
   try {
     methods.forEach(name=>{fs[name]=()=>{throw Error('unexpected write');};});
     assert.ok(require('../scripts/ownershipRecordSearch').searchSlot('11').matches.length);
-    const result=await survey({id:'11',accountName:'email:owner',config:{mode:'provider',maxServers:'100'},stripe:{},inputs:{name:'World',software:'paper',version:'1'}});
+    const result=await survey({id:'11',accountName:'email:owner',config:{mode:'provider',maxServers:'100'},stripe:{},inputs:{name:'world',software:'paper',version:'1'}});
     assert.equal(result.creation.outcome,'eligible');
   } finally { methods.forEach((name,i)=>{fs[name]=originals[i];}); }
 }));

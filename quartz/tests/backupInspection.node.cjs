@@ -193,7 +193,7 @@ test('creation survey is directly available through authenticated read-only MCP'
     try {
       const response = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
         method:'POST', headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
-        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'survey_server_creation',arguments:{id:'7',account:'email:test',name:'World',software:'paper',version:'1'}}})
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'survey_server_creation',arguments:{id:'7',account:'email:test',name:'world',software:'paper',version:'1'}}})
       });
       const body = await response.json(); assert.equal(body.result.isError, false);
       const result = JSON.parse(body.result.content[0].text); assert.equal(result.created, false); assert.equal(result.creation.outcome, 'eligible');
