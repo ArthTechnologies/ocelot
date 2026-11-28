@@ -25,3 +25,12 @@ test('recognizes coloured startup output',async()=>{const a=fixture();a.dns.obse
 test('retries when reading server settings fails temporarily',async()=>{const a=fixture();a.readFail(true);a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.equal(a.timers.length,1);a.readFail(false);await a.timers.shift()();assert.equal(a.writes[0].body.data.port,10187)});
 
 test('an older port retry cannot overwrite a newer startup report',async()=>{const a=fixture();a.fail(true);a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.equal(a.timers.length,1);a.fail(false);a.dns.observe('121','Started Geyser on UDP port 10188\n');await tick();await a.timers.shift()();assert.equal(a.writes.length,2);assert.equal(a.writes[1].body.data.port,10188)});
+
+test('overlapping DNS requests finish in port report order',async()=>{
+ let completeFirst, calls=[], current=10121;
+ const rec={id:'abcd',type:'SRV',name:'_minecraft._udp.example.arthmc.xyz',data:{port:10121}};
+ const security={isSafeDnsLabel:s=>/^[a-z0-9-]+$/i.test(s),curlGetJSON:async()=>({success:true,result:[{...rec,data:{port:current}}]}),curlPatchJSON:async(_url,_headers,body)=>{calls.push(body.data.port);if(calls.length===1)await new Promise(resolve=>completeFirst=resolve);current=body.data.port;return {success:true}}};
+ const dns=create({config:{address:'arthmc.xyz',cloudflareZone:'zone'},security,readServer:()=>({subdomain:'example'}),isCurrent:()=>true,log:()=>{}});
+ dns.start('121');dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.deepEqual(calls,[10187]);
+ dns.observe('121','Started Geyser on UDP port 10188\n');await tick();assert.deepEqual(calls,[10187]);completeFirst();await tick();await tick();assert.deepEqual(calls,[10187,10188]);assert.equal(current,10188);
+});

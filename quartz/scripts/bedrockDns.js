@@ -1,6 +1,13 @@
 // Reconcile only after the running Geyser process reports its actual UDP port.
 function create({config, security, readServer, isCurrent, schedule=setTimeout, log=console.error}) {
-  const generations = new Map(), tails = new Map(), activePorts = new Map();
+  const generations = new Map(), tails = new Map(), activePorts = new Map(), queues = new Map();
+  function enqueue(id, port, generation) {
+    const previous = queues.get(id) || Promise.resolve();
+    const current = previous.catch(() => {}).then(() => reconcile(id, port, generation));
+    queues.set(id, current);
+    current.finally(() => { if (queues.get(id) === current) queues.delete(id); });
+    return current;
+  }
   function start(id) { id=String(id); generations.set(id,(generations.get(id)||0)+1); tails.delete(id); activePorts.delete(id); }
   async function reconcile(id, port, generation) {
     if (generations.get(id)!==generation || activePorts.get(id)!==port || !isCurrent(id)) return;
@@ -22,7 +29,7 @@ function create({config, security, readServer, isCurrent, schedule=setTimeout, l
       if (!result?.success) throw Error('DNS update failed');
     } catch (err) {
       log(`Bedrock DNS update for server ${id} failed; retrying.`);
-      const timer=schedule(()=>reconcile(id,port,generation),60000);
+      const timer=schedule(()=>enqueue(id,port,generation),60000);
       if (timer && typeof timer.unref==='function') timer.unref();
     }
   }
@@ -34,10 +41,10 @@ function create({config, security, readServer, isCurrent, schedule=setTimeout, l
       const plain = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
       const m=plain.match(/Started Geyser on (?:UDP port |(?:\[[0-9a-f:.]+\]|[0-9a-z.-]+):)(\d{1,5})\s*$/i);
       const port=m && Number(m[1]);
-      if (port>0 && port<=65535) { activePorts.set(id, port); void reconcile(id,port,generations.get(id)); }
+      if (port>0 && port<=65535) { activePorts.set(id, port); void enqueue(id,port,generations.get(id)); }
     }
   }
-  function subdomainClaimed(id) { id=String(id); const port=activePorts.get(id); if (port) void reconcile(id,port,generations.get(id)); }
+  function subdomainClaimed(id) { id=String(id); const port=activePorts.get(id); if (port) void enqueue(id,port,generations.get(id)); }
   return {start,observe,reconcile,subdomainClaimed};
 }
 module.exports={create};
