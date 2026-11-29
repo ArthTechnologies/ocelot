@@ -357,11 +357,13 @@ test('admitBackup grants immediately, deleting nothing, when real free space alr
 
 test('admitBackup deletes a server\'s own oldest backups one at a time, but refuses before touching the last one', async () => {
   await withTmpCwd(async () => {
-    // Real free space never clears the reserve in this fixture (it's a
-    // flat mock, not a live filesystem), so this exercises the floor: the
-    // two oldest are deleted while trying to make room, then it must give
-    // up rather than ever deleting the newest/last remaining backup.
-    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    // A real but insufficient free-space reading (50GiB, below the 100GiB
+    // reserve) - distinct from the 0-byte "measurement failed" sentinel -
+    // never clears the reserve in this fixture (it's a flat mock, not a
+    // live filesystem), so this exercises the floor: the two oldest are
+    // deleted while trying to make room, then it must give up rather than
+    // ever deleting the newest/last remaining backup.
+    const { backups } = load({ spaceAvailable: 50 * GB, worldSize: 0, backupsFolderSize: 0 }, [], []);
     fs.mkdirSync('backups/85', { recursive: true });
     fs.writeFileSync('backups/85/100.zip', 'old-1');
     fs.writeFileSync('backups/85/200.zip', 'old-2');
@@ -553,5 +555,156 @@ test('planCapEviction protects a server\'s newest *completed* backup, not a newe
     assert.equal(deletedFilenames.includes('300.zip'), false, 'the last completed backup must never be evicted in place of an in-progress one');
     assert.equal(result.overCap, true, 'the cap cannot be met without evicting a protected backup, and that must be reported');
     assert.equal(result.remainingSize, 120);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Shared mutation lock: admission, global cap enforcement, and post-success
+// pruning all serialize behind one queue so none of them ever acts on a view
+// of a server's backup directory that's stale relative to another.
+// ---------------------------------------------------------------------------
+
+test('admission and global cap enforcement never both end up deleting the last backup of a two-backup server', async () => {
+  await withTmpCwd(async () => {
+    fs.mkdirSync('backups/90', { recursive: true });
+    fs.writeFileSync('backups/90/100.zip', 'a'.repeat(40)); // oldest
+    fs.writeFileSync('backups/90/200.zip', 'a'.repeat(40)); // newest/last
+    // spaceAvailable is below the reserve, so admitBackup will try to free
+    // room by deleting server 90's own oldest backup; a concurrent cap pass
+    // with a cap smaller than even one file alone would, on its own view,
+    // also want to evict that same oldest file. Sharing one lock means
+    // neither ever acts on a view that's stale relative to the other, and
+    // the last backup must survive either way it interleaves.
+    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    const [admission] = await Promise.all([backups.admitBackup('90', 10 * GB), backups.enforceGlobalCap(40)]);
+    assert.equal(admission.allowed, false);
+    const remaining = fs.readdirSync('backups/90');
+    assert.equal(remaining.length, 1, "server 90 must always keep at least its last backup, however admission and cap enforcement interleave");
+    assert.deepEqual(remaining, ['200.zip'], 'the newest backup must be the one that survives');
+  });
+});
+
+test('enforceGlobalCap reports the actual achieved total after an rm failure, not the optimistic plan', async () => {
+  await withTmpCwd(async () => {
+    const realError = quiet.error;
+    const errors = [];
+    quiet.error = (...args) => errors.push(args.join(' '));
+    try {
+      const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+      fs.mkdirSync('backups/93', { recursive: true });
+      fs.mkdirSync('backups/94', { recursive: true });
+      fs.writeFileSync('backups/93/50.zip', 'a'.repeat(40)); // evictable (not server 93's newest)
+      fs.writeFileSync('backups/93/100.zip', 'a'.repeat(40)); // server 93's newest -> protected
+      fs.writeFileSync('backups/94/150.zip', 'a'.repeat(40)); // server 94's only/newest -> protected
+      // Total 120; cap 90 plans to evict the one evictable file (50.zip, 40
+      // bytes), which would leave a planned 80 (under cap). Force that
+      // specific deletion to fail, so the real total never actually drops.
+      const realRm = fs.promises.rm;
+      fs.promises.rm = async (p, ...rest) => {
+        if (String(p).includes(path.join('backups', '93', '50.zip')) || String(p).includes('backups/93/50.zip')) {
+          throw new Error('simulated rm failure');
+        }
+        return realRm(p, ...rest);
+      };
+      try {
+        await backups.enforceGlobalCap(90);
+      } finally {
+        fs.promises.rm = realRm;
+      }
+      assert.equal(fs.existsSync('backups/93/50.zip'), true, 'the file whose deletion failed must still be present on disk');
+      assert.ok(
+        errors.some((m) => /still 120 bytes/.test(m)),
+        `expected an over-cap report reflecting the real achieved total (120 bytes actually on disk), got: ${JSON.stringify(errors)}`
+      );
+    } finally {
+      quiet.error = realError;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// getWorldTotalSize: a failed/empty measurement must refuse, not silently
+// guess a safe-looking 1MB that could wrongly let admission through.
+// ---------------------------------------------------------------------------
+
+test('backupSingleServer refuses rather than guessing a 1MB world size when measurement reports 0 bytes', async () => {
+  await withTmpCwd(async () => {
+    makeServer(91);
+    const calls = [];
+    const { backups } = load({ spaceAvailable: 500 * GB, worldSize: 0, backupsFolderSize: 0 }, [], calls);
+    await assert.rejects(backups.backupSingleServer('91'), /reliable world size/i);
+    assert.equal(calls.length, 0, 'must never attempt a zip off of a guessed/unreliable world size');
+  });
+});
+
+test('a failed world-size measurement still reconciles the global cap', async () => {
+  await withTmpCwd(async () => {
+    makeServer(92);
+    const { backups } = load({ spaceAvailable: 500 * GB, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    const realReaddir = fs.promises.readdir;
+    let sawBackupsListing = false;
+    fs.promises.readdir = async (p, ...rest) => {
+      if (p === './backups') sawBackupsListing = true;
+      return realReaddir(p, ...rest);
+    };
+    try {
+      await assert.rejects(backups.backupSingleServer('92'));
+      assert.equal(sawBackupsListing, true, 'enforceGlobalCap must still run even though world-size measurement failed before any admission/zip attempt');
+    } finally {
+      fs.promises.readdir = realReaddir;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runCycle's early-return ("no worlds found") path must still reconcile the
+// global cap, just like the per-server loop's own unconditional finally.
+// ---------------------------------------------------------------------------
+
+test('the scheduled cycle still reconciles the global cap on a no-worlds-found cycle', async () => {
+  await withTmpCwd(async () => {
+    // A server exists (so getServerIds() succeeds) but its measured world
+    // size is 0 -> getWorldsTotalSize() returns 0, taking runCycle's
+    // early-return path before it ever reaches the per-server loop that
+    // normally calls enforceGlobalCap() in its own finally block.
+    makeServer(95);
+    const { backups } = load({ spaceAvailable: 500 * GB, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    const realReaddir = fs.promises.readdir;
+    let sawBackupsListing = false;
+    fs.promises.readdir = async (p, ...rest) => {
+      if (p === './backups') sawBackupsListing = true;
+      return realReaddir(p, ...rest);
+    };
+    try {
+      backups.triggerBackupCycle();
+      await waitUntilIdle(backups);
+      assert.equal(sawBackupsListing, true, 'enforceGlobalCap must still run on the no-worlds-found early-return path');
+    } finally {
+      fs.promises.readdir = realReaddir;
+    }
+  });
+});
+
+test('a cycle run with no ./servers directory at all still reconciles the global cap, without crashing', async () => {
+  await withTmpCwd(async () => {
+    // No makeServer() call at all, so ./servers never gets created.
+    // getServerIds() used to let that ENOENT propagate straight out of
+    // runCycle() uncaught; since triggerBackupCycle() never awaits cycle(),
+    // that surfaced as an unhandled rejection instead of a logged, recovered
+    // "no servers" cycle - and skipped reconciling the cap entirely.
+    const { backups } = load({ spaceAvailable: 500 * GB, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    const realReaddir = fs.promises.readdir;
+    let sawBackupsListing = false;
+    fs.promises.readdir = async (p, ...rest) => {
+      if (p === './backups') sawBackupsListing = true;
+      return realReaddir(p, ...rest);
+    };
+    try {
+      backups.triggerBackupCycle();
+      await waitUntilIdle(backups);
+      assert.equal(sawBackupsListing, true, 'enforceGlobalCap must still run even when ./servers does not exist at all');
+    } finally {
+      fs.promises.readdir = realReaddir;
+    }
   });
 });

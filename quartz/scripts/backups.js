@@ -43,7 +43,18 @@ const MAX_BACKUPS_BYTES = 1024 * 1024 * 1024 * 1024; // 1 TB
 })();
 
 async function getServerIds() {
-  const items = await fs.readdir("./servers");
+  let items;
+  try {
+    items = await fs.readdir("./servers");
+  } catch (err) {
+    // Matches getWorldsTotalSize()'s own handling of the same directory: a
+    // missing/unreadable ./servers is "no servers to back up," not a reason
+    // to crash the whole cycle (which would also skip reconciling the
+    // global cap, and - since cycle()'s caller never awaits it - surface as
+    // an unhandled rejection instead of a logged, recoverable error).
+    console.error("Error listing servers:", err.message);
+    return [];
+  }
   const numeric = items.filter((x) => !isNaN(x));
 
   // The modpack checker boots throwaway servers in a reserved slot. Backing
@@ -110,21 +121,31 @@ function computeBackupSlots(spaceAvailableBytes, backupsFolderSizeBytes, worldSi
 // admission's budget; incremented on admission, decremented on release.
 let reservedInFlightBytes = 0;
 
-// Serializes admission decisions (not the zips themselves) across every
-// server and path - scheduled cycle or manual - so two backups admitted
-// close together always see each other's reservations and any deletions
-// made along the way, instead of racing on the same stale `df` snapshot.
-let admissionQueue = Promise.resolve();
-function admitBackup(serverId, worldSizeBytes) {
-  const run = admissionQueue.then(
-    () => admitBackupUnserialized(serverId, worldSizeBytes),
-    () => admitBackupUnserialized(serverId, worldSizeBytes)
-  );
-  admissionQueue = run.then(
+// Every function that decides what to delete from ./backups - per-server
+// admission trimming, the global cap pass, and post-success pruning - reads
+// the real directory listing and acts on it. Each one individually always
+// protects a server's last backup *against its own view*, but two of them
+// running at once can each hold a different, now-stale view of what the
+// "last" one even is (one's in-flight deletion isn't visible to the other's
+// snapshot), which can compound into deleting more than intended. Running
+// every one of them through this single queue means only one is ever
+// deciding-and-deleting at a time, so each one's view of the directory is
+// always the true current state, not a stale snapshot racing another
+// decision-maker. This does NOT serialize the zips themselves (`runZip`
+// never touches this queue), only these deletion-decision phases, which are
+// comparatively quick.
+let backupMutationQueue = Promise.resolve();
+function withBackupMutationLock(fn) {
+  const run = backupMutationQueue.then(fn, fn);
+  backupMutationQueue = run.then(
     () => {},
     () => {}
   );
   return run;
+}
+
+function admitBackup(serverId, worldSizeBytes) {
+  return withBackupMutationLock(() => admitBackupUnserialized(serverId, worldSizeBytes));
 }
 
 // Decides whether this one server's backup of `worldSizeBytes` can start
@@ -151,6 +172,19 @@ async function admitBackupUnserialized(serverId, worldSizeBytes) {
 
   while (true) {
     const realFree = await getSpaceAvailable();
+    if (realFree === 0) {
+      // commands.js reports exactly 0 both for "really zero bytes free" and
+      // for a failed `df` call - the two are indistinguishable here. Either
+      // way this is not a reading we can trust enough to start deleting this
+      // server's own existing backups on the strength of it; refuse outright
+      // instead, leaving everything on disk untouched.
+      return {
+        allowed: false,
+        deleted,
+        shortfallBytes: worldSizeBytes + RESERVE_FREE_BYTES + reservedInFlightBytes,
+        measurementFailed: true,
+      };
+    }
     const budget = realFree - RESERVE_FREE_BYTES - reservedInFlightBytes;
     if (budget >= worldSizeBytes) {
       reservedInFlightBytes += worldSizeBytes;
@@ -306,40 +340,41 @@ async function enforceGlobalCapUnserialized(capBytes = MAX_BACKUPS_BYTES) {
   );
   for (const b of all) b.inProgress = inProgressPaths.has(`${b.serverId}/${b.filename}`);
 
-  const { toDelete, remainingSize, overCap } = planCapEviction(all, capBytes);
+  const { toDelete } = planCapEviction(all, capBytes);
+
+  // planCapEviction's own remainingSize/overCap are optimistic - they assume
+  // every planned deletion below actually succeeds. Track the real total as
+  // deletions actually happen, so a failed fs.rm (e.g. a permissions error
+  // or the file vanishing) is reflected in what we report rather than
+  // silently trusting the plan.
+  let actualRemainingSize = all.reduce((sum, b) => sum + b.size, 0);
 
   for (const b of toDelete) {
     try {
       await fs.rm(`./backups/${b.serverId}/${b.filename}`, { recursive: true, force: true });
+      actualRemainingSize -= b.size;
       console.log(`Backup cap: removed ./backups/${b.serverId}/${b.filename} (${b.size} bytes) to stay under the ${capBytes}-byte node cap.`);
     } catch (err) {
+      // Deletion failed, so these bytes are still really on disk - leave
+      // actualRemainingSize as-is rather than subtracting them anyway.
       console.error(`Backup cap: failed to remove ./backups/${b.serverId}/${b.filename}:`, err.message);
     }
   }
 
-  if (overCap) {
-    console.error(`Backup cap: ./backups is still ${remainingSize} bytes (over the ${capBytes}-byte cap) after removing every backup that isn't a server's last remaining one or currently being written.`);
+  if (actualRemainingSize > capBytes) {
+    console.error(`Backup cap: ./backups is still ${actualRemainingSize} bytes (over the ${capBytes}-byte cap) after removing every backup that isn't a server's last remaining one or currently being written, or that could actually be deleted.`);
   }
 }
 
 // The scheduled cycle and a manual backup for a *different* server can each
-// finish their own zip and call this around the same time. Two concurrent
-// passes would each compute `listAllBackups()`/totalSize from a snapshot
-// that doesn't see the other's in-flight deletions, risking evicting more
-// backups than the cap actually requires. Serialize every call behind one
-// queue (per module instance) so only one enforcement pass ever runs at a
-// time, regardless of which path or server triggered it.
-let capEnforcementQueue = Promise.resolve();
+// finish their own zip and call this around the same time; admission and
+// post-success pruning can also be deciding what to delete concurrently.
+// All of them go through the single `backupMutationQueue` (see
+// `withBackupMutationLock` above) rather than a cap-only queue, so a cap
+// pass's view of the directory can never be stale relative to an admission
+// or pruning decision happening "at the same time," and vice versa.
 function enforceGlobalCap(capBytes = MAX_BACKUPS_BYTES) {
-  const run = capEnforcementQueue.then(
-    () => enforceGlobalCapUnserialized(capBytes),
-    () => enforceGlobalCapUnserialized(capBytes)
-  );
-  capEnforcementQueue = run.then(
-    () => {},
-    () => {}
-  );
-  return run;
+  return withBackupMutationLock(() => enforceGlobalCapUnserialized(capBytes));
 }
 
 async function getWorldFileCount(serverId) {
@@ -477,6 +512,14 @@ async function runCycle() {
 
   if (serverWorldsTotalSize === 0) {
     console.log("No server worlds found to back up.");
+    // Still unconditional, matching the per-server loop below: a node that's
+    // already over the 1TB cap must get reconciled even on a cycle where
+    // there was nothing (or nothing measurable) to back up at all.
+    try {
+      await enforceGlobalCap();
+    } catch (err) {
+      console.error("Error enforcing backup cap:", err.message);
+    }
     return;
   }
 
@@ -524,7 +567,7 @@ async function runCycle() {
       const timestamp = Date.now();
       try {
         await runZip(serverId, timestamp);
-        await pruneAfterSuccess(serverId, backupSlots);
+        await withBackupMutationLock(() => pruneAfterSuccess(serverId, backupSlots));
       } catch (err) {
         console.error(`Error backing up server ${serverId}:`, err.message);
       } finally {
@@ -656,7 +699,7 @@ async function backupSingleServer(serverId) {
     } finally {
       admission.release();
     }
-    await pruneAfterSuccess(serverId, backupSlots);
+    await withBackupMutationLock(() => pruneAfterSuccess(serverId, backupSlots));
   } finally {
     reservedServers.delete(key);
     // Unconditional: runs whether admission was refused, the zip failed, or
@@ -671,14 +714,21 @@ async function backupSingleServer(serverId) {
 }
 
 async function getWorldTotalSize(serverId) {
-  try {
-    const id = security.assertNumericId(serverId, "serverId");
-    const size = await commands.getFolderDiskUsage(`servers/${id}/world`);
-    return size || 1024 * 1024; // Default to 1MB if empty
-  } catch (err) {
-    console.error(`Error getting world size for server ${serverId}:`, err.message);
-    return 1024 * 1024; // Default to 1MB
+  const id = security.assertNumericId(serverId, "serverId");
+  const size = await commands.getFolderDiskUsage(`servers/${id}/world`);
+  if (!(size > 0)) {
+    // commands.js reports exactly 0 both for "the measurement failed" and
+    // for "the world folder is genuinely empty" - indistinguishable here.
+    // Guessing a small size (as this used to do) risks admitting a backup
+    // that real disk space can't actually fit; refuse instead and let the
+    // caller's outer try/finally (which unconditionally reconciles the
+    // global cap) handle it, rather than silently proceeding on a number we
+    // don't trust.
+    throw new Error(
+      `Could not measure a reliable world size for server ${serverId} (reported 0 bytes) - refusing to back it up without a reliable size.`
+    );
   }
+  return size;
 }
 
 function triggerBackupCycle() {
