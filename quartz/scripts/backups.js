@@ -101,40 +101,104 @@ function computeBackupSlots(spaceAvailableBytes, backupsFolderSizeBytes, worldSi
   return Math.floor((spaceAvailableBytes - RESERVE_FREE_BYTES + backupsFolderSizeBytes) / worldSizeBytes);
 }
 
-// Decides which of a server's existing backups (filenames, sorted
-// oldest-first) to delete *before* attempting a new one, and whether
-// starting a new backup is safe at all.
+// In-flight reservation: bytes "promised" to a backup that is currently
+// writing but hasn't finished (or failed/been cleaned up) yet. A `df` read
+// taken while that backup is in progress doesn't know those bytes are
+// coming - without this, two admissions decided back-to-back could both
+// read the same real free space and both be let through, together writing
+// more than the node actually has room for. Subtracted from every
+// admission's budget; incremented on admission, decremented on release.
+let reservedInFlightBytes = 0;
+
+// Serializes admission decisions (not the zips themselves) across every
+// server and path - scheduled cycle or manual - so two backups admitted
+// close together always see each other's reservations and any deletions
+// made along the way, instead of racing on the same stale `df` snapshot.
+let admissionQueue = Promise.resolve();
+function admitBackup(serverId, worldSizeBytes) {
+  const run = admissionQueue.then(
+    () => admitBackupUnserialized(serverId, worldSizeBytes),
+    () => admitBackupUnserialized(serverId, worldSizeBytes)
+  );
+  admissionQueue = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
+
+// Decides whether this one server's backup of `worldSizeBytes` can start
+// right now without real free disk space dropping below RESERVE_FREE_BYTES,
+// using a fresh `df` read (never a stale/assumed figure), and if it can't
+// yet, deletes this server's own oldest backups one at a time - never its
+// single most recent one - re-measuring real free space fresh after each
+// deletion, until it either fits or nothing more of this server's own data
+// can safely be removed.
 //
-//  - backupSlots < 1 means `computeBackupSlots` already determined that even
-//    deleting *every* backup on the whole node wouldn't leave room for one
-//    more world-sized backup while respecting RESERVE_FREE_BYTES (a failed
-//    real disk measurement - which commands.js reports as 0 - conservatively
-//    reads as "no room" here too). Refuse to start rather than deleting a
-//    server's backups for a new one that was never going to safely fit.
-//  - Otherwise, trims toward keeping `backupSlots - 1` existing backups
-//    (reserving one slot for the backup about to be written), but never
-//    below 1 kept when at least 1 already exists: the single most recent
-//    existing backup always survives pre-zip and is only ever removed (by
-//    `pruneAfterSuccess`) after the new backup actually succeeds. This way
-//    a failed zip can never leave a server with zero backups.
-function planPreZipRetention(sortedFilenames, backupSlots) {
-  if (backupSlots < 1) {
-    return { allowed: false, toDelete: [] };
+// Deliberately credits only *this server's own* backups as reclaimable:
+// unlike the old (buggy) approach, it never assumes space will become free
+// just because the node-wide ./backups folder is large, since nothing here
+// ever deletes another server's backups to make room for this one. (The
+// global 1TB cap is what reclaims space from *other* servers' old backups;
+// callers run `enforceGlobalCap()` unconditionally after every attempt,
+// whether this admission succeeds, fails, or is refused, specifically so a
+// node that's over cap still gets reconciled even on a cycle where every
+// backup was skipped.) A failed real measurement - which commands.js
+// reports as 0 bytes - conservatively reads as "no free space" here too.
+async function admitBackupUnserialized(serverId, worldSizeBytes) {
+  const deleted = [];
+  let backupFolder = (await fs.readdir(`./backups/${serverId}`)).sort();
+
+  while (true) {
+    const realFree = await getSpaceAvailable();
+    const budget = realFree - RESERVE_FREE_BYTES - reservedInFlightBytes;
+    if (budget >= worldSizeBytes) {
+      reservedInFlightBytes += worldSizeBytes;
+      let released = false;
+      return {
+        allowed: true,
+        deleted,
+        // Callers must call this exactly once, success or failure, as soon
+        // as the zip finishes (or is never started), so the next
+        // admission's budget check sees accurate real-world headroom.
+        release() {
+          if (released) return;
+          released = true;
+          reservedInFlightBytes -= worldSizeBytes;
+        },
+      };
+    }
+
+    if (backupFolder.length <= 1) {
+      // Nothing left we're willing to delete (this server's single most
+      // recent backup is never touched here) - the shortfall can't be made
+      // up from this server's own data.
+      return { allowed: false, deleted, shortfallBytes: worldSizeBytes - budget };
+    }
+
+    const oldest = backupFolder[0];
+    try {
+      await fs.rm(`./backups/${serverId}/${oldest}`, { recursive: true, force: true });
+    } catch (err) {
+      console.error(`Error deleting old backup ./backups/${serverId}/${oldest} during admission:`, err.message);
+      // Can't verify real space was actually freed - stop trying rather
+      // than keep assuming deletions are succeeding.
+      return { allowed: false, deleted, shortfallBytes: worldSizeBytes - budget };
+    }
+    backupFolder = backupFolder.slice(1);
+    deleted.push(oldest);
+    // Loop back and re-read real free space fresh - never just add up the
+    // deleted file's stat size - before deciding whether it's now enough.
   }
-  if (sortedFilenames.length === 0) {
-    return { allowed: true, toDelete: [] };
-  }
-  const targetKeepBeforeZip = Math.max(backupSlots - 1, 1);
-  const amountToDelete = Math.max(0, sortedFilenames.length - targetKeepBeforeZip);
-  return { allowed: true, toDelete: sortedFilenames.slice(0, amountToDelete) };
 }
 
 // After a new backup succeeds, trims a server's backups down to
-// `backupSlots` total (now including the one just written). Reuses the
-// `backupSlots` value computed before the zip ran - real disk state may
-// have shifted slightly during the zip, but that value already justified
-// starting the backup, and this only ever deletes older files, never the
-// one just created.
+// `backupSlots` total (now including the one just written). This is a
+// long-term retention *target*, not a safety check - `admitBackup` above is
+// what actually guards real disk space - so using the approximate
+// pre-existing `computeBackupSlots` figure here (which may be stale by the
+// time the zip finishes) is fine; this only ever deletes older files, never
+// the one just created.
 async function pruneAfterSuccess(serverId, backupSlots) {
   const files = (await fs.readdir(`./backups/${serverId}`)).sort();
   const amountToDelete = Math.max(0, files.length - Math.max(backupSlots, 1));
@@ -408,8 +472,6 @@ async function cycle() {
 async function runCycle() {
   const serverIds = await getServerIds();
   const serverWorldsTotalSize = await getWorldsTotalSize();
-  const spaceAvailableOnSystem = await getSpaceAvailable();
-  const backupsFolderSize = await getBackupsFolderSize();
 
   cycleState.total = serverIds.length;
 
@@ -418,9 +480,6 @@ async function runCycle() {
     return;
   }
 
-  const backupSlots = computeBackupSlots(spaceAvailableOnSystem, backupsFolderSize, serverWorldsTotalSize);
-
-  console.log("BACKUP SLOTS:", backupSlots);
   console.log("Running backup cycle...");
 
   for (let i = 0; i < serverIds.length; i++) {
@@ -439,21 +498,26 @@ async function runCycle() {
       console.log(`Attempting to backup server ${serverIds[i]}...`);
       await fs.mkdir(`./backups/${serverId}`, { recursive: true });
 
-      const backupFolder = (await fs.readdir(`./backups/${serverId}`)).sort();
-      const { allowed, toDelete } = planPreZipRetention(backupFolder, backupSlots);
+      // serverWorldsTotalSize is the whole fleet's worlds, used here as a
+      // stand-in for this one server's own world size - pre-existing
+      // approximation, unchanged by this fix (the scheduled cycle doesn't
+      // track per-server world size). It only ever makes admission *more*
+      // conservative than necessary, never less.
+      const worldSizeEstimate = serverWorldsTotalSize;
 
-      if (!allowed) {
+      // computeBackupSlots here is only an approximate long-term retention
+      // *target* for pruneAfterSuccess, not a safety check - admitBackup
+      // below is what actually guards real disk space.
+      const spaceAvailableForTarget = await getSpaceAvailable();
+      const backupsFolderSizeForTarget = await getBackupsFolderSize();
+      const backupSlots = computeBackupSlots(spaceAvailableForTarget, backupsFolderSizeForTarget, worldSizeEstimate);
+
+      const admission = await admitBackup(serverId, worldSizeEstimate);
+      if (!admission.allowed) {
         console.log(
-          `Skipping backup for server ${serverId}: not enough free disk space to respect the ${RESERVE_FREE_BYTES}-byte reserve, even after deleting every backup on the node.`
+          `Skipping backup for server ${serverId}: starting it would leave real free disk space below the ${RESERVE_FREE_BYTES}-byte reserve (short by ${admission.shortfallBytes} bytes), even after deleting every backup of this server except its last.`
         );
         continue;
-      }
-
-      for (const filename of toDelete) {
-        await fs.rm(`./backups/${serverId}/${filename}`, {
-          recursive: true,
-          force: true,
-        });
       }
 
       console.log(`Attempting to zip server ${serverIds[i]}...`);
@@ -463,14 +527,20 @@ async function runCycle() {
         await pruneAfterSuccess(serverId, backupSlots);
       } catch (err) {
         console.error(`Error backing up server ${serverId}:`, err.message);
+      } finally {
+        admission.release();
       }
+    } finally {
+      reservedServers.delete(key);
+      // Unconditional: runs whether this server's backup was skipped
+      // (admission refused), failed, or succeeded, so a node that's already
+      // over the 1TB cap still gets reconciled even on a cycle where every
+      // single backup attempt was skipped.
       try {
         await enforceGlobalCap();
       } catch (err) {
         console.error("Error enforcing backup cap:", err.message);
       }
-    } finally {
-      reservedServers.delete(key);
     }
   }
 }
@@ -557,30 +627,24 @@ async function backupSingleServer(serverId) {
     // Create backup folder
     await fs.mkdir(`./backups/${serverId}`, { recursive: true });
 
-    const backupFolder = (await fs.readdir(`./backups/${serverId}`)).sort();
-
     // Get space available and world size for this specific server
     const worldSize = await getWorldTotalSize(serverId);
-    const spaceAvailable = await getSpaceAvailable();
-    const backupsFolderSize = await getBackupsFolderSize();
 
-    const backupSlots = computeBackupSlots(spaceAvailable, backupsFolderSize, worldSize);
+    // computeBackupSlots here is only an approximate long-term retention
+    // *target* for pruneAfterSuccess, not a safety check - admitBackup
+    // below is what actually guards real disk space.
+    const spaceAvailableForTarget = await getSpaceAvailable();
+    const backupsFolderSizeForTarget = await getBackupsFolderSize();
+    const backupSlots = computeBackupSlots(spaceAvailableForTarget, backupsFolderSizeForTarget, worldSize);
 
-    // Delete old backups if necessary, but never the last one still on disk -
-    // if there isn't room to safely keep at least one backup while writing a
-    // new one, refuse to start rather than risk leaving the server with none.
-    const { allowed, toDelete } = planPreZipRetention(backupFolder, backupSlots);
-    if (!allowed) {
+    // Refuse to start rather than risk running the node below the reserve -
+    // deletes only this server's own old backups (never its last one) and
+    // checks against fresh real free-space measurements.
+    const admission = await admitBackup(serverId, worldSize);
+    if (!admission.allowed) {
       throw new Error(
-        `Not enough free disk space to safely back up server ${serverId} while keeping the ${RESERVE_FREE_BYTES}-byte reserve free, even after deleting every backup on the node.`
+        `Not enough real free disk space to safely back up server ${serverId} while keeping the ${RESERVE_FREE_BYTES}-byte reserve free (short by ${admission.shortfallBytes} bytes), even after deleting every backup of this server except its last.`
       );
-    }
-
-    for (const filename of toDelete) {
-      await fs.rm(`./backups/${serverId}/${filename}`, {
-        recursive: true,
-        force: true,
-      });
     }
 
     const timestamp = Date.now();
@@ -589,16 +653,20 @@ async function backupSingleServer(serverId) {
     } catch (err) {
       console.error(`Error backing up server ${serverId}:`, err.message);
       throw err;
+    } finally {
+      admission.release();
     }
     await pruneAfterSuccess(serverId, backupSlots);
-
+  } finally {
+    reservedServers.delete(key);
+    // Unconditional: runs whether admission was refused, the zip failed, or
+    // it succeeded, so a node that's already over the 1TB cap still gets
+    // reconciled even when this manual backup never started.
     try {
       await enforceGlobalCap();
     } catch (err) {
       console.error("Error enforcing backup cap:", err.message);
     }
-  } finally {
-    reservedServers.delete(key);
   }
 }
 
@@ -639,7 +707,7 @@ module.exports = {
   RESERVE_FREE_BYTES,
   MAX_BACKUPS_BYTES,
   computeBackupSlots,
-  planPreZipRetention,
+  admitBackup,
   planCapEviction,
   enforceGlobalCap,
 };

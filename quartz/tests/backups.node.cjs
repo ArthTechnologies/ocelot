@@ -315,36 +315,123 @@ test('triggering the backup cycle while one is already running does not start a 
 });
 
 // ---------------------------------------------------------------------------
-// planPreZipRetention: refusing to start, and never wiping the last backup
-// before a replacement has actually succeeded.
+// admitBackup: real-measurement admission. Must never credit the whole
+// node's ./backups folder size as reclaimable for one server's own backup -
+// only that server's own old backups are ever deleted to make room, so only
+// those should ever count toward the budget.
 // ---------------------------------------------------------------------------
 
-test('planPreZipRetention refuses to start when there are zero or negative slots, without marking anything for deletion', async () => {
+test('admitBackup refuses when real free space is below the reserve, even if the node-wide backups folder is huge', async () => {
   await withTmpCwd(async () => {
     const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
-    const existing = ['100.zip', '200.zip', '300.zip'];
-    for (const slots of [0, -1, -5]) {
-      const result = backups.planPreZipRetention(existing, slots);
-      assert.equal(result.allowed, false, `slots=${slots} must refuse to start`);
-      assert.equal(result.toDelete.length, 0, `slots=${slots} must not delete any existing backup`);
-    }
+    fs.mkdirSync('backups/80', { recursive: true });
+    // The old (buggy) computeBackupSlots-based gate added the whole node's
+    // backups folder size into the budget: floor((6GiB - 100GiB + 1.3TiB) /
+    // 10GiB) is strongly positive, so it would have admitted this. Real
+    // free space (6GiB) is nowhere near enough; nothing here ever deletes
+    // *other* servers' backups to make room, so that 1.3TiB must never be
+    // treated as reclaimable for this decision.
+    const result = await backups.admitBackup('80', 10 * GB);
+    assert.equal(result.allowed, false);
+    assert.equal(result.deleted.length, 0, 'server 80 has no backups of its own to delete');
+    assert.ok(result.shortfallBytes > 0);
   });
 });
 
-test('planPreZipRetention always keeps at least one existing backup until the replacement succeeds', async () => {
+test('admitBackup grants immediately, deleting nothing, when real free space already clears the reserve', async () => {
+  await withTmpCwd(async () => {
+    const { backups } = load({ spaceAvailable: 110 * GB, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    fs.mkdirSync('backups/81', { recursive: true });
+    fs.writeFileSync('backups/81/100.zip', 'old-1');
+    fs.writeFileSync('backups/81/200.zip', 'old-2');
+    fs.writeFileSync('backups/81/300.zip', 'newest');
+    // 110GiB free, 100GiB reserve -> exactly 10GiB of real budget, enough
+    // for a 10GiB world without deleting anything.
+    const admitted = await backups.admitBackup('81', 10 * GB);
+    assert.equal(admitted.allowed, true);
+    assert.equal(admitted.deleted.length, 0, 'sufficient real free space already existed; nothing should be deleted');
+    admitted.release();
+    assert.deepEqual(fs.readdirSync('backups/81').sort(), ['100.zip', '200.zip', '300.zip']);
+  });
+});
+
+test('admitBackup deletes a server\'s own oldest backups one at a time, but refuses before touching the last one', async () => {
+  await withTmpCwd(async () => {
+    // Real free space never clears the reserve in this fixture (it's a
+    // flat mock, not a live filesystem), so this exercises the floor: the
+    // two oldest are deleted while trying to make room, then it must give
+    // up rather than ever deleting the newest/last remaining backup.
+    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    fs.mkdirSync('backups/85', { recursive: true });
+    fs.writeFileSync('backups/85/100.zip', 'old-1');
+    fs.writeFileSync('backups/85/200.zip', 'old-2');
+    fs.writeFileSync('backups/85/300.zip', 'newest');
+    const result = await backups.admitBackup('85', 10 * GB);
+    assert.equal(result.allowed, false);
+    assert.deepEqual(Array.from(result.deleted), ['100.zip', '200.zip']);
+    assert.deepEqual(fs.readdirSync('backups/85'), ['300.zip']);
+  });
+});
+
+test('admitBackup refuses once a server is down to its single most recent backup, without deleting it', async () => {
   await withTmpCwd(async () => {
     const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
-    // Exactly 1 slot: the new backup being written needs the slot, so 0 of the
-    // existing ones should survive the pre-zip trim target - but since only 1
-    // already exists, the floor at 1 means it is NOT deleted pre-zip.
-    const oneExisting = backups.planPreZipRetention(['100.zip'], 1);
-    assert.equal(oneExisting.allowed, true);
-    assert.equal(oneExisting.toDelete.length, 0, 'the only existing backup must survive pre-zip even with just 1 slot');
+    fs.mkdirSync('backups/82', { recursive: true });
+    fs.writeFileSync('backups/82/300.zip', 'only-backup');
+    const result = await backups.admitBackup('82', 10 * GB); // 0 real free space -> never enough
+    assert.equal(result.allowed, false);
+    assert.equal(result.deleted.length, 0, 'the single existing backup must never be deleted to try to make room');
+    assert.deepEqual(fs.readdirSync('backups/82'), ['300.zip']);
+  });
+});
 
-    // 5 existing backups, 3 slots -> keep (3-1)=2 before zip, delete the 3 oldest.
-    const many = backups.planPreZipRetention(['100.zip', '200.zip', '300.zip', '400.zip', '500.zip'], 3);
-    assert.equal(many.allowed, true);
-    assert.deepEqual(Array.from(many.toDelete), ['100.zip', '200.zip', '300.zip']);
+test('admitBackup treats a failed real disk measurement (0 bytes) as no free space, not as unlimited', async () => {
+  await withTmpCwd(async () => {
+    // commands.js reports 0 on a failed df/du call; admitBackup must not
+    // treat that as "plenty of room."
+    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    fs.mkdirSync('backups/83', { recursive: true });
+    const result = await backups.admitBackup('83', 1024);
+    assert.equal(result.allowed, false);
+    assert.ok(result.shortfallBytes >= backups.RESERVE_FREE_BYTES);
+  });
+});
+
+test('concurrent admissions for two different servers never both fit the same real budget', async () => {
+  await withTmpCwd(async () => {
+    makeServer(70);
+    makeServer(71);
+    const queue = [{ code: 0 }, { code: 0 }];
+    // 110GiB free -> exactly 10GiB of real budget (100GiB reserve). Two
+    // servers each asking for a 10GiB world cannot both fit; the second
+    // admission must see the first's in-flight reservation, not just a
+    // static `df` reading that doesn't yet reflect either write.
+    const { backups } = load({ spaceAvailable: 110 * GB, worldSize: 10 * GB, backupsFolderSize: 0 }, queue, []);
+    const results = await Promise.allSettled([backups.backupSingleServer('70'), backups.backupSingleServer('71')]);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1, 'exactly one of the two concurrent backups should fit the real available budget');
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].reason.message, /short by \d+ bytes/);
+  });
+});
+
+test('a refused/skipped backup still reconciles the global cap', async () => {
+  await withTmpCwd(async () => {
+    makeServer(84);
+    const { backups } = load({ spaceAvailable: 6 * GB, worldSize: 10 * GB, backupsFolderSize: 1300 * GB }, [], []);
+    const realReaddir = fs.promises.readdir;
+    let sawBackupsListing = false;
+    fs.promises.readdir = async (p, ...rest) => {
+      if (p === './backups') sawBackupsListing = true;
+      return realReaddir(p, ...rest);
+    };
+    try {
+      await assert.rejects(backups.backupSingleServer('84'));
+      assert.equal(sawBackupsListing, true, 'enforceGlobalCap must still scan ./backups even though the backup was refused and never started');
+    } finally {
+      fs.promises.readdir = realReaddir;
+    }
   });
 });
 
@@ -361,7 +448,7 @@ test('backupSingleServer refuses to start, and does not touch the existing backu
     // spaceAvailable (50GB) is below RESERVE_FREE_BYTES (100GB) -> slots go
     // deeply negative regardless of world size.
     const { backups } = load({ spaceAvailable: 50 * GB, worldSize: 10 * 1024 * 1024, backupsFolderSize: 0 }, [], []);
-    await assert.rejects(backups.backupSingleServer('40'), /[Nn]ot enough free disk space/);
+    await assert.rejects(backups.backupSingleServer('40'), /[Nn]ot enough real free disk space/);
     assert.deepEqual(fs.readdirSync('backups/40'), ['1000.zip'], 'the pre-existing backup must survive a refused attempt untouched');
   });
 });
@@ -385,8 +472,8 @@ test('a real failed zip attempt leaves a pre-existing good backup from before th
     makeServer(42);
     fs.mkdirSync('backups/42', { recursive: true });
     fs.writeFileSync('backups/42/1000.zip', 'existing-good-backup');
-    // Only 1 slot: planPreZipRetention must not delete the existing backup
-    // pre-zip (floor-of-1 rule), so it is still there when the zip fails.
+    // Plenty of real free space, so admitBackup grants immediately without
+    // deleting anything; the existing backup is still there when the zip fails.
     const queue = [{ code: 1, leavePartialFile: true }];
     const { backups } = load({ spaceAvailable: 110 * GB, worldSize: 10 * GB, backupsFolderSize: 0 }, queue, []);
     await assert.rejects(backups.backupSingleServer('42'), /Zip failed/);
