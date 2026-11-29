@@ -246,33 +246,58 @@ async function pruneAfterSuccess(serverId, backupSlots) {
 }
 
 // Every backup file on disk across every server, for the global cap pass.
+// Returns { entries, incomplete, unaccountedBytes }: `incomplete` is true if
+// any directory or file genuinely couldn't be read (as opposed to having
+// vanished between readdir and stat, which just means it's not there to
+// count) - the caller must not trust totalSize/cap-met conclusions built from
+// an incomplete listing. `unaccountedBytes` is the real on-disk size of
+// files that exist but aren't one of our own "<timestamp>.zip" backups (e.g.
+// a stray leftover) - we don't know what they are well enough to ever evict
+// them, but their bytes are real and must still count against the cap, or
+// the cap check would under-report how full the node actually is and could
+// silently stay over cap forever.
 async function listAllBackups() {
   let serverDirs;
   try {
     serverDirs = await fs.readdir("./backups");
-  } catch {
-    return [];
+  } catch (err) {
+    console.error("Error listing ./backups:", err.message);
+    return { entries: [], incomplete: true, unaccountedBytes: 0 };
   }
-  const all = [];
+  const entries = [];
+  let incomplete = false;
+  let unaccountedBytes = 0;
   for (const serverId of serverDirs) {
     let files;
     try {
       files = await fs.readdir(`./backups/${serverId}`);
-    } catch {
+    } catch (err) {
+      if (err.code !== "ENOENT") {
+        console.error(`Error listing ./backups/${serverId}:`, err.message);
+        incomplete = true;
+      }
       continue;
     }
     for (const filename of files) {
       const timestamp = Number(filename.split(".")[0]);
-      if (!Number.isFinite(timestamp)) continue;
+      let stats;
       try {
-        const stats = await fs.stat(`./backups/${serverId}/${filename}`);
-        all.push({ serverId, filename, timestamp, size: stats.size });
-      } catch {
-        // Removed/unreadable between readdir and stat - skip it.
+        stats = await fs.stat(`./backups/${serverId}/${filename}`);
+      } catch (err) {
+        if (err.code !== "ENOENT") {
+          console.error(`Error reading ./backups/${serverId}/${filename}:`, err.message);
+          incomplete = true;
+        }
+        continue;
       }
+      if (!Number.isFinite(timestamp)) {
+        unaccountedBytes += stats.size;
+        continue;
+      }
+      entries.push({ serverId, filename, timestamp, size: stats.size });
     }
   }
-  return all;
+  return { entries, incomplete, unaccountedBytes };
 }
 
 // Pure planning step for the global cap, kept separate from disk I/O so it's
@@ -291,8 +316,12 @@ async function listAllBackups() {
 //    its on-disk size isn't final yet and removing the directory entry out
 //    from under a running `zip` process would silently lose that backup
 //    without `zip` reporting any error.
-function planCapEviction(all, capBytes) {
-  let totalSize = all.reduce((sum, b) => sum + b.size, 0);
+// `baselineBytes` folds in real on-disk bytes that aren't evictable
+// candidates in `all` (e.g. listAllBackups's unaccountedBytes) so a node
+// that's only over cap because of those bytes is still correctly reported
+// as over cap, rather than looking fine because the known backups alone fit.
+function planCapEviction(all, capBytes, baselineBytes = 0) {
+  let totalSize = baselineBytes + all.reduce((sum, b) => sum + b.size, 0);
   if (totalSize <= capBytes) return { toDelete: [], remainingSize: totalSize, overCap: false };
 
   // "Newest" for the "always keep a server's last backup" rule must mean the
@@ -330,8 +359,18 @@ function planCapEviction(all, capBytes) {
 // MAX_BACKUPS_BYTES; tests pass a small override so they can exercise this
 // against real (tiny) fixture files instead of needing terabytes of data.
 async function enforceGlobalCapUnserialized(capBytes = MAX_BACKUPS_BYTES) {
-  const all = await listAllBackups();
-  if (all.length === 0) return;
+  const { entries: all, incomplete, unaccountedBytes } = await listAllBackups();
+  if (incomplete) {
+    // Some directory or file under ./backups genuinely couldn't be read, so
+    // the total this pass would compute is not truthful - acting on it
+    // (concluding the cap is met, or picking what to evict based on a
+    // partial view) could be wrong in either direction. Skip this cycle
+    // rather than prune based on an inventory we know is incomplete; the
+    // next cycle tries again with a fresh listing.
+    console.error("Backup cap: ./backups inventory is incomplete this cycle (see above) - skipping cap enforcement rather than acting on an unreliable total.");
+    return;
+  }
+  if (all.length === 0 && unaccountedBytes === 0) return;
 
   const inProgressPaths = new Set(
     Object.entries(backupProgress)
@@ -340,14 +379,14 @@ async function enforceGlobalCapUnserialized(capBytes = MAX_BACKUPS_BYTES) {
   );
   for (const b of all) b.inProgress = inProgressPaths.has(`${b.serverId}/${b.filename}`);
 
-  const { toDelete } = planCapEviction(all, capBytes);
+  const { toDelete } = planCapEviction(all, capBytes, unaccountedBytes);
 
   // planCapEviction's own remainingSize/overCap are optimistic - they assume
   // every planned deletion below actually succeeds. Track the real total as
   // deletions actually happen, so a failed fs.rm (e.g. a permissions error
   // or the file vanishing) is reflected in what we report rather than
   // silently trusting the plan.
-  let actualRemainingSize = all.reduce((sum, b) => sum + b.size, 0);
+  let actualRemainingSize = unaccountedBytes + all.reduce((sum, b) => sum + b.size, 0);
 
   for (const b of toDelete) {
     try {
@@ -362,7 +401,10 @@ async function enforceGlobalCapUnserialized(capBytes = MAX_BACKUPS_BYTES) {
   }
 
   if (actualRemainingSize > capBytes) {
-    console.error(`Backup cap: ./backups is still ${actualRemainingSize} bytes (over the ${capBytes}-byte cap) after removing every backup that isn't a server's last remaining one or currently being written, or that could actually be deleted.`);
+    console.error(
+      `Backup cap: ./backups is still ${actualRemainingSize} bytes (over the ${capBytes}-byte cap) after removing every backup that isn't a server's last remaining one or currently being written, or that could actually be deleted.` +
+        (unaccountedBytes > 0 ? ` (${unaccountedBytes} of those bytes are in files this code doesn't recognize as backups and won't delete.)` : "")
+    );
   }
 }
 
@@ -446,20 +488,55 @@ async function runZip(serverId, timestamp) {
       });
     }
 
+    const outputPath = `./backups/${serverId}/${timestamp}.zip`;
+
     zip.on("close", async (code) => {
       console.log("backup " + serverId + " code is " + code);
       if (code === 0 || code === 12) {
-        console.log(`Successfully backed up server ${serverId}`);
+        // Exit 12 ("nothing to do") never writes outputPath at all - most
+        // commonly because ./servers/{id}/world doesn't exist (matching
+        // getWorldsTotalSize's own treatment of a missing world folder as
+        // "nothing to back up," not an error). A genuinely empty-but-present
+        // world folder still produces a small non-zero-size archive (zip
+        // stores the directory entry itself), so checking for a real,
+        // non-empty file on disk - rather than trusting the exit code alone
+        // - is what actually tells success and no-op apart. Resolving
+        // `true` only in the real-file case keeps callers from running
+        // post-success pruning (and, upstream, from having spent an
+        // admission's worth of deleting this server's own older backups)
+        // for a backup that was never actually written.
+        let stats = null;
+        try {
+          stats = await fs.stat(outputPath);
+        } catch {
+          // Doesn't exist - expected for code 12, handled below.
+        }
+        if (stats && stats.size > 0) {
+          console.log(`Successfully backed up server ${serverId}`);
+          if (backupProgress[serverId]) {
+            backupProgress[serverId].status = "completed";
+            backupProgress[serverId].progress = 100;
+            backupProgress[serverId].completedTime = Date.now();
+            // Keep progress for 10 seconds then clear
+            setTimeout(() => {
+              delete backupProgress[serverId];
+            }, 10000);
+          }
+          resolve(true);
+          return;
+        }
+        console.log(`Nothing to back up for server ${serverId} (no world data found); not creating or counting a backup.`);
         if (backupProgress[serverId]) {
-          backupProgress[serverId].status = "completed";
-          backupProgress[serverId].progress = 100;
-          backupProgress[serverId].completedTime = Date.now();
-          // Keep progress for 10 seconds then clear
+          backupProgress[serverId].status = "skipped";
+          backupProgress[serverId].error = "Nothing to back up (no world data found)";
           setTimeout(() => {
             delete backupProgress[serverId];
           }, 10000);
         }
-        resolve();
+        // Defensive: a 0-byte file shouldn't exist here, but if it somehow
+        // does, don't leave it behind looking like a usable backup.
+        await fs.rm(outputPath, { force: true }).catch(() => {});
+        resolve(false);
       } else {
         if (backupProgress[serverId]) {
           backupProgress[serverId].status = "failed";
@@ -470,7 +547,7 @@ async function runZip(serverId, timestamp) {
         // forever and isn't counted by the cap/slot math as a real backup.
         // Awaited before reject so a caller observing the rejection never
         // sees the stale partial file still on disk.
-        await fs.rm(`./backups/${serverId}/${timestamp}.zip`, { force: true }).catch(() => {});
+        await fs.rm(outputPath, { force: true }).catch(() => {});
         reject(new Error(`Zip failed with code ${code}`));
       }
     });
@@ -480,7 +557,7 @@ async function runZip(serverId, timestamp) {
         backupProgress[serverId].status = "failed";
         backupProgress[serverId].error = err.message;
       }
-      await fs.rm(`./backups/${serverId}/${timestamp}.zip`, { force: true }).catch(() => {});
+      await fs.rm(outputPath, { force: true }).catch(() => {});
       reject(err);
     });
   });
@@ -541,6 +618,20 @@ async function runCycle() {
       console.log(`Attempting to backup server ${serverIds[i]}...`);
       await fs.mkdir(`./backups/${serverId}`, { recursive: true });
 
+      // Checked upfront, before admission: admitBackup can delete this
+      // server's own older backups to make room for the write it expects to
+      // follow. If there's no world folder at all, that write is never
+      // going to happen (zip would just exit 12, nothing to do) - skip
+      // before spending any of this server's real backup history on room
+      // for a backup that can't be created, matching getWorldsTotalSize's
+      // own treatment of a missing world folder as "nothing to back up."
+      try {
+        await fs.access(`./servers/${serverId}/world`);
+      } catch {
+        console.log(`Skipping backup for server ${serverId}: no world data found.`);
+        continue;
+      }
+
       // serverWorldsTotalSize is the whole fleet's worlds, used here as a
       // stand-in for this one server's own world size - pre-existing
       // approximation, unchanged by this fix (the scheduled cycle doesn't
@@ -566,8 +657,10 @@ async function runCycle() {
       console.log(`Attempting to zip server ${serverIds[i]}...`);
       const timestamp = Date.now();
       try {
-        await runZip(serverId, timestamp);
-        await withBackupMutationLock(() => pruneAfterSuccess(serverId, backupSlots));
+        const backedUp = await runZip(serverId, timestamp);
+        if (backedUp) {
+          await withBackupMutationLock(() => pruneAfterSuccess(serverId, backupSlots));
+        }
       } catch (err) {
         console.error(`Error backing up server ${serverId}:`, err.message);
       } finally {
@@ -691,13 +784,21 @@ async function backupSingleServer(serverId) {
     }
 
     const timestamp = Date.now();
+    let backedUp;
     try {
-      await runZip(serverId, timestamp);
+      backedUp = await runZip(serverId, timestamp);
     } catch (err) {
       console.error(`Error backing up server ${serverId}:`, err.message);
       throw err;
     } finally {
       admission.release();
+    }
+    // getWorldTotalSize above already refuses when it can't measure a
+    // reliable world size, so this should be unreachable in practice - kept
+    // as a safety net rather than silently reporting success (and pruning
+    // older backups) for a manual backup request that produced nothing.
+    if (!backedUp) {
+      throw new Error(`Nothing to back up for server ${serverId} (no world data found).`);
     }
     await withBackupMutationLock(() => pruneAfterSuccess(serverId, backupSlots));
   } finally {

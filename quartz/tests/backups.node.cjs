@@ -25,8 +25,12 @@ function makeFakeSpawn(queue, calls) {
       // The real `zip` binary writes the target file itself before exiting -
       // simulate that on a successful close (code 0/12) and on the
       // explicit "leaves a partial file" failure case; a plain failure with
-      // no flag simulates zip never managing to write anything.
-      const writesFile = outcome.leavePartialFile || (!outcome.error && (outcome.code === 0 || outcome.code === 12));
+      // no flag simulates zip never managing to write anything. Real `zip`
+      // exit code 12 ("nothing to do," e.g. the target world folder doesn't
+      // exist at all) never writes the output file either - `noFileWritten`
+      // simulates that specific real-world case even though it's nominally
+      // a "successful" exit code.
+      const writesFile = !outcome.noFileWritten && (outcome.leavePartialFile || (!outcome.error && (outcome.code === 0 || outcome.code === 12)));
       if (writesFile) {
         await fs.promises.mkdir(path.dirname(targetZipPath), { recursive: true });
         await fs.promises.writeFile(targetZipPath, 'fake-zip-contents');
@@ -212,6 +216,21 @@ test('planCapEviction never evicts a backup still being written', async () => {
     // could ever be deleted, but it's server 1's newest - also protected.
     const result = backups.planCapEviction(all, 100);
     assert.equal(result.toDelete.length, 0);
+    assert.equal(result.overCap, true);
+  });
+});
+
+test('planCapEviction folds a baseline of unaccounted bytes into whether the cap is already met', async () => {
+  await withTmpCwd(async () => {
+    const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+    const all = [{ serverId: '1', filename: '100.zip', timestamp: 100, size: 40 }];
+    // Known backups alone (40) fit comfortably under the 100 cap, but 70
+    // bytes of real on-disk data this plan can't identify/evict push the
+    // true total to 110 - over cap - and that must be reflected even though
+    // there's still nothing eligible to evict (a server's only backup).
+    const result = backups.planCapEviction(all, 100, 70);
+    assert.equal(result.toDelete.length, 0, 'the unaccounted bytes are not evictable candidates in `all`, so nothing changes about what can be deleted');
+    assert.equal(result.remainingSize, 110);
     assert.equal(result.overCap, true);
   });
 });
@@ -489,6 +508,81 @@ test('a real failed zip attempt leaves a pre-existing good backup from before th
 });
 
 // ---------------------------------------------------------------------------
+// runZip validity: a "successful" exit code (0 or 12) that produced no real
+// archive on disk must never be trusted as a backup. Real `zip` exits 12
+// ("nothing to do") without writing anything at all when the target world
+// folder doesn't exist - treating that as success used to let pruning (and,
+// upstream, admission's deletion of this server's own older backups) act as
+// though a fresh backup had replaced them when nothing was actually written.
+// ---------------------------------------------------------------------------
+
+test('backupSingleServer refuses rather than reporting success when zip exits "nothing to do" and writes no file', async () => {
+  await withTmpCwd(async () => {
+    makeServer(96);
+    fs.mkdirSync('backups/96', { recursive: true });
+    fs.writeFileSync('backups/96/1000.zip', 'existing-good-backup');
+    // worldSize is mocked nonzero so admission is granted without deleting
+    // anything, isolating runZip's own on-disk validity check from the
+    // separate upfront world-folder check in runCycle.
+    const queue = [{ code: 12, noFileWritten: true }];
+    const { backups } = load({ spaceAvailable: 110 * GB, worldSize: 10 * GB, backupsFolderSize: 0 }, queue, []);
+    await assert.rejects(backups.backupSingleServer('96'), /[Nn]othing to back up/);
+    assert.deepEqual(
+      fs.readdirSync('backups/96'),
+      ['1000.zip'],
+      'a "nothing to do" zip exit with no real file written must not be pruned as if a fresh backup replaced the old one'
+    );
+  });
+});
+
+test('the scheduled cycle does not prune existing backups when zip exits "nothing to do" and writes no file', async () => {
+  await withTmpCwd(async () => {
+    makeServer(97);
+    fs.mkdirSync('backups/97', { recursive: true });
+    fs.writeFileSync('backups/97/1000.zip', 'old-1');
+    fs.writeFileSync('backups/97/2000.zip', 'old-2');
+    // backupSlots works out to exactly 1 here (sufficient free space, tiny
+    // world size relative to RESERVE_FREE_BYTES's floor division) - if the
+    // no-op zip were wrongly treated as a completed backup, pruneAfterSuccess
+    // would trim down to 1 file, deleting 1000.zip.
+    const queue = [{ code: 12, noFileWritten: true }];
+    const { backups } = load({ spaceAvailable: 110 * GB, worldSize: 10 * GB, backupsFolderSize: 0 }, queue, []);
+    backups.triggerBackupCycle();
+    await waitUntilIdle(backups);
+    assert.deepEqual(
+      fs.readdirSync('backups/97').sort(),
+      ['1000.zip', '2000.zip'],
+      'both pre-existing backups must survive a cycle whose zip reported success but wrote nothing'
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runCycle: a server with no world folder at all must be skipped before
+// admission ever runs, so it never spends this server's own backup history
+// making room for a write that was never going to happen.
+// ---------------------------------------------------------------------------
+
+test('the scheduled cycle skips a server with no world folder without attempting a zip or touching its backups', async () => {
+  await withTmpCwd(async () => {
+    makeServer(98); // has a world folder -> keeps serverWorldsTotalSize > 0
+    // Server 99 has a server record but no world folder at all.
+    fs.mkdirSync('servers/99', { recursive: true });
+    fs.writeFileSync('servers/99/server.json', JSON.stringify({ id: 99 }));
+    fs.mkdirSync('backups/99', { recursive: true });
+    fs.writeFileSync('backups/99/1000.zip', 'existing-good-backup');
+    const calls = [];
+    const queue = [{ code: 0 }]; // only ever consumed by server 98
+    const { backups } = load({ spaceAvailable: 500 * GB, worldSize: 10 * 1024 * 1024, backupsFolderSize: 0 }, queue, calls);
+    backups.triggerBackupCycle();
+    await waitUntilIdle(backups);
+    assert.equal(calls.length, 1, 'exactly one zip (server 98) should run; server 99 must be skipped before any admission/zip attempt');
+    assert.equal(calls.some((p) => p.includes('/99/')), false, 'no zip should ever be attempted for a server with no world folder');
+    assert.deepEqual(fs.readdirSync('backups/99'), ['1000.zip'], 'its existing backup must be untouched');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Concurrency: enforceGlobalCap is serialized across different servers/paths.
 // ---------------------------------------------------------------------------
 
@@ -615,6 +709,131 @@ test('enforceGlobalCap reports the actual achieved total after an rm failure, no
       assert.ok(
         errors.some((m) => /still 120 bytes/.test(m)),
         `expected an over-cap report reflecting the real achieved total (120 bytes actually on disk), got: ${JSON.stringify(errors)}`
+      );
+    } finally {
+      quiet.error = realError;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// listAllBackups/enforceGlobalCap: an inventory that couldn't be fully read
+// must never be trusted as "the cap is met" or used to pick what to evict -
+// fail closed and skip this cycle's enforcement instead, rather than act on
+// (or silently approve) a total that's known to be wrong.
+// ---------------------------------------------------------------------------
+
+test('enforceGlobalCap skips enforcement and reports an error when a server backup directory cannot be read', async () => {
+  await withTmpCwd(async () => {
+    const realError = quiet.error;
+    const errors = [];
+    quiet.error = (...args) => errors.push(args.join(' '));
+    try {
+      const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+      fs.mkdirSync('backups/201', { recursive: true });
+      fs.writeFileSync('backups/201/50.zip', 'a'.repeat(200)); // well over the cap on its own
+      fs.mkdirSync('backups/202', { recursive: true });
+      fs.writeFileSync('backups/202/60.zip', 'a'.repeat(40));
+      const realReaddir = fs.promises.readdir;
+      fs.promises.readdir = async (p, ...rest) => {
+        if (String(p) === path.join('backups', '202') || String(p) === './backups/202') {
+          throw Object.assign(new Error('simulated EACCES'), { code: 'EACCES' });
+        }
+        return realReaddir(p, ...rest);
+      };
+      try {
+        await backups.enforceGlobalCap(100);
+      } finally {
+        fs.promises.readdir = realReaddir;
+      }
+      assert.deepEqual(fs.readdirSync('backups/201'), ['50.zip'], 'nothing must be evicted while the inventory is known to be incomplete');
+      assert.ok(
+        errors.some((m) => /incomplete/i.test(m)),
+        `expected an "inventory incomplete" error, got: ${JSON.stringify(errors)}`
+      );
+    } finally {
+      quiet.error = realError;
+    }
+  });
+});
+
+test('enforceGlobalCap skips enforcement and reports an error when ./backups itself cannot be read', async () => {
+  await withTmpCwd(async () => {
+    const realError = quiet.error;
+    const errors = [];
+    quiet.error = (...args) => errors.push(args.join(' '));
+    try {
+      const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+      fs.mkdirSync('backups/203', { recursive: true });
+      fs.writeFileSync('backups/203/50.zip', 'a'.repeat(200));
+      const realReaddir = fs.promises.readdir;
+      fs.promises.readdir = async (p, ...rest) => {
+        if (String(p) === './backups') {
+          throw Object.assign(new Error('simulated EACCES'), { code: 'EACCES' });
+        }
+        return realReaddir(p, ...rest);
+      };
+      try {
+        await backups.enforceGlobalCap(100);
+      } finally {
+        fs.promises.readdir = realReaddir;
+      }
+      assert.deepEqual(fs.readdirSync('backups/203'), ['50.zip'], 'nothing must be evicted when the top-level ./backups listing itself failed');
+      assert.ok(errors.some((m) => /incomplete/i.test(m)), `expected an "inventory incomplete" error, got: ${JSON.stringify(errors)}`);
+    } finally {
+      quiet.error = realError;
+    }
+  });
+});
+
+test('a directory that vanished between readdir and stat is treated as gone, not as an incomplete inventory', async () => {
+  await withTmpCwd(async () => {
+    const realError = quiet.error;
+    const errors = [];
+    quiet.error = (...args) => errors.push(args.join(' '));
+    try {
+      const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+      fs.mkdirSync('backups/1', { recursive: true });
+      fs.mkdirSync('backups/2', { recursive: true }); // listed, but its own readdir will report ENOENT
+      fs.writeFileSync('backups/1/100.zip', 'a'.repeat(40));
+      const realReaddir = fs.promises.readdir;
+      fs.promises.readdir = async (p, ...rest) => {
+        if (String(p) === path.join('backups', '2') || String(p) === './backups/2') {
+          throw Object.assign(new Error('simulated ENOENT'), { code: 'ENOENT' });
+        }
+        return realReaddir(p, ...rest);
+      };
+      try {
+        await backups.enforceGlobalCap(1000); // well under cap either way
+      } finally {
+        fs.promises.readdir = realReaddir;
+      }
+      assert.equal(errors.some((m) => /incomplete/i.test(m)), false, 'a plain ENOENT (really gone) must not be treated as an incomplete inventory');
+    } finally {
+      quiet.error = realError;
+    }
+  });
+});
+
+test('enforceGlobalCap counts real bytes from unrecognized files toward the cap, without deleting them', async () => {
+  await withTmpCwd(async () => {
+    const realError = quiet.error;
+    const errors = [];
+    quiet.error = (...args) => errors.push(args.join(' '));
+    try {
+      const { backups } = load({ spaceAvailable: 0, worldSize: 0, backupsFolderSize: 0 }, [], []);
+      fs.mkdirSync('backups/204', { recursive: true });
+      fs.writeFileSync('backups/204/100.zip', 'a'.repeat(40)); // server 204's only/newest -> protected, nothing evictable
+      // Not one of our own "<timestamp>.zip" files - listAllBackups can't
+      // identify or safely evict it, but its 200 bytes are real and must
+      // still count toward whether the node is over cap.
+      fs.writeFileSync('backups/204/leftover.tmp', 'b'.repeat(200));
+      await backups.enforceGlobalCap(100); // 40 known + 200 unaccounted = 240, over cap
+      assert.equal(fs.existsSync('backups/204/leftover.tmp'), true, 'an unrecognized file must never be deleted by the cap pass');
+      assert.equal(fs.existsSync('backups/204/100.zip'), true, "the server's only backup must survive even though the node is over cap");
+      assert.ok(
+        errors.some((m) => /still 240 bytes/.test(m) && /doesn't recognize as backups/.test(m)),
+        `expected an over-cap report that accounts for the unrecognized bytes, got: ${JSON.stringify(errors)}`
       );
     } finally {
       quiet.error = realError;
