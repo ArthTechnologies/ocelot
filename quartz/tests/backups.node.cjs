@@ -22,6 +22,18 @@ function makeFakeSpawn(queue, calls) {
     const targetZipPath = args[1];
     calls.push(targetZipPath);
     const fire = async () => {
+      if (outcome.fileExistsBeforeRun) {
+        // Simulates a file that already sat at the target path before this
+        // zip invocation ever started - real `zip` leaves such a file
+        // byte-for-byte untouched on a code-12 "nothing to do" exit, so
+        // this write happens unconditionally, independent of the
+        // close-code-driven writesFile logic below.
+        await fs.promises.mkdir(path.dirname(targetZipPath), { recursive: true });
+        await fs.promises.writeFile(
+          targetZipPath,
+          typeof outcome.fileExistsBeforeRun === 'string' ? outcome.fileExistsBeforeRun : 'stale-preexisting-content'
+        );
+      }
       // The real `zip` binary writes the target file itself before exiting -
       // simulate that on a successful close (code 0/12) and on the
       // explicit "leaves a partial file" failure case; a plain failure with
@@ -30,7 +42,7 @@ function makeFakeSpawn(queue, calls) {
       // exist at all) never writes the output file either - `noFileWritten`
       // simulates that specific real-world case even though it's nominally
       // a "successful" exit code.
-      const writesFile = !outcome.noFileWritten && (outcome.leavePartialFile || (!outcome.error && (outcome.code === 0 || outcome.code === 12)));
+      const writesFile = !outcome.fileExistsBeforeRun && !outcome.noFileWritten && (outcome.leavePartialFile || (!outcome.error && (outcome.code === 0 || outcome.code === 12)));
       if (writesFile) {
         await fs.promises.mkdir(path.dirname(targetZipPath), { recursive: true });
         await fs.promises.writeFile(targetZipPath, 'fake-zip-contents');
@@ -43,7 +55,7 @@ function makeFakeSpawn(queue, calls) {
   };
 }
 
-function load(disk, spawnQueue, spawnCalls) {
+function load(disk, spawnQueue, spawnCalls, opts = {}) {
   const absolute = path.join(root, 'scripts/backups.js');
   const localRequire = require('module').createRequire(absolute);
   const backupProgress = {};
@@ -61,7 +73,16 @@ function load(disk, spawnQueue, spawnCalls) {
             if (!/^\d+$/.test(String(id))) throw new Error('Invalid id');
             return Number(id);
           },
-          execFileAsync: async () => ({ stdout: '' }),
+          execFileAsync: async (file, args) => {
+            // runZip's archive-integrity check ("unzip -t <path>") is the
+            // only caller that can be made to fail here - opts.unzipTestFails
+            // lets a test simulate a corrupt archive without touching the
+            // other execFileAsync caller (getWorldFileCount's "find").
+            if (file === 'unzip' && opts.unzipTestFails) {
+              throw new Error('unzip -t failed (simulated corrupt archive)');
+            }
+            return { stdout: '' };
+          },
           getFileAccessKey: () => 'key',
         };
       }
@@ -553,6 +574,89 @@ test('the scheduled cycle does not prune existing backups when zip exits "nothin
       fs.readdirSync('backups/97').sort(),
       ['1000.zip', '2000.zip'],
       'both pre-existing backups must survive a cycle whose zip reported success but wrote nothing'
+    );
+  });
+});
+
+test('backupSingleServer refuses rather than reporting success when zip exits "nothing to do" but a file already sits at the target path', async () => {
+  await withTmpCwd(async () => {
+    makeServer(100);
+    fs.mkdirSync('backups/100', { recursive: true });
+    fs.writeFileSync('backups/100/1000.zip', 'existing-good-backup');
+    // The fake spawn writes nonzero content at the *real* (Date.now()-derived)
+    // target path before emitting close(12) - exactly how real `zip` leaves a
+    // pre-existing file at that path completely untouched. A size/existence
+    // check alone can't tell that apart from a genuine fresh backup; only
+    // ignoring code-12 entirely (regardless of what's on disk) gets this right.
+    const calls = [];
+    const queue = [{ code: 12, fileExistsBeforeRun: true }];
+    const { backups } = load({ spaceAvailable: 110 * GB, worldSize: 10 * GB, backupsFolderSize: 0 }, queue, calls);
+    await assert.rejects(backups.backupSingleServer('100'), /[Nn]othing to back up/);
+    assert.equal(calls.length, 1, 'exactly one zip attempt should have run');
+    const stalePath = calls[0].replace(/^\.\//, '');
+    assert.equal(
+      fs.readFileSync('backups/100/1000.zip', 'utf8'),
+      'existing-good-backup',
+      'the real old backup must not be pruned/replaced just because something already sat at the new attempt\'s target path'
+    );
+    assert.equal(
+      fs.readFileSync(stalePath, 'utf8'),
+      'stale-preexisting-content',
+      'runZip must not touch/delete whatever already sat at outputPath on a code-12 exit - it never wrote or examined it'
+    );
+    assert.equal(
+      fs.readdirSync('backups/100').length,
+      2,
+      'no extra file should appear beyond the pre-existing old backup and the untouched stale file'
+    );
+  });
+});
+
+test('backupSingleServer refuses and preserves old backups when zip reports success but the archive fails integrity verification', async () => {
+  await withTmpCwd(async () => {
+    makeServer(101);
+    fs.mkdirSync('backups/101', { recursive: true });
+    fs.writeFileSync('backups/101/1000.zip', 'existing-good-backup');
+    // code 0 writes a nonzero-size file (the fake spawn's default behavior),
+    // simulating a truncated/corrupt archive that still landed on disk with
+    // nonzero bytes (e.g. the process was killed mid-write) - stat alone
+    // would wrongly call this a success; opts.unzipTestFails simulates the
+    // integrity check (`unzip -t`) catching it.
+    const queue = [{ code: 0 }];
+    const { backups } = load(
+      { spaceAvailable: 110 * GB, worldSize: 10 * GB, backupsFolderSize: 0 },
+      queue,
+      [],
+      { unzipTestFails: true }
+    );
+    await assert.rejects(backups.backupSingleServer('101'), /integrity check/);
+    assert.deepEqual(
+      fs.readdirSync('backups/101'),
+      ['1000.zip'],
+      'the old backup must survive when the fresh archive fails integrity verification'
+    );
+  });
+});
+
+test('the scheduled cycle does not prune existing backups when zip reports success but the archive fails integrity verification', async () => {
+  await withTmpCwd(async () => {
+    makeServer(102);
+    fs.mkdirSync('backups/102', { recursive: true });
+    fs.writeFileSync('backups/102/1000.zip', 'old-1');
+    fs.writeFileSync('backups/102/2000.zip', 'old-2');
+    const queue = [{ code: 0 }];
+    const { backups } = load(
+      { spaceAvailable: 110 * GB, worldSize: 10 * GB, backupsFolderSize: 0 },
+      queue,
+      [],
+      { unzipTestFails: true }
+    );
+    backups.triggerBackupCycle();
+    await waitUntilIdle(backups);
+    assert.deepEqual(
+      fs.readdirSync('backups/102').sort(),
+      ['1000.zip', '2000.zip'],
+      'both pre-existing backups must survive a cycle whose "successful" zip failed integrity verification'
     );
   });
 });

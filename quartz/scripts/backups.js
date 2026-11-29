@@ -492,39 +492,18 @@ async function runZip(serverId, timestamp) {
 
     zip.on("close", async (code) => {
       console.log("backup " + serverId + " code is " + code);
-      if (code === 0 || code === 12) {
-        // Exit 12 ("nothing to do") never writes outputPath at all - most
-        // commonly because ./servers/{id}/world doesn't exist (matching
-        // getWorldsTotalSize's own treatment of a missing world folder as
-        // "nothing to back up," not an error). A genuinely empty-but-present
-        // world folder still produces a small non-zero-size archive (zip
-        // stores the directory entry itself), so checking for a real,
-        // non-empty file on disk - rather than trusting the exit code alone
-        // - is what actually tells success and no-op apart. Resolving
-        // `true` only in the real-file case keeps callers from running
-        // post-success pruning (and, upstream, from having spent an
-        // admission's worth of deleting this server's own older backups)
-        // for a backup that was never actually written.
-        let stats = null;
-        try {
-          stats = await fs.stat(outputPath);
-        } catch {
-          // Doesn't exist - expected for code 12, handled below.
-        }
-        if (stats && stats.size > 0) {
-          console.log(`Successfully backed up server ${serverId}`);
-          if (backupProgress[serverId]) {
-            backupProgress[serverId].status = "completed";
-            backupProgress[serverId].progress = 100;
-            backupProgress[serverId].completedTime = Date.now();
-            // Keep progress for 10 seconds then clear
-            setTimeout(() => {
-              delete backupProgress[serverId];
-            }, 10000);
-          }
-          resolve(true);
-          return;
-        }
+      if (code === 12) {
+        // Exit 12 ("nothing to do") never writes or touches outputPath at
+        // all in this run - confirmed empirically: if outputPath already
+        // holds something (a stale leftover, a pathological timestamp
+        // collision), a code-12 zip leaves it byte-for-byte untouched. So
+        // a `stat`/size check here can't tell "this run produced a real
+        // backup" from "something unrelated already happened to sit at
+        // this exact path" - trusting it (as a prior version of this code
+        // did) let a stale file masquerade as a fresh success and get
+        // pruning run on its behalf. Treat code 12 as "nothing to back up"
+        // unconditionally, regardless of what (if anything) is at
+        // outputPath, and never prune on it.
         console.log(`Nothing to back up for server ${serverId} (no world data found); not creating or counting a backup.`);
         if (backupProgress[serverId]) {
           backupProgress[serverId].status = "skipped";
@@ -533,23 +512,96 @@ async function runZip(serverId, timestamp) {
             delete backupProgress[serverId];
           }, 10000);
         }
-        // Defensive: a 0-byte file shouldn't exist here, but if it somehow
-        // does, don't leave it behind looking like a usable backup.
-        await fs.rm(outputPath, { force: true }).catch(() => {});
+        // Only clean up a 0-byte file - that can never be a legitimate
+        // previous backup. Leave anything else at outputPath alone rather
+        // than risk deleting a real backup just because this no-op attempt
+        // happened to share its path.
+        try {
+          const stats = await fs.stat(outputPath);
+          if (stats.size === 0) {
+            await fs.rm(outputPath, { force: true }).catch(() => {});
+          }
+        } catch {
+          // Doesn't exist - the normal case.
+        }
         resolve(false);
-      } else {
+        return;
+      }
+
+      if (code === 0) {
+        // A genuinely empty-but-present world folder still produces a
+        // small non-zero-size archive (zip stores the directory entry
+        // itself), so a real, non-empty file on disk is the expected
+        // outcome here. But existence and size alone can't tell a complete
+        // archive apart from one truncated mid-write (process killed, disk
+        // full) that still landed on disk with nonzero bytes - verify the
+        // archive actually opens and its contents check out before
+        // trusting it enough to let callers prune older backups on its
+        // behalf.
+        let stats = null;
+        try {
+          stats = await fs.stat(outputPath);
+        } catch {
+          // Missing despite a reported success - anomalous, handled below.
+        }
+        if (stats && stats.size > 0) {
+          let integrityOk = false;
+          try {
+            await security.execFileAsync("unzip", ["-t", outputPath]);
+            integrityOk = true;
+          } catch (err) {
+            console.error(`Backup archive for server ${serverId} failed integrity check:`, err.message);
+          }
+          if (integrityOk) {
+            console.log(`Successfully backed up server ${serverId}`);
+            if (backupProgress[serverId]) {
+              backupProgress[serverId].status = "completed";
+              backupProgress[serverId].progress = 100;
+              backupProgress[serverId].completedTime = Date.now();
+              // Keep progress for 10 seconds then clear
+              setTimeout(() => {
+                delete backupProgress[serverId];
+              }, 10000);
+            }
+            resolve(true);
+            return;
+          }
+          // Corrupt despite a reported success - fail closed rather than
+          // silently treating it as "nothing to back up": this run did
+          // write something, just not a usable backup, so older backups
+          // must be preserved and the caller needs to see a failure, not a
+          // benign no-op.
+          if (backupProgress[serverId]) {
+            backupProgress[serverId].status = "failed";
+            backupProgress[serverId].error = "Backup archive failed integrity check";
+          }
+          await fs.rm(outputPath, { force: true }).catch(() => {});
+          reject(new Error(`Backup archive for server ${serverId} failed integrity check`));
+          return;
+        }
+        // zip reported success but left nothing usable on disk - shouldn't
+        // happen in practice, but fail closed rather than silently
+        // resolving as a benign no-op for a backup that doesn't exist.
         if (backupProgress[serverId]) {
           backupProgress[serverId].status = "failed";
-          backupProgress[serverId].error = `Zip failed with code ${code}`;
+          backupProgress[serverId].error = "Zip reported success but produced no archive";
         }
-        // A non-zero/non-12 exit can still leave a partial .zip on disk.
-        // Clean it up so a failed backup doesn't silently eat disk space
-        // forever and isn't counted by the cap/slot math as a real backup.
-        // Awaited before reject so a caller observing the rejection never
-        // sees the stale partial file still on disk.
         await fs.rm(outputPath, { force: true }).catch(() => {});
-        reject(new Error(`Zip failed with code ${code}`));
+        reject(new Error(`Zip reported success for server ${serverId} but produced no archive`));
+        return;
       }
+
+      if (backupProgress[serverId]) {
+        backupProgress[serverId].status = "failed";
+        backupProgress[serverId].error = `Zip failed with code ${code}`;
+      }
+      // A non-zero/non-12 exit can still leave a partial .zip on disk.
+      // Clean it up so a failed backup doesn't silently eat disk space
+      // forever and isn't counted by the cap/slot math as a real backup.
+      // Awaited before reject so a caller observing the rejection never
+      // sees the stale partial file still on disk.
+      await fs.rm(outputPath, { force: true }).catch(() => {});
+      reject(new Error(`Zip failed with code ${code}`));
     });
 
     zip.on("error", async (err) => {
