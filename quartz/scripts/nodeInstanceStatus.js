@@ -27,13 +27,15 @@ function processView(opts={}) {
     if(++visited>(opts.limit ?? LIMIT) || Date.now()-started>(opts.maxMs ?? MAX_MS)){reasons.add('scan_limit');break;}
     const d=path.join(proc,name);let comm,args;
     try { comm=fs.readFileSync(path.join(d,'comm'),'utf8').trim(); } catch(e){failed(e,'process_metadata_unreadable',d);continue;}
-    if(!/^(?:node|nodejs|bash|sh)$/.test(comm))continue;
+    if(!/^(?:node|nodejs|MainThread|bash|sh)$/.test(comm))continue;
     try {args=fs.readFileSync(path.join(d,'cmdline')).toString().split('\0').filter(Boolean);} catch(e){failed(e,'candidate_arguments_unreadable',d);continue;}
     const script=args[1];
-    const isNode=/^(?:node|nodejs)$/.test(comm);
-    const candidate=isNode ? script && /(?:^|\/)run(?:\.js)?$/.test(script) : script && /(?:^|\/)autorestart\.sh$/.test(script);
+    const isNode=/^(?:node|nodejs)$/.test(comm) || (comm==='MainThread' && /^(?:node|nodejs)$/.test(path.basename(args[0] || '')));
+    const candidate=isNode ? script && /(?:^|\/)run(?:\.js)?$/.test(script) : /^(?:bash|sh)$/.test(comm) && script && /(?:^|\/)autorestart\.sh$/.test(script);
     if(!candidate) {if(isNode && script && script.startsWith('-') && args.slice(2).some(arg=>/(?:^|\/)run(?:\.js)?$/.test(arg))) otherEntrypoint=true;continue;}
     try {
+      // MainThread is shared by other programs; argv alone is not identity.
+      if(comm==='MainThread' && !/^(?:node|nodejs)$/.test(path.basename(fs.readlinkSync(path.join(d,'exe')).replace(/ \(deleted\)$/, '')))) continue;
       const stat=fs.readFileSync(path.join(d,'stat'),'utf8'),end=stat.lastIndexOf(')');
       if(end<0)throw Error();const fields=stat.slice(end+2).split(' '),state=fields[0],ppid=Number(fields[1]);
       if(!Number.isInteger(ppid))throw Error();if(state==='Z'||state==='X')continue;
