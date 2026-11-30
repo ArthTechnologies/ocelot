@@ -53,3 +53,29 @@ test('process scan identifies launcher gap and ignores unrelated unreadable cwd'
 });
 
 test('siblings with a missing parent do not prove independent instances',()=>{assert.equal(classify([{pid:2,ppid:1},{pid:3,ppid:1}],true,false).duplicates,null);});
+
+function mainThreadFixture(t) {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'node-main-thread-')),proc=path.join(dir,'proc'),root=path.join(dir,'quartz');
+  fs.mkdirSync(proc);fs.mkdirSync(path.join(root,'assets'),{recursive:true});
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  function put(pid,ppid,args=['/usr/bin/node','run.js'],cwd=root,exe='/usr/bin/node') {
+    const d=path.join(proc,String(pid));fs.mkdirSync(d);fs.writeFileSync(path.join(d,'comm'),'MainThread\n');
+    fs.writeFileSync(path.join(d,'stat'),`${pid} (MainThread) S ${ppid} 0`);fs.writeFileSync(path.join(d,'cmdline'),args.join('\0')+'\0');
+    if(cwd)fs.symlinkSync(cwd,path.join(d,'cwd'));if(exe)fs.symlinkSync(exe,path.join(d,'exe'));
+  }
+  return {proc,root,put};
+}
+test('identifies MainThread Node supervisor and worker in this checkout',t=>{
+  const {proc,root,put}=mainThreadFixture(t);put(10,1,['/usr/bin/node','run']);put(11,10,['/usr/bin/node',path.join(root,'run.js')]);
+  const r=processView({proc,root,selfPid:11});assert.equal(r.status,'single_instance');assert.equal(r.scanComplete,true);assert.equal(r.supervisors,1);assert.equal(r.workers,1);
+});
+test('detects independent MainThread Node instances',t=>{
+  const {proc,root,put}=mainThreadFixture(t);put(10,1);put(11,10);put(20,2);put(21,20);
+  const r=processView({proc,root,selfPid:11});assert.equal(r.duplicates,true);assert.equal(r.processes,4);
+});
+test('ignores unrelated MainThread processes and retains uncertainty for unavailable identity and other checkouts',t=>{
+  const {proc,root,put}=mainThreadFixture(t);put(10,1);put(11,10);put(30,1,['python','run.js']);put(31,1,['node','run.js'],root,'/usr/bin/python');put(32,1,['node','other.js'],null);
+  let r=processView({proc,root,selfPid:11});assert.equal(r.duplicates,false);assert.equal(r.processes,2);
+  put(40,1,['node','run.js'],root,null);r=processView({proc,root,selfPid:11});assert.equal(r.duplicates,null);assert.ok(r.incompleteReasons.includes('candidate_identity_unavailable'));
+  fs.rmSync(path.join(proc,'40'),{recursive:true});put(41,1,['node','run.js'],'/tmp');r=processView({proc,root,selfPid:11});assert.equal(r.duplicates,null);assert.ok(r.incompleteReasons.includes('other_node_entrypoint'));
+});
