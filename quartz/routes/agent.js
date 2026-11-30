@@ -1592,6 +1592,16 @@ router.get("/node/port-survey", async (req, res) => {
   }
 });
 
+// UI: "Node > Get Player Counts" - fresh, bounded status-ping counts.
+router.get("/node/player-counts", async (req, res) => {
+  try {
+    res.json(await require("../scripts/nodePlayerCounts.js").survey({ getState: mc.peekState, offset: req.query.offset }));
+  } catch (err) {
+    if (err.message === "invalid_offset") return res.status(400).json({ error: "invalid_offset" });
+    res.status(503).json({ error: "player_counts_unavailable" });
+  }
+});
+
 // GET /agent/node/capacity
 // UI: "Node > Get Capacity" - max vs. current server count on this node.
 // Source: assets/data.json, refreshed against a live count of the servers/

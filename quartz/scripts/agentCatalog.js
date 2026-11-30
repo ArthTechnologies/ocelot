@@ -58,6 +58,13 @@ const ACCOUNT_LOOKUP_NOTE =
 
 const TOOLS = [
   {
+    id: "node-player-counts", name: "get_node_player_counts",
+    title: "Node > Get Player Counts",
+    description: "Fresh node-local Java status-ping advertised counts for up to 100 numeric server directories, with stopped and unknown states distinct from zero. No player names or status text are returned. The total is null unless the entire node is covered and every count is known; use nextOffset for later pages. Results can change while sampling and status counts are server-reported.",
+    route: "/node/player-counts",
+    inputSchema: { type: "object", properties: { offset: { type: "integer", minimum: 0, description: "Zero-based server offset; defaults to 0." } } },
+  },
+  {
     id: "server-creation-survey", name: "survey_server_creation",
     title: "Server > Creation Failure Survey",
     description: "Read-only snapshot of server existence, customer access and creation blockers for the exact login account. No credentials or customer files are changed. Omitting creation inputs yields uncertainty when they matter.",
