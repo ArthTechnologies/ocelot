@@ -118,6 +118,53 @@ router.use("/:id/scheduler", require("./scheduler.js"));
 router.use("/:id/access", require("./access.js"));
 
 
+// Only return this customer's port evidence. A missing observation is never
+// presented as a free port: the survey cannot see every host namespace.
+router.get("/:id/port-usage", async function (req, res) {
+  const id = req.params.id;
+  if (!/^\d+$/.test(id)) return res.status(400).json({ msg: "Invalid server." });
+  if (!fs.existsSync(`servers/${id}/server.json`)) return res.status(404).json({ msg: "Server not found." });
+  const account = readJSON("accounts/" + req.headers.username + ".json");
+  if (!utils.hasAccess(req.headers.token, account, id)) return res.status(401).json({ msg: "Invalid credentials." });
+  try {
+    const names = fs.readdirSync("servers").filter(x => /^\d+$/.test(x)).sort((a, b) => Number(a) - Number(b));
+    const offset = names.indexOf(id);
+    if (offset < 0 || offset >= 2000) return res.status(404).json({ msg: "Server not available for inspection." });
+    const result = await require("../../scripts/portSurvey.js").survey({ config, getState: f.peekState, offset, limit: 1 });
+    const server = result.servers && result.servers[0];
+    if (!server || server.error) return res.status(503).json({ msg: "Port information is unavailable." });
+    res.json({ installed: server.installed, configured: server.configured,
+      expectedLaunch: server.expectedLaunch, published: server.published,
+      note: "Port use outside these known plugins and host listeners cannot be fully checked." });
+  } catch (_) { res.status(503).json({ msg: "Port information is unavailable." }); }
+});
+
+// The change is saved for the next launch; it never restarts a server.
+router.post("/:id/migrate-bedrock-port", async function (req, res) {
+  const id = req.params.id;
+  if (!/^\d+$/.test(id) || !fs.existsSync(`servers/${id}/server.json`)) return res.status(404).json({msg:"Server not found."});
+  const account = readJSON("accounts/" + req.headers.username + ".json");
+  if (!utils.hasAccess(req.headers.token, account, id)) return res.status(401).json({msg:"Invalid credentials."});
+  try {
+    const survey = require("../../scripts/portSurvey.js");
+    const names = fs.readdirSync("servers").filter(x => /^\d+$/.test(x)).sort((a,b) => Number(a)-Number(b));
+    const offset = names.indexOf(id);
+    if (offset < 0 || offset >= 2000) return res.status(503).json({msg:"Port information is unavailable."});
+    const docker = await survey.dockerEvidence(path.resolve("servers"));
+    const report = await survey.survey({config, getState:f.peekState, offset, limit:1, collectDocker:async()=>docker});
+    // Re-read after asynchronous inspection to avoid overwriting other changes.
+    if (!utils.hasAccess(req.headers.token, readJSON("accounts/" + req.headers.username + ".json"), id)) return res.status(401).json({msg:"Invalid credentials."});
+    const server = readJSON(`servers/${id}/server.json`);
+    const decision = require("../../scripts/secondPortDecision.js").decide({id, server, record:report.servers?.[0], docker, serverIds:names, sockets:report.namespaceSockets, reserved:report.reserved});
+    if (!decision.ok) return res.status(409).json({msg:decision.reason});
+    if (!decision.alreadySelected) {
+      server.differentGeyserPort = 2;
+      fs.writeFileSync(`servers/${id}/server.json`, JSON.stringify(server, null, 2));
+    }
+    return res.json({msg:"Saved. Restart the server to apply the new Bedrock port.", port:decision.target});
+  } catch (_) { return res.status(503).json({msg:"The port could not be checked. Please try again."}); }
+});
+
 router.get(`/reserve`, function (req, res) {
   let email = req.headers.username;
   let token = req.headers.token;
@@ -335,6 +382,9 @@ router.post(`/:id/state/:state`, function (req, res) {
   console.log(token + " " + account.token + utils.hasAccess(token, account, req.params.id));
   if (utils.hasAccess(token, account, req.params.id)) {
     let state = req.params.state;
+    if ((state === "start" || state === "restart") && server.pendingSubdomain && !server.subdomain) {
+      return res.status(409).json({msg:"Claim the required subdomain before starting this server."});
+    }
     let id = req.params.id;
     let token = req.headers.token;
 
@@ -901,6 +951,8 @@ router.post(`/new/:id`, function (req, res) {
     console.log("account", account);
     const authDecision = creationDecision.decide('auth', { token, account, mode });
     if (authDecision.outcome === 'continue') {
+      const subdomainDecision = creationDecision.decide('subdomain', { name: req.body?.name });
+      if (subdomainDecision.outcome !== 'continue') return res.status(subdomainDecision.status).json(subdomainDecision.body);
       const slotDecision = creationDecision.decide('slot', { id, exists: fs.existsSync("servers/" + id + "/server.json") });
       if (slotDecision.outcome === 'continue') {
         console.log(id);
@@ -928,6 +980,7 @@ router.post(`/new/:id`, function (req, res) {
             if (creationDecision.decide('inputs', { branch: 'free', username: em, body: req.body }).writeServer) {
               let server = {};
               server.name = req.body.name;
+              server.pendingSubdomain = req.body.name;
               server.software = req.body.software;
               server.version = req.body.version;
               server.specialDatapacks = req.body.addons;
@@ -935,6 +988,8 @@ router.post(`/new/:id`, function (req, res) {
               server.accountId = account.accountId;
               server.id = id;
               server.specialPlugins = [];
+              // New servers reserve the second additional port for Geyser.
+              server.differentGeyserPort = 2;
               if (!fs.existsSync("servers/" + id)) {
                 fs.mkdirSync("servers/" + id);
               }
@@ -1058,6 +1113,7 @@ router.post(`/new/:id`, function (req, res) {
                             );
                             let server = {};
                             server.name = req.body.name;
+                            server.pendingSubdomain = req.body.name;
                             server.software = req.body.software;
                             server.version = req.body.version;
                             server.addons = req.body.addons;
@@ -1066,6 +1122,8 @@ router.post(`/new/:id`, function (req, res) {
                             server.productID = planId;
                             server.specialPlugins = [];
                             server.specialDatapacks = [];
+                            // New servers reserve the second additional port for Geyser.
+                            server.differentGeyserPort = 2;
                             if (!fs.existsSync("servers/" + id)) {
                               fs.mkdirSync("servers/" + id);
                             }
@@ -1614,6 +1672,7 @@ router.post("/:id/claimSubdomain", async function (req, res) {
     fs.existsSync(`servers/${req.params.id}`)
   ) {
     if (server.subdomain !== undefined) {
+      if (server.subdomain === subdomain) return res.status(200).json({ msg: "Done" });
       return res.status(400).json({ msg: "Server already has a subdomain." });
     }
     // Both values get embedded in a Cloudflare DNS record (name + target),
@@ -1647,23 +1706,39 @@ router.post("/:id/claimSubdomain", async function (req, res) {
       },
     });
 
+    let firstRecordId, secondRecordId;
     try {
-      await security.curlPostJSON(recordUrl, cfHeaders, makeRecord("tcp"));
-      const res2 = await security.curlPostJSON(recordUrl, cfHeaders, makeRecord("udp"));
-      if (res2 && res2.success == false) {
-        if (res2.errors && res2.errors[0] && res2.errors[0].code == 81058) {
-          res.status(400).json({ msg: "Subdomain already taken." });
-        } else {
-          res.status(500).json({ msg: "Error claiming subdomain. (2)" });
-        }
-      } else {
-        server.subdomain = subdomain;
-        writeJSON(`servers/${req.params.id}/server.json`, server);
-        res.status(200).json({ msg: "Done" });
+      const res1 = await security.curlPostJSON(recordUrl, cfHeaders, makeRecord("tcp"));
+      if (!res1 || res1.success !== true || !res1.result?.id) {
+        return res.status(res1?.errors?.[0]?.code === 81058 ? 400 : 500).json({ msg: res1?.errors?.[0]?.code === 81058 ? "Subdomain already taken." : "Error claiming subdomain." });
       }
+      firstRecordId = res1.result.id;
+      const res2 = await security.curlPostJSON(recordUrl, cfHeaders, makeRecord("udp"));
+      if (!res2 || res2.success !== true || !res2.result?.id) throw new Error("Second DNS record could not be created.");
+      secondRecordId = res2.result.id;
+      // DNS calls are asynchronous; preserve changes made while they ran.
+      if (!utils.hasAccess(token, readJSON("accounts/" + email + ".json"), req.params.id)) throw new Error("Access changed.");
+      server = readJSON(`servers/${req.params.id}/server.json`);
+      if (server.subdomain !== undefined) throw new Error("Subdomain changed.");
+      server.subdomain = subdomain;
+      delete server.pendingSubdomain;
+      fs.writeFileSync(`servers/${req.params.id}/server.json`, JSON.stringify(server, null, 2));
+      try { f.reconcileBedrockSubdomain(req.params.id); }
+      catch (err) { console.error(`Bedrock DNS reconciliation could not start for server ${req.params.id}: ${err.message}`); }
+      return res.status(200).json({ msg: "Done" });
     } catch (err) {
-      console.log(err);
-      res.status(500).json({ msg: "Error claiming subdomain. (1)" });
+      let cleanupFailed = false;
+      for (const recordId of [secondRecordId, firstRecordId]) {
+        if (!recordId) continue;
+        if (!/^[a-f0-9]+$/i.test(recordId)) { cleanupFailed = true; continue; }
+        try {
+          const undo = await security.curlDeleteJSON(`${recordUrl}/${recordId}`, cfHeaders);
+          if (!undo || undo.success !== true) cleanupFailed = true;
+        } catch (_) { cleanupFailed = true; }
+      }
+      return res.status(500).json({ msg: cleanupFailed
+        ? "Subdomain claim failed and cleanup failed. Contact support before retrying."
+        : "Error claiming subdomain. Please try again." });
     }
   } else {
     res.status(401).json({ msg: "Invalid credentials." });
@@ -1696,7 +1771,7 @@ router.post("/:id/deleteSubdomain", async function (req, res) {
         "X-Auth-Email": config.cloudflareEmail,
         "X-Auth-Key": config.cloudflareKey,
       });
-      if (res2 && res2.success == false) {
+      if (!res2 || res2.success !== true) {
         res.status(500).json({ msg: "Error deleting subdomain. (2)" });
       } else {
         server.subdomain = undefined;

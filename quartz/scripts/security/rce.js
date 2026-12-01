@@ -73,6 +73,12 @@ async function curlPostJSON(url, headers = {}, jsonBody, options = {}) {
   return stdout ? JSON.parse(stdout) : null;
 }
 
+async function curlPatchJSON(url, headers = {}, jsonBody, options = {}) {
+  const args = ["-sS", "-X", "PATCH", url, ...headerArgs(headers), "-H", "Content-Type: application/json", "--data", JSON.stringify(jsonBody)];
+  const { stdout } = await curl(args, options);
+  return stdout ? JSON.parse(stdout) : null;
+}
+
 async function curlDeleteJSON(url, headers = {}, options = {}) {
   const { stdout } = await curl(
     ["-sS", "-X", "DELETE", url, ...headerArgs(headers)],
@@ -251,6 +257,7 @@ module.exports = {
   curl,
   curlGetJSON,
   curlPostJSON,
+  curlPatchJSON,
   curlDeleteJSON,
   curlDownloadFile,
   isAllowedURL,

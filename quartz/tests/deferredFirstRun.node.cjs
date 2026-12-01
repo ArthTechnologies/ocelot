@@ -47,7 +47,8 @@ test('creating a server saves the create-page choices and does not start it', as
     const app = express(); app.use(express.json()); app.use('/server', router);
     const server = http.createServer(app); await new Promise((r) => server.listen(0, '127.0.0.1', r));
     try {
-      const body = { name: 'My world', software: 'fabric', version: '1.21', addons: ['nullscape'], cmd: ['op me'],
+      // The name field is also the mandatory subdomain label; it must be a lowercase slug.
+      const body = { name: 'my-world', software: 'fabric', version: '1.21', addons: ['nullscape'], cmd: ['op me'],
         modpackURL: 'https://example.invalid/pack.zip', modpackID: '123', modpackVersionID: '456' };
       const check = await require('../scripts/serverCreationSurvey').survey({
         id:'7', accountName:'noemail', config:{mode:'solo',maxServers:'8'}, stripe:{}, inputs:body
@@ -59,7 +60,7 @@ test('creating a server saves the create-page choices and does not start it', as
       assert.equal(res.status, 202);
       assert.deepEqual(runs, [], 'creating must not call run()');
       const saved = JSON.parse(fs.readFileSync('servers/7/server.json', 'utf8'));
-      assert.equal(saved.name, 'My world');
+      assert.equal(saved.name, 'my-world');
       assert.deepEqual(saved.pendingFirstRun, { software: 'fabric', version: '1.21', addons: ['nullscape'], cmd: ['op me'],
         modpackURL: 'https://example.invalid/pack.zip', modpackID: '123', modpackVersionID: '456' });
     } finally { server.closeAllConnections(); await new Promise((r) => server.close(r)); }

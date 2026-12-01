@@ -50,6 +50,7 @@ const { randomBytes } = require("crypto");
 const { stat } = require("fs");
 const writeJSON = require("./utils.js").writeJSON;
 const geyserCompat = require("./geyserCompat.js").createGeyserCompat();
+const bedrockDns = require("./bedrockDns.js").create({ config, security, readServer: id => readJSON(`servers/${id}/server.json`), isCurrent: id => states[id] === "starting" || states[id] === "true" });
 const geyserPort = require("./geyserPort.js");
 let terminalOutput = [];
 let terminalInput = "";
@@ -510,6 +511,17 @@ function run(
   modpackVersionID
 ) {
   if (getState(id) !== "false") return;
+  // Check before touching processes or world files, including non-panel starts.
+  try {
+    const server = readJSON(`servers/${id}/server.json`);
+    if (server.pendingSubdomain && !server.subdomain) {
+      recordStartFailure(id, null, "Claim the required subdomain before starting this server.");
+      return;
+    }
+  } catch (error) {
+    recordStartFailure(id, null, "Could not read server settings.");
+    return;
+  }
   const runtimeToken = trackServerRun(id);
   latestLaunchTokens.set(String(id), runtimeToken);
   try {
@@ -530,6 +542,7 @@ function run(
     let server = readJSON("servers/" + id + "/server.json");
     gracefulOnlyStops.delete(String(id));
     geyserCompat.startBoot(id);
+    bedrockDns.start(id);
     states[id] = "starting";
     players[id] = [];
     terminalOutput[id] = "";
@@ -1458,6 +1471,7 @@ function run(
             const readinessText = readinessTail + data.toString();
             readinessTail = readinessText.slice(-5);
             geyserCompat.observe(id, server, data.toString());
+            bedrockDns.observe(id, data.toString());
             if (count >= 3) {
               terminalOutput[id] += "\n" + data.toString();
               if (terminalOutput[id].length > 100 * 1024 * 1024) {
@@ -1560,6 +1574,7 @@ function run(
         const readinessText = readinessTail + data.toString();
         readinessTail = readinessText.slice(-5);
         geyserCompat.observe(id, server, data.toString());
+        bedrockDns.observe(id, data.toString());
         if (count >= 3) {
           terminalOutput[id] += "\n" + data.toString();
           if (terminalOutput[id].length > 100 * 1024 * 1024) {
@@ -3635,6 +3650,7 @@ function restoreAfterRefresh(saved, since) {
 
 module.exports = {
   getLastStartFailure,
+  reconcileBedrockSubdomain: bedrockDns.subdomainClaimed,
   resetWatchdogFailures,
   allocatedRamGB,
   snapshotForRefresh,

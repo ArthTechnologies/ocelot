@@ -9,6 +9,10 @@ function decide(stage, c) {
       return c.token === c.account.token || c.mode === 'solo'
         ? { outcome: 'continue' }
         : { outcome: 'blocked', status: 401, body: { success: false, msg: 'Invalid credentials.' } };
+    case 'subdomain':
+      return typeof c.name === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(c.name)
+        ? { outcome: 'continue' }
+        : { outcome: 'blocked', status: 400, body: { success: false, msg: 'Enter a valid subdomain.' } };
     case 'slot':
       return !c.exists ? { outcome: 'continue' }
         : { outcome: 'blocked', status: 401, body: { success: false, msg: `There's already a server using (ID: ${c.id}). Contact support if you think this is a mistake.` } };

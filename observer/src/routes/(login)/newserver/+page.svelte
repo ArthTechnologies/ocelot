@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { apiurl, createServer, getServers } from "$lib/scripts/req";
+  import { apiurl, createServer, getServers, getServerNode } from "$lib/scripts/req";
   import { t, locale, locales } from "$lib/scripts/i18n";
   import Helper from "$lib/components/ui/Helper.svelte";
   import { goto } from "$app/navigation";
@@ -17,7 +17,9 @@
 
   let version = "1.19.4";
   export let software = $t("software.paper");
-  let name = "";
+  let requestedSubdomain = "";
+  let creating = false;
+  let createdServerId = null;
   let visible = false;
   let gamemode: string;
   let admin = "";
@@ -234,6 +236,13 @@
   }
 
   onMount(() => {
+    try {
+      const pending = JSON.parse(localStorage.getItem("pendingSubdomainCreation") || "null");
+      if (pending && pending.account === localStorage.getItem("accountEmail") && Number.isSafeInteger(pending.id) && pending.id >= 0) {
+        createdServerId = pending.id;
+        requestedSubdomain = pending.subdomain || "";
+      }
+    } catch (_) { /* Ignore invalid local recovery data. */ }
     syncSoftwareDropdownTo(quickSoftware);
   });
 
@@ -397,6 +406,12 @@
   }
 
   function send() {
+    if (creating) return;
+    const chosenSubdomain = requestedSubdomain.trim().toLowerCase();
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(chosenSubdomain)) {
+      alert("Enter a subdomain using letters, numbers and hyphens.");
+      return;
+    }
     let addons = [];
     let cmd = [];
     let sSoftware = software.toLowerCase().split(" - ")[0];
@@ -421,14 +436,18 @@
 
     console.log("cmd = " + cmd);
 
-    console.log(browser && name != "");
-    if (browser && name != "") {
+    if (browser) {
       let modpackURL = localStorage.getItem("modpackURL");
       let modpackID = localStorage.getItem("modpackID");
       let versionID = localStorage.getItem("modpackVersionID");
-      createServer(
+      creating = true;
+      if (createdServerId === null) {
+        // Save before sending: an interrupted response must not trigger a second creation.
+        localStorage.setItem("pendingSubdomainCreation", JSON.stringify({id: Number(id), subdomain: chosenSubdomain, account: localStorage.getItem("accountEmail")}));
+      }
+      (createdServerId !== null ? Promise.resolve(true) : createServer(
         id,
-        name,
+        chosenSubdomain,
         sSoftware,
         sVersion,
         addons,
@@ -436,12 +455,31 @@
         modpackURL,
         modpackID,
         versionID
-      ).then((res) => {
+      )).then(async (res) => {
         localStorage.setItem("modpackURL", "");
         localStorage.setItem("modpackID", "");
         localStorage.setItem("modpackVersionID", "");
         localStorage.setItem("serverSoftware", sSoftware);
         if (res == true) {
+          if (createdServerId === null) createdServerId = id;
+          if (chosenSubdomain) {
+            try {
+              const nodeUrl = getServerNode(createdServerId) || apiurl;
+              const baseUrl = new URL(nodeUrl).hostname.split(".")[0];
+              const query = new URLSearchParams({ subdomain: chosenSubdomain, baseUrl });
+              const response = await fetch(`${nodeUrl}server/${createdServerId}/claimSubdomain?${query}`, {
+                method: "POST",
+                headers: { username: localStorage.getItem("accountEmail") || "", token: localStorage.getItem("token") || "" },
+              });
+              const result = await response.json();
+              if (!response.ok || result.msg !== "Done") throw new Error(result.msg || "Could not claim subdomain.");
+            } catch (error) {
+              alert(`Your server was created, but its subdomain could not be claimed: ${error.message}. Choose another subdomain or try again here.`);
+              creating = false;
+              return;
+            }
+          }
+          localStorage.removeItem("pendingSubdomainCreation");
           console.log("redricting to homepage...");
           // dispatch "redrict" (tells the navbar to refresh its server list
           // and update the highlighted icon) only after the navigation has
@@ -451,13 +489,15 @@
           // path. That made Nav think the user wasn't viewing the server
           // they just created, so it force-navigated back to /newserver -
           // and the location.reload() below then reloaded THAT wrong page.
-          goto("/server/"+(10000 + id)).then(() => {
+          goto("/server/"+(10000 + createdServerId)).then(() => {
             window.dispatchEvent(new Event("redrict"));
           });
           setTimeout(() => {
       location.reload();
     }, 300);
         } else {
+          localStorage.removeItem("pendingSubdomainCreation");
+          creating = false;
           const resMsg = typeof res === "string" ? res : "";
           if (resMsg.includes("Maximum servers"))
             alert($t("alert.maximumServersReached"));
@@ -467,7 +507,7 @@
             alert($t("alert.subscribe"));
           else alert(resMsg);
         }
-      });
+      }).catch(() => { createdServerId = Number(id); creating = false; alert("The creation result is unknown. Retry the subdomain claim here; if the server was not created, contact support."); });
     } else if (browser) {
       alert($t("alert.enterName"));
     }
@@ -633,14 +673,14 @@
     <div id="serverForm">
       <form>
         <div class="flex flex-col w-[22rem] xl:w-[30rem]">
-          <label class="label" for="1">{$t("newserver.l.name")}</label>
-          <input
-            bind:value={name}
-            id="nameInput"
-            class="input-bordered input "
-            type="text"
-            placeholder="{$t('general.ex')} My Minecraft Server"
-          />
+          {#if createdServerId !== null}
+            <p class="alert mb-4" role="status">A server creation is pending. Enter a subdomain and press Create Server to retry its claim. This will not create another server.</p>
+          {/if}
+          <label class="label" for="subdomainInput">Subdomain</label>
+          <label class="input input-bordered flex items-center gap-2">
+            <input id="subdomainInput" class="grow" type="text" bind:value={requestedSubdomain} maxlength="63" placeholder="Choose subdomain" required />
+            <span class="text-xs text-gray-500">.arthmc.xyz</span>
+          </label>
 
           <!-- svelte-ignore a11y-label-has-associated-control -->
           <label class="label" for="softwareDropdown"

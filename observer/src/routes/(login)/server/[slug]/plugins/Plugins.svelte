@@ -11,6 +11,46 @@
   import { ChevronUp, Clock, Trash2 } from "lucide-svelte";
     import ManagePlugin from "$lib/components/ui/ManagePlugin.svelte";
     import AddPlugin from "./AddPlugin.svelte";
+  let portInfo = null;
+  let portError = "";
+  let migrationMessage = "";
+  let migrating = false;
+  function portUse(port) {
+    const uses = [];
+    for (const [name, key, configKeys] of [
+      ["Geyser", "geyser", ["geyserSpigot", "geyserVelocity"]],
+      ["Simple Voice Chat", "voice", ["voice"]],
+      ["Dynmap", "dynmap", ["dynmap"]], ["BlueMap", "bluemap", ["bluemap"]],
+    ]) {
+      if (portInfo.installed[key] === "detected" && configKeys.some(k => portInfo.configured[k]?.status === "configured" && portInfo.configured[k].port === port)) uses.push(name);
+    }
+    return uses.length ? `Used by ${uses.join(", ")}` : "Availability unknown";
+  }
+  async function migrateBedrock() {
+    if (!confirm("Move Bedrock to the second port? Restart the server to apply it. Bedrock players must use the new port; the Java address stays the same.")) return;
+    migrating = true;
+    const id = localStorage.getItem("serverID");
+    const base = usingOcelot ? getServerNode(Number(id)) : apiurl;
+    try {
+      const response = await fetch(`${base}server/${id}/migrate-bedrock-port`, { method:"POST", headers:{token:localStorage.getItem("token"),username:localStorage.getItem("accountEmail")} });
+      const result = await response.json();
+      migrationMessage = result.msg;
+      if (response.ok) await loadPorts();
+    } catch (_) { migrationMessage = "Could not save the change. Please try again."; }
+    migrating = false;
+  }
+  async function loadPorts() {
+    const id = localStorage.getItem("serverID");
+    const base = usingOcelot ? getServerNode(Number(id)) : apiurl;
+    try {
+      const response = await fetch(`${base}server/${id}/port-usage`, { headers: {
+        token: localStorage.getItem("token"), username: localStorage.getItem("accountEmail")
+      }});
+      if (!response.ok) throw new Error("Port information is unavailable.");
+      portInfo = await response.json();
+    } catch (_) { portError = "Port information is unavailable."; }
+  }
+  if (browser) loadPorts();
   let promise;
   let res = { mods: [] };
   let query = "";
@@ -79,6 +119,27 @@
   <div
     class="bg-base-300 rounded-xl px-4 py-3 shadow-xl neutralGradietStroke w-full space-y-2 min-h-[30rem] flex flex-col"
   >
+
+<div class="rounded-lg bg-base-200 p-3 text-sm space-y-1">
+  <p class="font-semibold">Additional ports</p>
+  {#if portInfo}
+    <p>Extra port 1: {portInfo.expectedLaunch.voiceUdp} (TCP and UDP) — {portUse(portInfo.expectedLaunch.voiceUdp)}.</p>
+    <p>Extra port 2: {portInfo.expectedLaunch.mapTcp} (TCP and UDP) — {portUse(portInfo.expectedLaunch.mapTcp)}.</p>
+    {#each [["Geyser", "geyser", "geyserSpigot", "geyserVelocity"], ["Simple Voice Chat", "voice", "voice"], ["Dynmap", "dynmap", "dynmap"], ["BlueMap", "bluemap", "bluemap"]] as item}
+      {#if portInfo.installed[item[1]] !== "not_detected"}
+        <p>{item[0]}: {portInfo.installed[item[1]] === "unknown" ? "installation unknown" :
+          (portInfo.configured[item[2]]?.status === "configured" ? `configured port ${portInfo.configured[item[2]].port}` :
+          (item[3] && portInfo.configured[item[3]]?.status === "configured" ? `configured port ${portInfo.configured[item[3]].port}` : "port unknown"))}</p>
+      {/if}
+    {/each}
+    {#if portInfo.installed.geyser === "detected" && (portInfo.configured.geyserSpigot?.port === Number(localStorage.getItem("serverID")) + 10000 || portInfo.configured.geyserVelocity?.port === Number(localStorage.getItem("serverID")) + 10000)}
+      <p>Move Bedrock to port {portInfo.expectedLaunch.mapTcp}. Restart the server after saving. Bedrock players must use the new port.</p>
+      <button class="btn btn-sm btn-primary" disabled={migrating} on:click={migrateBedrock}>Move Bedrock to extra port 2</button>
+    {/if}
+    {#if migrationMessage}<p role="status">{migrationMessage}</p>{/if}
+    <p class="text-base-content/70">{portInfo.note} A port shown here is not confirmed free.</p>
+  {:else if portError}<p>{portError}</p>{:else}<p>Checking ports…</p>{/if}
+</div>
 
 <div class="flex justify-between items-center">
     <p class="font-ubuntu text-gray-200 text-lg ml-1">Installed Plugins</p>

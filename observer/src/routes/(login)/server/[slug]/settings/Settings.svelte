@@ -27,6 +27,7 @@
   let software: string;
   let name: string;
   let subdomain: string;
+  let pendingSubdomain = "";
   let address = "arthmc.xyz";
   let allowedAccounts: string[] = [];
   let userNode: string;
@@ -76,6 +77,7 @@
         javaVersion = data.javaVersion;
         startupFlags = data.startupFlags || "";
         autoUpdate = data.autoUpdate === true;
+        pendingSubdomain = data.pendingSubdomain || "";
 
         if (document.getElementById("fSecret") != null) {
        
@@ -140,7 +142,9 @@
     try {let baseUrl = userNode.split("://")[1].split("/")[0].split(".")[0];
     console.log("claiming subdomain" + baseUrl);
     const subdomain2 = document.getElementById("subdomainInput").value;
-    fetch(apiurl + "server/" + id + "/claimSubdomain?subdomain=" + subdomain2+"&baseUrl="+baseUrl, {
+    const node = usingOcelot ? getServerNode(Number(id)) : apiurl;
+    const query = new URLSearchParams({subdomain: subdomain2, baseUrl});
+    fetch(node + "server/" + id + "/claimSubdomain?" + query, {
       method: "POST",
       headers: {
         username: localStorage.getItem("accountEmail"),
@@ -507,9 +511,10 @@
             </button>
           </div>
         {:else}
+          {#if pendingSubdomain}<p role="status">Claim a subdomain before starting this server.</p>{/if}
           <div class="flex gap-3 items-center">
             <label class="input input-bordered flex items-center gap-2 flex-1">
-              <input type="text" class="grow" id="subdomainInput" placeholder="Choose subdomain" />
+              <input type="text" class="grow" id="subdomainInput" placeholder="Choose subdomain" value={pendingSubdomain} />
               <span class="text-xs text-gray-500">.{address}</span>
             </label>
             <button class="btn btn-sm btn-primary" on:click={claimSubdomain}>

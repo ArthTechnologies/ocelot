@@ -17,7 +17,8 @@ function fixture(run) {
       put('accounts/email:a.json', account); put('logs/subscriptions.json', []);
       const config = { mode:'provider', maxServers:'100' };
       const stripe = { customers:{ list(_q, cb) { cb(null, {data:[]}); } }, subscriptions:{ list(_q, cb) { cb(null, {data:[]}); } } };
-      const input = {id:'7',accountName:'email:a',config,stripe,inputs:{name:'World',software:'paper',version:'1.21'}};
+      // The name field doubles as the mandatory subdomain label; it must be lowercase slug-shaped.
+      const input = {id:'7',accountName:'email:a',config,stripe,inputs:{name:'world',software:'paper',version:'1.21'}};
       await run({put,account,config,stripe,input});
     } finally { process.chdir(old); fs.rmSync(tmp,{recursive:true,force:true}); }
   };
@@ -67,7 +68,10 @@ test('Stripe entitlement, no entitlement and API errors match the first-customer
   assert.equal((await survey(input)).creation.outcome,'unknown');
 }));
 test('missing parameters, literal undefined, trash and unreadable evidence are reported honestly', fixture(async ({input,put}) => {
-  input.inputs={}; assert.deepEqual((await survey(input)).creation.missingInputs,['software','version','name']);
+  // A missing name is a missing subdomain label first; the route never reaches the inputs check.
+  input.inputs={}; assert.equal((await survey(input)).creation.outcome,'unknown');
+  input.inputs=undefined; assert.equal((await survey(input)).creation.outcome,'unknown');
+  input.inputs={name:'world'}; assert.deepEqual((await survey(input)).creation.missingInputs,['software','version']);
   input.inputs={name:'undefined',software:'paper',version:'1'}; assert.equal((await survey(input)).creation.outcome,'not_created');
   fs.mkdirSync('trashbin/7-email:a'); assert.equal((await survey(input)).info.code,100);
   fs.writeFileSync('logs/subscriptions.json','bad json'); const partial = await survey(input);

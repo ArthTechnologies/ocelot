@@ -102,6 +102,17 @@ async function survey({ id, accountName, config, stripe, inputs }) {
   }
   const authDecision = decide('auth', { token: account.token, account, mode: config.mode });
   if (authDecision.outcome !== 'continue') { result.creation = creationResult(authDecision); return result; }
+  // The route checks the subdomain label before the slot/ownership branches; mirror that order.
+  if (!inputs || inputs.name === undefined) {
+    const knownSlot = decide('slot', { id, exists: !!server });
+    if (knownSlot.outcome !== 'continue') { result.creation = creationResult(knownSlot); return result; }
+    const knownOwner = decide('ownership', { account, id });
+    if (knownOwner.outcome !== 'continue') { result.creation = creationResult(knownOwner); return result; }
+    result.creation = { outcome: 'unknown', message: 'A proposed subdomain is required to assess creation.', missingInputs: ['name'] };
+    return result;
+  }
+  const subdomainDecision = decide('subdomain', { name: inputs.name });
+  if (subdomainDecision.outcome !== 'continue') { result.creation = creationResult(subdomainDecision); return result; }
   const slotDecision = decide('slot', { id, exists: !!server });
   if (slotDecision.outcome !== 'continue') { result.creation = creationResult(slotDecision); return result; }
   const ownerDecision = decide('ownership', { account, id });
