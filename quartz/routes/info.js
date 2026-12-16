@@ -371,7 +371,12 @@ router.get(`/billing`, function (req, res) {
                 if (!err && subscriptions2 && subscriptions2.data) {
                   for (let i in subscriptions2.data) {
                     try {
-                      let plan = subscriptions2.data[i].items.data[0].plan;
+                      const item = subscriptions2.data[i].items.data[0];
+                      const plan = item.price || item.plan;
+                      if (!plan) throw new Error("Subscription item has no price");
+                      const amount = plan.unit_amount ?? plan.amount;
+                      const interval = plan.recurring?.interval ?? plan.interval;
+                      if (!Number.isFinite(amount) || !interval) throw new Error("Subscription price is incomplete");
                       let name = "basic";
                       if (config.plus == plan.product) name = "plus";
                       if (config.premium == plan.product) name = "premium";
@@ -379,8 +384,8 @@ router.get(`/billing`, function (req, res) {
                         id: subscriptions2.data[i].id,
                         name: name,
                         status: subscriptions2.data[i].status,
-                        price: plan.amount / 100,
-                        interval: plan.interval,
+                        price: amount / 100,
+                        interval: interval,
                         currency: plan.currency,
                         created: subscriptions2.data[i].created,
                         canceled_at: subscriptions2.data[i].canceled_at,
@@ -563,9 +568,17 @@ router.post(`/billing/changePlan`, async function (req, res) {
       return res.status(400).json({ msg: "Only active subscriptions can change plans." });
     }
 
-    const item = subscription.items.data[0];
-    // Quarterly prices bill every 3 months; keep the same interval on the new plan
-    const interval = item.plan.interval_count === 3 ? "quarterly" : "monthly";
+    const items = subscription.items;
+    if (!items || items.has_more || !Array.isArray(items.data) || items.data.length !== 1) {
+      return res.status(400).json({ msg: "Plan changes require a subscription with one billing item." });
+    }
+    const item = items.data[0];
+    const recurring = item.price?.recurring || item.plan;
+    if (!item.id || !item.price?.id || recurring?.interval !== "month" || ![1, 3].includes(recurring.interval_count)) {
+      return res.status(400).json({ msg: "This subscription's billing interval cannot be changed here." });
+    }
+    // Keep the existing monthly or quarterly interval when changing plans.
+    const interval = recurring.interval_count === 3 ? "quarterly" : "monthly";
     const newPriceId = planPrices[newPlan][interval];
 
     if (item.price.id === newPriceId) {

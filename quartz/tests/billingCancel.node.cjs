@@ -133,10 +133,24 @@ test('billing exposes flexible item renewal and scheduled portal cancellation', 
   const f = fixture();
   delete f.subscription.current_period_end;
   f.subscription.items.data[0].current_period_end = 1800000000;
+  delete f.subscription.items.data[0].plan;
+  f.subscription.items.data[0].price = { unit_amount: 599, currency: "usd", recurring: { interval: "month" } };
   f.subscription.cancel_at = 1800000000;
   f.subscription.cancel_at_period_end = false;
   const response = await f.request('GET /billing');
   assert.equal(response.code, 200);
   assert.equal(response.data.subscriptions[0].current_period_end, 1800000000);
   assert.equal(response.data.subscriptions[0].cancel_at, 1800000000);
+});
+
+test('plan change handles a flexible quarterly item and rejects multiple items', async () => {
+  const f = fixture();
+  f.subscription.items = { data: [{ id: 'si_1', price: { id: 'price_old', recurring: { interval: 'month', interval_count: 3 } } }] };
+  let response = await f.request('POST /billing/changePlan', { subscriptionId: 'sub_owned', newPlan: 'plus' });
+  assert.equal(response.code, 200);
+  assert.equal(f.updates[0].items[0].price, 'price_1RqfVEJYPXquzaSzUvlz5wcL');
+  f.subscription.items = { data: [{ id: 'si_1' }, { id: 'si_2' }] };
+  response = await f.request('POST /billing/changePlan', { subscriptionId: 'sub_owned', newPlan: 'premium' });
+  assert.equal(response.code, 400);
+  assert.equal(f.updates.length, 1);
 });
