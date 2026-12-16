@@ -3,6 +3,7 @@
 // with its own subscriptions. Looking at one customer (the first match, or the
 // id cached on the account) shows only a slice of what they've paid for.
 
+const { subscriptionPeriodEnd } = require("./subscriptionPeriod.js");
 const MAX_PAGES = 10; // 100 per page; a safety bound, reported when hit
 
 async function listAll(fetchPage) {
@@ -24,7 +25,7 @@ function shapeSubscription(sub, customerId) {
     status: sub.status,
     created: sub.created,
     currentPeriodStart: sub.current_period_start,
-    currentPeriodEnd: sub.current_period_end,
+    currentPeriodEnd: subscriptionPeriodEnd(sub),
     cancelAtPeriodEnd: sub.cancel_at_period_end,
     cancelAt: sub.cancel_at,
     canceledAt: sub.canceled_at,

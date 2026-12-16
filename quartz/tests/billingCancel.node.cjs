@@ -42,6 +42,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
       getConfig: () => ({ mode: 'provider' }),
       readJSON: () => ({ email: 'owner@example.com', token: 'valid', servers: [] }),
     },
+    '../scripts/subscriptionPeriod.js': require('../scripts/subscriptionPeriod.js'),
     '../scripts/billingFailure.js': require('../scripts/billingFailure.js'),
     '../scripts/mc.js': { getServersOnThreads: () => [] },
     '../scripts/files.js': {}, '../scripts/security/rce.js': {},
@@ -126,4 +127,16 @@ test('billing reports failed or incomplete customer subscription lookups',async(
  const f=fixture(); f.stripe.customers.list=(_,cb)=>cb(null,{data:[{id:'first'},{id:'second'}]});
  f.stripe.subscriptions.list=(x,cb)=>x.customer==='second'?cb(Error('offline')):cb(null,{data:[f.subscription]});
  const r=await f.request('GET /billing');assert.equal(r.code,502);
+});
+
+test('billing exposes flexible item renewal and scheduled portal cancellation', async () => {
+  const f = fixture();
+  delete f.subscription.current_period_end;
+  f.subscription.items.data[0].current_period_end = 1800000000;
+  f.subscription.cancel_at = 1800000000;
+  f.subscription.cancel_at_period_end = false;
+  const response = await f.request('GET /billing');
+  assert.equal(response.code, 200);
+  assert.equal(response.data.subscriptions[0].current_period_end, 1800000000);
+  assert.equal(response.data.subscriptions[0].cancel_at, 1800000000);
 });

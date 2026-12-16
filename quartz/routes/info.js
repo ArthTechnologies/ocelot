@@ -1,3 +1,4 @@
+const { subscriptionPeriodEnd } = require("../scripts/subscriptionPeriod.js");
 const express = require("express");
 const router = express.Router();
 const fs = require("fs");
@@ -384,7 +385,8 @@ router.get(`/billing`, function (req, res) {
                         created: subscriptions2.data[i].created,
                         canceled_at: subscriptions2.data[i].canceled_at,
                         cancel_at_period_end: subscriptions2.data[i].cancel_at_period_end,
-                        current_period_end: subscriptions2.data[i].current_period_end,
+                        current_period_end: subscriptionPeriodEnd(subscriptions2.data[i]),
+                        cancel_at: subscriptions2.data[i].cancel_at,
                         ended_at: subscriptions2.data[i].ended_at,
                         trial_end: subscriptions2.data[i].trial_end,
                       });
@@ -612,7 +614,8 @@ router.post(`/billing/cancel`, async function (req, res) {
     res.status(200).json({
       status: updated.status,
       cancel_at_period_end: updated.cancel_at_period_end,
-      current_period_end: updated.current_period_end,
+      current_period_end: subscriptionPeriodEnd(updated),
+      cancel_at: updated.cancel_at,
     });
   } catch (err) {
     console.log("Error canceling subscription:", err);
