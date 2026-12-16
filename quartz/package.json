@@ -40,6 +40,7 @@
     "socket.io": "^4.5.2",
     "ssh2": "^1.17.0",
     "stripe": "^11.4.0",
+    "stripe-modern": "npm:stripe@23.3.0",
     "uuid": "^9.0.0",
     "whatwg-fetch": "^3.6.2",
     "yauzl": "^2.10.0"

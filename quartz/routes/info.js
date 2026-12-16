@@ -12,6 +12,9 @@ const writeJSON = require("../scripts/utils.js").writeJSON;
 const mode = config.mode;
 const stripeKey = config.stripeKey;
 const stripe = require("stripe")(stripeKey);
+// Use the modern API for subscription mutations without changing the API
+// responses consumed by the older provisioning and checkout flows.
+const subscriptionStripe = require("stripe-modern")(stripeKey, { apiVersion: "2025-06-30.basil" });
 const security = require("../scripts/security/rce.js");
 const commands = require("../scripts/commands.js");
 const { freeSlotCoveredServers } = require("../scripts/freeSlots.js");
@@ -499,7 +502,7 @@ const planPrices = {
 // Retrieves the subscription and confirms it belongs to this account's
 // Stripe customer, so users can't act on other people's subscriptions.
 async function findOwnedSubscription(account, subscriptionId) {
-  const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  const subscription = await subscriptionStripe.subscriptions.retrieve(subscriptionId);
   const customer = await stripe.customers.retrieve(subscription.customer);
   if (customer.deleted || customer.email !== account.email) return null;
   return subscription;
@@ -585,7 +588,7 @@ router.post(`/billing/changePlan`, async function (req, res) {
       return res.status(400).json({ msg: "Subscription is already on that plan." });
     }
 
-    const updated = await stripe.subscriptions.update(subscriptionId, {
+    const updated = await subscriptionStripe.subscriptions.update(subscriptionId, {
       items: [{ id: item.id, price: newPriceId }],
       proration_behavior: "create_prorations",
     });
@@ -620,7 +623,7 @@ router.post(`/billing/cancel`, async function (req, res) {
       return res.status(400).json({ msg: "Subscription is already canceled." });
     }
 
-    const updated = await stripe.subscriptions.update(subscriptionId, {
+    const updated = await subscriptionStripe.subscriptions.update(subscriptionId, {
       cancel_at_period_end: true,
       ...(typeof reason === "string" ? { cancellation_details: { comment: reason } } : {}),
     });

@@ -38,6 +38,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
   };
   const mocks = {
     express: { Router: () => router }, fs: {}, stripe: () => stripe,
+    'stripe-modern': (_key, options) => { assert.equal(options.apiVersion, '2025-06-30.basil'); return stripe; },
     '../scripts/utils.js': {
       getConfig: () => ({ mode: 'provider' }),
       readJSON: () => ({ email: 'owner@example.com', token: 'valid', servers: [] }),
