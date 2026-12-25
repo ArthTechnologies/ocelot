@@ -43,7 +43,8 @@ function decide(stage, c) {
         if (!subscription || (subscription.status !== 'active' && subscription.status !== 'trialing')) continue;
         if (c.beforePlan) c.beforePlan();
         if (c.logPlan) c.logPlan(subscription.plan);
-        planId = subscription.plan?.product || '';
+        const product = subscription.plan?.product || subscription.items?.data?.[0]?.price?.product;
+        planId = typeof product === 'string' ? product : product?.id || '';
         subs++;
       }
       let free = 0;

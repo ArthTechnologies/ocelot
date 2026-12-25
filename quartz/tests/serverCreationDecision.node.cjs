@@ -84,6 +84,15 @@ test('creation and claim capacity count only active and trialing subscriptions',
     assert.equal(result.outcome,'continue',status);assert.equal(result.subs,1,status);
   }
 });
+
+test('server creation reads the product from a flexible subscription item', () => {
+  const result = decide('subscriptions', {
+    account: { freeServers: 0 }, full: 0,
+    subscriptions: { data: [{ status: 'active', items: { data: [{ price: { product: 'prod_flexible' } }] } }] },
+  });
+  assert.equal(result.outcome, 'continue');
+  assert.equal(result.planId, 'prod_flexible');
+});
 test('creation chooses plan from eligible subscription and retains free slot coverage',()=>{
   const data=[{status:'active',plan:{product:'paid'}},{status:'incomplete',plan:{product:'unpaid'}}];
   let result=decide('subscriptions',{account:{freeServers:0},full:0,subscriptions:{data}});
