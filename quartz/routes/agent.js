@@ -13,6 +13,7 @@ const files = require("../scripts/files.js");
 const ftp = require("../scripts/ftp.js");
 const bootCheck = require("../scripts/bootCheck.js");
 const accountLinking = require("../scripts/accountLinking.js");
+const customerLog = require("../scripts/customerLog.js");
 const pathTraversal = require("../scripts/security/pathtraversal.js");
 const security = require("../scripts/security/rce.js");
 const stripeScripts = require("../scripts/stripe.js");
@@ -479,6 +480,65 @@ router.get("/account/linked", (req, res) => {
     email: targetEmail,
     accounts: linked.map((a) => toSafeAccount(a.file, a.data)),
   });
+});
+
+// GET /agent/account/logs?email=|accountId=|account=&linked=&event=&outcome=&since=&limit=&offset=
+// UI: "Account > Get Customer Logs" - the per-account customer event log:
+// attempts and outcomes (including failures) of server creation, server
+// deletion/trashing and subscription changes, newest first. Source:
+// logs/customerlogs/<accountId>.json written by scripts/customerLog.js.
+// Secrets are redacted at write time. By default every account sharing the
+// billing email is included (linked=false for just the one). An exact
+// acc_... accountId whose account file was deleted still returns its log.
+router.get("/account/logs", (req, res) => {
+  const str = (v) => (typeof v === "string" && v ? v : undefined);
+  const email = str(req.query.email);
+  const accountId = str(req.query.accountId);
+  const account = str(req.query.account);
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
+  }
+  const opts = {
+    event: str(req.query.event),
+    outcome: str(req.query.outcome),
+    since: str(req.query.since),
+    limit: str(req.query.limit),
+    offset: str(req.query.offset),
+  };
+  const includeLinked = str(req.query.linked) !== "false";
+
+  const found = findAccount({ email, accountId, account });
+  if (!found) {
+    // The account file may be gone (account deleted) while its log persists.
+    if (accountId && customerLog.isValidAccountId(accountId) && !accountId.includes(":")) {
+      const result = customerLog.read(accountId, opts);
+      if (result.total > 0) {
+        return res.json({ email: null, accounts: [{ account: null, accountFileMissing: true, ...result }] });
+      }
+    }
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
+
+  const stem = found.file.replace(/\.json$/, "");
+  let files = [found.file];
+  if (includeLinked) {
+    files = accountLinking.getLinkedAccountFiles(stem, found.data);
+  }
+  const accounts = [];
+  const seen = new Set();
+  for (const file of files) {
+    const data = file === found.file ? found.data : readJSON(`accounts/${file}`);
+    const id = data && data.accountId;
+    const entry = { account: file.replace(/\.json$/, ""), accountId: id || null };
+    if (!id) {
+      accounts.push({ ...entry, total: 0, returned: 0, entries: [], note: "account has no accountId, so no log is kept" });
+      continue;
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    accounts.push({ ...entry, ...customerLog.read(id, opts) });
+  }
+  res.json({ email: found.data.email || null, linked: includeLinked, accounts });
 });
 
 // GET /agent/account/resetState?email=...|accountId=...

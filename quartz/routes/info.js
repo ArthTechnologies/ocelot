@@ -19,6 +19,7 @@ const subscriptionStripe = require("stripe-modern")(stripeKey, { apiVersion: "20
 // Pause and resume need a newer API version than the basil client above.
 const pauseStripe = require("stripe-modern")(stripeKey, { apiVersion: subscriptionPause.PAUSE_API_VERSION });
 const security = require("../scripts/security/rce.js");
+const customerLog = require("../scripts/customerLog.js");
 const commands = require("../scripts/commands.js");
 const { freeSlotCoveredServers } = require("../scripts/freeSlots.js");
 
@@ -572,6 +573,11 @@ router.post(`/billing/changePlan`, async function (req, res) {
   }
 
   const { subscriptionId, newPlan } = req.body || {};
+  // Customer event log (after authentication). Settled from the response.
+  const log = customerLog.begin(account.accountId, "subscription.changePlan", {
+    subscriptionId: typeof subscriptionId === "string" ? subscriptionId : null,
+    newPlan: typeof newPlan === "string" ? newPlan : null,
+  }).trackResponse(res);
   if (!subscriptionId || !planPrices[newPlan]) {
     return res.status(400).json({ msg: "subscriptionId and a valid newPlan (basic/plus/premium) required" });
   }
@@ -597,6 +603,7 @@ router.post(`/billing/changePlan`, async function (req, res) {
     // Keep the existing monthly or quarterly interval when changing plans.
     const interval = recurring.interval_count === 3 ? "quarterly" : "monthly";
     const newPriceId = planPrices[newPlan][interval];
+    log.note({ interval, fromPriceId: item.price.id, toPriceId: newPriceId, subscriptionStatus: subscription.status });
 
     if (item.price.id === newPriceId) {
       return res.status(400).json({ msg: "Subscription is already on that plan." });
@@ -607,8 +614,10 @@ router.post(`/billing/changePlan`, async function (req, res) {
       proration_behavior: "create_prorations",
     });
 
+    log.note({ resultingStatus: updated.status });
     res.status(200).json({ success: true, status: updated.status, plan: newPlan });
   } catch (err) {
+    log.error(err);
     console.log("Error changing plan:", err);
     res.status(500).json({ msg: "Failed to change plan" });
   }
@@ -624,6 +633,10 @@ router.post(`/billing/cancel`, async function (req, res) {
   }
 
   const { subscriptionId, reason } = req.body || {};
+  const log = customerLog.begin(account.accountId, "subscription.cancel", {
+    subscriptionId: typeof subscriptionId === "string" ? subscriptionId : null,
+    reasonProvided: typeof reason === "string" && reason.length > 0,
+  }).trackResponse(res);
   if (!subscriptionId) {
     return res.status(400).json({ msg: "subscriptionId required" });
   }
@@ -641,6 +654,7 @@ router.post(`/billing/cancel`, async function (req, res) {
       cancel_at_period_end: true,
       ...(typeof reason === "string" ? { cancellation_details: { comment: reason } } : {}),
     });
+    log.note({ resultingStatus: updated.status, cancelAtPeriodEnd: updated.cancel_at_period_end });
     res.status(200).json({
       status: updated.status,
       cancel_at_period_end: updated.cancel_at_period_end,
@@ -648,6 +662,7 @@ router.post(`/billing/cancel`, async function (req, res) {
       cancel_at: updated.cancel_at,
     });
   } catch (err) {
+    log.error(err);
     console.log("Error canceling subscription:", err);
     res.status(500).json({ msg: "Failed to cancel subscription" });
   }
@@ -688,6 +703,9 @@ router.post(`/billing/pause`, async function (req, res) {
   if (!account) return;
 
   const { subscriptionId } = req.body || {};
+  const log = customerLog.begin(account.accountId, "subscription.pause", {
+    subscriptionId: typeof subscriptionId === "string" ? subscriptionId : null,
+  }).trackResponse(res);
   if (typeof subscriptionId !== "string" || !subscriptionId) {
     return res.status(400).json({ msg: "subscriptionId required" });
   }
@@ -697,10 +715,12 @@ router.post(`/billing/pause`, async function (req, res) {
     if (!subscription) {
       return res.status(403).json({ msg: "Subscription does not belong to this account." });
     }
+    log.note({ subscriptionStatus: subscription.status });
     const blocked = subscriptionPause.pauseBlockReason(subscription);
     if (blocked) return res.status(400).json({ msg: blocked });
 
     const paused = await pauseStripe.subscriptions.pause(subscriptionId, {});
+    log.note({ resultingStatus: paused.status });
     if (paused.status !== "paused") {
       return res.status(502).json({ msg: "Stripe did not pause this subscription. Please try again or contact support." });
     }
@@ -710,6 +730,7 @@ router.post(`/billing/pause`, async function (req, res) {
       paused_at: paused.status_details?.paused?.transitioned_at || null,
     });
   } catch (err) {
+    log.error(err);
     console.log("Error pausing subscription:", err.message);
     res.status(500).json({ msg: "Failed to pause subscription" });
   }
@@ -723,6 +744,9 @@ router.post(`/billing/resume`, async function (req, res) {
   if (!account) return;
 
   const { subscriptionId } = req.body || {};
+  const log = customerLog.begin(account.accountId, "subscription.resume", {
+    subscriptionId: typeof subscriptionId === "string" ? subscriptionId : null,
+  }).trackResponse(res);
   if (typeof subscriptionId !== "string" || !subscriptionId) {
     return res.status(400).json({ msg: "subscriptionId required" });
   }
@@ -732,6 +756,7 @@ router.post(`/billing/resume`, async function (req, res) {
     if (!subscription) {
       return res.status(403).json({ msg: "Subscription does not belong to this account." });
     }
+    log.note({ subscriptionStatus: subscription.status });
     const blocked = subscriptionPause.resumeBlockReason(subscription);
     if (blocked) return res.status(400).json({ msg: blocked });
 
@@ -740,6 +765,7 @@ router.post(`/billing/resume`, async function (req, res) {
       proration_behavior: "create_prorations",
       payment_behavior: "resume_on_payment_success",
     });
+    log.note({ resultingStatus: resumed.status });
     if (resumed.status !== "active") {
       // Stripe answers 200 while the resumption invoice is still unpaid.
       return res.status(402).json({
@@ -750,6 +776,7 @@ router.post(`/billing/resume`, async function (req, res) {
     await syncBilling(account);
     res.status(200).json({ status: resumed.status });
   } catch (err) {
+    log.error(err);
     console.log("Error resuming subscription:", err.message);
     res.status(500).json({ msg: "Failed to resume subscription" });
   }

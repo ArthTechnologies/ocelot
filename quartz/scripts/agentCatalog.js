@@ -143,6 +143,27 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { ...ACCOUNT_SELECTOR } },
   },
   {
+    id: "account-customer-logs",
+    name: "get_customer_logs",
+    title: "Account > Get Customer Logs",
+    description:
+      "Read-only customer event log for an account: recorded attempts and outcomes (including failures, with HTTP status, message and error summary) of server creation, server deletion or trashing, and subscription changes (plan change, cancel, pause, resume), newest first. Use it to investigate what happened in the past. Only events after this logging shipped exist; unauthenticated checkout and referral-coupon calls are not recorded; secrets and payment details are redacted. By default includes every account sharing the billing email (set linked=false for one). " +
+      ACCOUNT_LOOKUP_NOTE,
+    route: "/account/logs",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...ACCOUNT_SELECTOR,
+        linked: { type: "boolean", description: "Include accounts sharing the billing email (default true)." },
+        event: { type: "string", description: "Filter by event, e.g. server.create, server.delete, server.trash, subscription.cancel." },
+        outcome: { type: "string", description: "Filter by outcome: success, failure or aborted (attempt rows have phase \"attempt\")." },
+        since: { type: "string", description: "Only entries at or after this ISO timestamp." },
+        limit: { type: "integer", minimum: 1, maximum: 500, description: "Entries per account (default 100)." },
+        offset: { type: "integer", minimum: 0, description: "Entries to skip per account, for paging." },
+      },
+    },
+  },
+  {
     id: "account-resetstate",
     name: "get_account_reset_state",
     title: "Account > Get Reset State",

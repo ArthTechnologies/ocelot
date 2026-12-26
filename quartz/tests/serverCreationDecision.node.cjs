@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { decide } = require('../scripts/serverCreationDecision');
+const noopCustomerLog = { begin: () => { const h = { note: () => h, error: () => h, finish() {}, trackResponse: () => h }; return h; } };
+
 const routeSource = fs.readFileSync(path.join(__dirname, '../routes/server/index.js'), 'utf8');
 const start = routeSource.indexOf('router.post(`/new/:id`'), end = routeSource.indexOf('router.delete(`/:id`', start);
 assert.ok(start >= 0 && end > start);
@@ -31,7 +33,7 @@ function run(source, scenario) {
       subscriptions:{list(options,cb){ events.push(['subscriptions',options.customer]); setImmediate(()=>{ if(scenario.changeDuringStripe) records.set('servers/7/server.json',JSON.stringify({id:'7',accountId:'other'})); cb(scenario.subscriptionError ? new Error('subscription') : null,scenario.subscriptions || {data:[]}); }); }}};
     let handler;
     const context={router:{post:(_p,fn)=>handler=fn},fs:fakeFs,mode:scenario.mode || 'provider',config:{maxServers:scenario.max ?? 100},stripe,
-      creationSurvey:legacy,creationDecision:{decide}, console:{log(){},error(){}},
+      creationSurvey:legacy,creationDecision:{decide},customerLog:noopCustomerLog, console:{log(){},error(){}},
       readJSON(file){events.push(['read',file]);try{return JSON.parse(records.get(file) || '{}');}catch{return {};}},
       writeJSON(file,data){events.push(['write',file,JSON.parse(JSON.stringify(data))]);records.set(file,JSON.stringify(data));},
       schedules:{createTask(...args){events.push(['schedule',...args]);}}, security:{refreshKeys(){events.push(['keys']);}},
@@ -110,7 +112,7 @@ test('claim route uses shared subscription status decision before reserving a sl
  const start=routeSource.indexOf('router.get(`/claim/:id`'),end=routeSource.indexOf('router.',start+12);assert.ok(start>=0&&end>start);
  async function claim(status){
   let handler, made=false;const account={token:'good',servers:[],freeServers:0,email:'a@example'};
-  const context={router:{get:(_p,fn)=>handler=fn},readJSON:()=>account,writeJSON(){},idOffset:0,config:{maxServers:100},mode:'provider',creationDecision:{decide},console:{log(){}},fs:{existsSync:()=>false,mkdirSync:()=>{made=true;}},stripe:{customers:{list:(_p,cb)=>cb(null,{data:[{id:'c'}]})},subscriptions:{list:(_p,cb)=>cb(null,{data:[{status,plan:{product:'p'}}]})}}};
+  const context={router:{get:(_p,fn)=>handler=fn},readJSON:()=>account,writeJSON(){},idOffset:0,config:{maxServers:100},mode:'provider',creationDecision:{decide},customerLog:noopCustomerLog,console:{log(){}},fs:{existsSync:()=>false,mkdirSync:()=>{made=true;}},stripe:{customers:{list:(_p,cb)=>cb(null,{data:[{id:'c'}]})},subscriptions:{list:(_p,cb)=>cb(null,{data:[{status,plan:{product:'p'}}]})}}};
   vm.runInNewContext(routeSource.slice(start,end),context);
   const response=await new Promise(resolve=>handler({params:{id:'7'},headers:{username:'email:a',token:'good'}},{status(n){this.code=n;return this;},json(body){resolve({code:this.code,body});}}));
   return {...response,made};

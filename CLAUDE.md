@@ -142,6 +142,7 @@ quartz/
 │   ├── freeSlots.js    # Which servers free slots cover
 │   ├── modpackChecker.js # Automated boot-check of popular modpacks
 │   ├── staffClone.js   # Staff server clones: copy a customer server into an isolated experiment slot (+ staffCloneAction.js, staffCloneSlots.js)
+│   ├── customerLog.js  # Per-account customer event log (logs/customerlogs/); read by /agent/account/logs
 │   ├── diagnostics.js  # Ring buffers of swallowed errors and console lines
 │   ├── logPrefix.js    # Derives the [script] tag on every console line
 │   ├── agentCatalog.js # Tool list shared by /mcp and /agent/catalog
@@ -157,7 +158,7 @@ quartz/
 ├── servers/            # One folder per Minecraft server, bind-mounted into its container
 ├── trashbin/           # Servers moved out after their subscription lapsed (never auto-purged)
 ├── backups/            # Zip backups per server
-└── logs/               # subscriptions.json, modpackChecks.json, crash.txt, …
+└── logs/               # subscriptions.json, modpackChecks.json, crash.txt, customerlogs/<accountId>.json, …
 ```
 
 ### How Quartz Works (read before changing code)
@@ -300,6 +301,14 @@ New checkouts (`routes/checkout.js`) send `subscription_data.billing_mode = { ty
 - A paused subscription has no auto-resume (no `resumes_at`). Resume starts a new cycle and bills immediately.
 - `enforceSubscription` treats `paused` as lapsed-but-kept: the server is **stopped, never moved to trashbin** (free-slot-covered servers are left alone). `/info/servers` reports error 106 with `subscriptionCause: "paused"`, which Observer links to `/billing` rather than `/expired/{id}`. `restore.js` is not paused-aware.
 
+#### Customer Event Logs
+`scripts/customerLog.js` keeps one JSON array per account at `logs/customerlogs/<accountId>.json` (created lazily on the first event; `/logs` is gitignored) so support can investigate what happened in the past. Each action writes an `attempt` entry and then one `outcome` entry (`success`, `failure` or `aborted`) sharing an `attemptId`, with `durationMs`, `httpStatus`, the response `message` and a summarized `error` (name/type/code/decline_code/message/requestId + 4 stack lines).
+- Events: `server.create` (`POST /server/new/:id`, with branch/capacity/plan notes), `server.delete` (`DELETE /server/:id`; also written for `via: "account-delete"` when `/accounts/{email,discord,google}` DELETE removes a login's servers), `server.trash` (system-initiated, `via: "subscription-enforcement"`, from `moveServerToTrashbin`), and `subscription.changePlan|cancel|pause|resume` (`routes/info.js`).
+- Route handlers wrap the response with `begin(...).trackResponse(res)` so every early return is recorded without touching each exit. Deletes write to both the acting and owning account. Only **authenticated** actions are logged, so a stranger cannot fill someone's log; failed logins are not logged. `routes/checkout.js` (session creation) and `routes/referrals.js` (coupon update by email) have no account and are not logged. Solo mode / accounts with no `accountId` are skipped.
+- `record()` never throws and never blocks a customer action. It validates the id (`^[A-Za-z0-9_-]{1,128}$`, so no path traversal), does a synchronous read-modify-write and an atomic temp-file rename, sets an unreadable file aside as `<id>.corrupt-<ts>.json`, and caps the array at 1000 entries. This is safe within one Quartz process only.
+- `sanitize()` drops secret-looking keys (password, token, salt, secret, card, cvc, iban, payment_method, authorization, cookie, …), masks Stripe keys/`whsec_`/`*_secret_*`/Bearer/JWT strings and bounds depth, key count and string length. Never log whole request bodies, account objects or Stripe objects into it. Cancel records `reasonProvided`, not the reason text.
+- Read-only access is `get_customer_logs` / `GET /agent/account/logs`, behind the normal `agentAuth`. There is no customer-facing endpoint and no Observer UI. Nothing is backfilled for events before this shipped.
+
 #### Mods & Plugins
 - CurseForge and Modrinth integration
 - Automatic mod/plugin downloading and installation
@@ -380,6 +389,7 @@ The console wrapper at the top of `run.js` prints `[timestamp] [tag] message`, w
   - Account
     - `GET /agent/account?email=|accountId=|account=` — "Account > Get Account Object". `accounts/{type}:{identifier}.json`.
     - `GET /agent/account/linked?email=|accountId=|account=` — "Account > Get Linked Accounts". `scripts/accountLinking.js` across `accounts/*.json`.
+    - `GET /agent/account/logs?email=|accountId=|account=&linked=&event=&outcome=&since=&limit=&offset=` — "Account > Get Customer Logs" (MCP `get_customer_logs`). Reads `logs/customerlogs/<accountId>.json` (see [Customer Event Logs](#customer-event-logs)). Includes every account sharing the billing email unless `linked=false`; an exact `acc_…` accountId whose account file was deleted still returns its log.
     - `GET /agent/account/resetState?email=|accountId=|account=` — "Account > Get Reset State". `accounts/{type}:{identifier}.json` + Stripe API (`getCustomerCreationDate`).
     - `GET /agent/account/servers?email=|accountId=|account=` — "Account > Get Owned Servers". `accounts/{type}:{identifier}.json` joined against `servers/{id}/server.json`, falling back to `trashbin/{id}-{owner}/server.json` when the live folder is gone (see Trashbin fallback above) — `missing: true` alone no longer means the data is gone, check `trashed`/`archivedAt`.
     - Account lookups (all four above + Stripe subscriptions) resolve a caller-supplied identifier in this order: the account **file stem** `{provider}:{identifier}` (e.g. `discord:6iq_`) passed as `account=` — or as `accountId=` when it has the `x:y` shape — then a raw `data.accountId` UUID, then an exact `data.email`. The stem path exists because external callers (the Resolve support app, the "god" tool) hold an id that decodes to `{node}*{provider}:{username}`, never the internal UUID. **Caveat:** for `email`/`google` accounts the decoded `username` is a lossy prefix of the real identifier (`wrennuin@gmail.com` → `…email:wrennui`), so the stem won't match — those callers must pass the full `acc_…` string (it often equals `data.accountId` verbatim) or the billing `email=`. A missed lookup returns `404 { error, reason: "account_not_found" }` — distinct from an unrouted path so a caller can tell "wrong identifier" from "endpoint missing".

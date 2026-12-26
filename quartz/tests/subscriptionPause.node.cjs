@@ -5,6 +5,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const pause = require('../scripts/subscriptionPause.js');
 
+const noopCustomerLog = { begin: () => { const h = { note: () => h, error: () => h, finish() {}, trackResponse: () => h }; return h; } };
+
 const now = () => Math.floor(Date.now() / 1000);
 const flex = (over = {}) => ({
   id: 'sub_owned', customer: 'cus_owner', status: 'active',
@@ -76,6 +78,7 @@ function fixture(subscription, { customerEmail = 'owner@example.com', resumeStat
     '../scripts/subscriptionPause.js': pause,
     '../scripts/subscriptionPeriod.js': require('../scripts/subscriptionPeriod.js'),
     '../scripts/billingFailure.js': require('../scripts/billingFailure.js'),
+    '../scripts/customerLog.js': noopCustomerLog,
     '../scripts/mc.js': { getServersOnThreads: () => [] },
     '../scripts/files.js': {}, '../scripts/security/rce.js': {}, '../scripts/freeSlots.js': {},
     '../scripts/serverCreationSurvey.js': require('../scripts/serverCreationSurvey.js'),

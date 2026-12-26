@@ -4,6 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+const noopCustomerLog = { begin: () => { const h = { note: () => h, error: () => h, finish() {}, trackResponse: () => h }; return h; } };
+
 function fixture(status = 'active', customerEmail = 'owner@example.com') {
   const subscription = {
     id: 'sub_owned', customer: 'cus_owner', status,
@@ -46,6 +48,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
     '../scripts/subscriptionPeriod.js': require('../scripts/subscriptionPeriod.js'),
     '../scripts/subscriptionPause.js': require('../scripts/subscriptionPause.js'),
     '../scripts/billingFailure.js': require('../scripts/billingFailure.js'),
+    '../scripts/customerLog.js': noopCustomerLog,
     '../scripts/mc.js': { getServersOnThreads: () => [] },
     '../scripts/files.js': {}, '../scripts/security/rce.js': {},
     '../scripts/freeSlots.js': {},

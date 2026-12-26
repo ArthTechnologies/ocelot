@@ -1,5 +1,6 @@
 const { subscriptionPeriodEnd } = require("./subscriptionPeriod.js");
 const fs = require("fs");
+const customerLog = require("./customerLog.js");
 const commands = require("./commands.js");
 const config = getConfig();
 const mode = config.mode;
@@ -239,6 +240,16 @@ function moveServerToTrashbin(entry) {
       }
 
       markServerFreed(entry);
+      customerLog.record(entry.accountId, {
+        event: "server.trash",
+        phase: "outcome",
+        outcome: "success",
+        serverId: String(entry.serverId),
+        via: "subscription-enforcement",
+        reason: "subscription lapsed for over 7 days",
+        trashPath: target,
+        owner: entry.owner,
+      });
     } else if (fs.existsSync(`servers/${entry.serverId}`)) {
       console.log("Deleting empty server folder " + entry.serverId);
       fs.rmSync(`servers/${entry.serverId}`, { recursive: true, force: true });
@@ -255,6 +266,14 @@ function moveServerToTrashbin(entry) {
   } catch (e) {
     console.log("Error moving server to trashbin " + entry.serverId);
     console.log(e);
+    customerLog.record(entry.accountId, {
+      event: "server.trash",
+      phase: "outcome",
+      outcome: "failure",
+      serverId: String(entry.serverId),
+      via: "subscription-enforcement",
+      error: customerLog.summarizeError(e),
+    });
   }
 }
 

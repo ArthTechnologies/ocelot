@@ -32,6 +32,7 @@ const checkSubscriptions = require("../../scripts/utils.js").checkSubscriptions;
 
 const { detectJavaVersion } = require("../../scripts/serverJavaVersion.js");
 const creationDecision = require("../../scripts/serverCreationDecision.js");
+const customerLog = require("../../scripts/customerLog.js");
 
 // Creating a server only prepares it; it is not booted. The choices made on the
 // create page are kept in server.json and mc.run() applies them as a brand-new
@@ -884,6 +885,7 @@ router.post(
 );
 
 router.post(`/new/:id`, function (req, res) {
+  let createLog = null;
   try {
     let email = req.headers.username;
     let token = req.headers.token;
@@ -901,6 +903,17 @@ router.post(`/new/:id`, function (req, res) {
     console.log("account", account);
     const authDecision = creationDecision.decide('auth', { token, account, mode });
     if (authDecision.outcome === 'continue') {
+      // Customer event log (support diagnostics). Only after authentication, so
+      // an unauthenticated caller cannot write entries into someone's log.
+      // Every later res.status(...).json(...) settles the outcome entry.
+      createLog = customerLog.begin(account.accountId, "server.create", {
+        serverId: String(id),
+        name: req.body && req.body.name,
+        software: req.body && req.body.software,
+        version: req.body && req.body.version,
+        hasModpack: !!(req.body && (req.body.modpackURL || req.body.modpackID)),
+        mode,
+      }).trackResponse(res);
       const slotDecision = creationDecision.decide('slot', { id, exists: fs.existsSync("servers/" + id + "/server.json") });
       if (slotDecision.outcome === 'continue') {
         console.log(id);
@@ -923,6 +936,7 @@ router.post(`/new/:id`, function (req, res) {
           let cid = "";
           console.log("debug: " + email + req.headers.username + em);
           const capacityDecision = creationDecision.decide('capacity', { mode, account, max: config.maxServers, count: datajson.numServers });
+          createLog.note({ branch: capacityDecision.outcome, nodeServerCount: datajson.numServers, accountServerCount: fullServers });
           if (capacityDecision.outcome === 'free') {
             console.log("debug");
             if (creationDecision.decide('inputs', { branch: 'free', username: em, body: req.body }).writeServer) {
@@ -989,6 +1003,7 @@ router.post(`/new/:id`, function (req, res) {
                 if (customersDecision.status === 502) {
                   console.log("Error listing Stripe customers for " + account.email);
                   console.log(err);
+                  createLog.error(err);
                   res.status(customersDecision.status).json(customersDecision.body);
                 } else {
                   //console.log("debug: " + account.email);
@@ -1010,10 +1025,12 @@ router.post(`/new/:id`, function (req, res) {
                         if (subscriptionsDecision.status === 502) {
                           console.log("Error listing Stripe subscriptions for " + account.email);
                           console.log(err);
+                          createLog.error(err);
                           res.status(subscriptionsDecision.status).json(subscriptionsDecision.body);
                           return;
                         }
                         let { subs, planId, free: freeServers } = subscriptionsDecision;
+                        createLog.note({ planId, freeServers, subscriptionCount: Array.isArray(subs) ? subs.length : subs });
                         let canCreateServer = subscriptionsDecision.outcome === 'continue';
                         console.log(
                           "canCreateServer: " +
@@ -1050,6 +1067,7 @@ router.post(`/new/:id`, function (req, res) {
                               subscriptionsJson
                             );
                           } catch (e) {
+                            createLog.note({ subscriptionsLogWriteError: String(e && e.message) });
                             console.log("error writing subscriptions.json: " + e);
                           }
                           if (creationDecision.decide('inputs', { branch: 'stripe', username: em, body: req.body }).writeServer) {
@@ -1117,12 +1135,14 @@ router.post(`/new/:id`, function (req, res) {
     }
   } catch (err) {
     console.log(err);
+    if (createLog) createLog.error(err);
     res.status(500).send({ error: err });
   }
 });
 
 
 router.delete(`/:id`, function (req, res) {
+  let deleteLog = null;
   try {
     console.log("deleting1 " + req.params.id);
     let email = req.headers.username;
@@ -1131,6 +1151,20 @@ router.delete(`/:id`, function (req, res) {
     let server = readJSON("servers/" + req.params.id + "/server.json");
 
     if (utils.hasAccess(token, account, req.params.id)) {
+      // Customer event log: the acting account and, when different, the owner.
+      deleteLog = customerLog.begin(
+        [account.accountId, server.accountId],
+        "server.delete",
+        {
+          serverId: String(req.params.id),
+          name: server.name,
+          software: server.software,
+          version: server.version,
+          actor: account.accountId || null,
+          owner: server.accountId || null,
+          wasRunning: f.getState(req.params.id) === "true",
+        }
+      ).trackResponse(res);
       if (!fs.existsSync("assets/deletions-log.txt")) {
         fs.writeFileSync(
           "assets/deletions-log.txt",
@@ -1180,6 +1214,7 @@ router.delete(`/:id`, function (req, res) {
             `servers/${req.params.id}`,
             () => {
               console.log("deleting5 " + req.params.id);
+              deleteLog.note({ folderRemovalCallback: true });
               res.status(200).json({ msg: `Deleted server` });
               console.log("checking if server still exists...");
               setTimeout(() => {
@@ -1192,6 +1227,7 @@ router.delete(`/:id`, function (req, res) {
           );
         }
       } else {
+        deleteLog.note({ reason: "password check failed" });
         res.status(401).json({ msg: `Invalid credentials.` });
       }
     } else {
@@ -1199,6 +1235,7 @@ router.delete(`/:id`, function (req, res) {
     }
   } catch (err) {
     console.log(err);
+    if (deleteLog) deleteLog.error(err);
     res.status(500).send({ error: err });
   }
 });
