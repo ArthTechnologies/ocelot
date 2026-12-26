@@ -5,7 +5,7 @@
   import { getServer } from "$lib/scripts/req";
   import { t, locale, locales } from "$lib/scripts/i18n";
   import { browser } from "$app/environment";
-  import { AlertOctagon, ArrowRight, Loader, Plus, PlusIcon } from "lucide-svelte";
+  import { AlertOctagon, ArrowRight, Loader, PauseCircle, Plus, PlusIcon } from "lucide-svelte";
   //Status variables
 
   let startcolor = "accent";
@@ -43,6 +43,7 @@
 
   const causeText = (cause: string) => {
     if (cause === "payment_failed") return "Unable to charge payment method.";
+    if (cause === "paused") return "Subscription is paused.";
     if (cause === "canceled") return "Subscription was cancelled.";
     return null;
   };
@@ -52,11 +53,17 @@
 <div
   class="relative bg-base-300 w-[3.75rem] h-[3.75rem] rounded-lg max-lg:hidden flex justify-center items-center overflow-hidden"
 >
-  <AlertOctagon size=32/>
+  {#if cause === "paused"}
+    <PauseCircle size=32/>
+  {:else}
+    <AlertOctagon size=32/>
+  {/if}
 </div>
 <div class="-mt-1">
   <p class="font-poppins-bold text-gray-200 text-sm truncate max-md:hidden">
-    {#if errorCode === 100 || errorCode === 103 || errorCode === 104 || errorCode === 105 || errorCode === 106}
+    {#if cause === "paused" && errorCode === 106}
+      Paused
+    {:else if errorCode === 100 || errorCode === 103 || errorCode === 104 || errorCode === 105 || errorCode === 106}
       Expired (Code {errorCode})
     {:else}
       Error code {errorCode}
@@ -65,7 +72,11 @@
   <div class="md:hidden flex items-center justify-center"><PlusIcon size=20/></div>
   <!-- Only shows in sidebar mode-->
   <div class="max-md:hidden">
-    {#if errorCode === 100 || errorCode === 103 || errorCode === 104 || errorCode === 105 || errorCode === 106}
+    {#if cause === "paused" && errorCode === 106}
+      <p class="font-poppins text-xs mb-0.5 -mt-1 text-warning">
+        Resume in Billing
+      </p>
+    {:else if errorCode === 100 || errorCode === 103 || errorCode === 104 || errorCode === 105 || errorCode === 106}
       <p class="font-poppins text-xs mb-0.5 -mt-1 text-error">
         Click here to resolve
       </p>

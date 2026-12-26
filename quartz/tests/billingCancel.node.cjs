@@ -22,7 +22,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
     charges: { list: async () => ({ data: [] }) },
     subscriptions: {
       retrieve: async () => subscription,
-      list: (_, callback) => callback(null, { data: [subscription] }),
+      list: (_, callback) => (callback ? callback(null, { data: [subscription] }) : Promise.resolve({ data: [subscription] })),
       cancel: () => assert.fail('Must never cancel immediately'),
       update: async (id, params) => {
         updates.push({ id, ...params });
@@ -38,12 +38,13 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
   };
   const mocks = {
     express: { Router: () => router }, fs: {}, stripe: () => stripe,
-    'stripe-modern': (_key, options) => { assert.equal(options.apiVersion, '2025-06-30.basil'); return stripe; },
+    'stripe-modern': (_key, options) => { assert.ok(['2025-06-30.basil', '2026-09-30.endive'].includes(options.apiVersion)); return stripe; },
     '../scripts/utils.js': {
       getConfig: () => ({ mode: 'provider' }),
       readJSON: () => ({ email: 'owner@example.com', token: 'valid', servers: [] }),
     },
     '../scripts/subscriptionPeriod.js': require('../scripts/subscriptionPeriod.js'),
+    '../scripts/subscriptionPause.js': require('../scripts/subscriptionPause.js'),
     '../scripts/billingFailure.js': require('../scripts/billingFailure.js'),
     '../scripts/mc.js': { getServersOnThreads: () => [] },
     '../scripts/files.js': {}, '../scripts/security/rce.js': {},
@@ -126,7 +127,7 @@ test('invoice and payment diagnostics enforce owner and return safe fallback', a
 });
 test('billing reports failed or incomplete customer subscription lookups',async()=>{
  const f=fixture(); f.stripe.customers.list=(_,cb)=>cb(null,{data:[{id:'first'},{id:'second'}]});
- f.stripe.subscriptions.list=(x,cb)=>x.customer==='second'?cb(Error('offline')):cb(null,{data:[f.subscription]});
+ f.stripe.subscriptions.list=async(x)=>{if(x.customer==='second')throw Error('offline');return {data:[f.subscription]};};
  const r=await f.request('GET /billing');assert.equal(r.code,502);
 });
 

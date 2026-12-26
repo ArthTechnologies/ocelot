@@ -3,6 +3,10 @@ const Router = express.Router();
 const config = require("../scripts/utils.js").getConfig();
 let stripeKey = config.stripeKey;
 const stripe = require("stripe")(stripeKey);
+// Flexible billing mode needs a modern API version. New subscriptions are
+// created flexible so customers can pause them; subscriptions that already
+// exist stay classic and are never migrated.
+const checkoutStripe = require("stripe-modern")(stripeKey, { apiVersion: "2025-06-30.basil" });
 
 Router.post("/:priceId", async (req, res) => {
   try {
@@ -42,7 +46,7 @@ Router.post("/:priceId", async (req, res) => {
 
     const freeTrialEnabled = config.enableFreeTrial === "true";
 
-    const session = await stripe.checkout.sessions.create({
+    const session = await checkoutStripe.checkout.sessions.create({
       ui_mode: uiMode,
       ...(customer_email && { customer_email: customer_email }), // This line will only add the customer_email field if it's not null
       currency: currency,
@@ -58,7 +62,10 @@ Router.post("/:priceId", async (req, res) => {
         },
       ],
       mode: "subscription",
-      ...(freeTrialEnabled && { subscription_data: { trial_period_days: 14 } }),
+      subscription_data: {
+        billing_mode: { type: "flexible" },
+        ...(freeTrialEnabled && { trial_period_days: 14 }),
+      },
       ...(uiMode === "embedded" && { return_url: config.stripeReturnUrl }),
       ...(uiMode === "hosted" && { success_url: config.stripeReturnUrl, cancel_url: "https://servers.arthmc.xyz/signup/plans" }),
       automatic_tax: { enabled: true },

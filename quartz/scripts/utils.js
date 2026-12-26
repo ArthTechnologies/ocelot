@@ -285,11 +285,13 @@ async function enforceSubscription(entry) {
   // SECONDS. These were compared against Date.now() milliseconds, so the
   // 24-hour "just started" check never fired and the 7-day grace period below
   // was always already over - a cancelled server was binned on the first sweep.
+  let hasPausedSubscription = false;
   for (const sub of entry.subscriptions) {
     if (sub.status == "active" || sub.status == "trialing") {
       isActiveSubscription = true;
       break;
     }
+    if (sub.status == "paused") hasPausedSubscription = true;
     // No ended_at yet (past_due, unpaid): the period end is the nearest thing
     // to when it lapsed - the same date info.js counts its reset date from.
     const endedAt = sub.ended_at || sub.current_period_end || 0;
@@ -309,7 +311,7 @@ async function enforceSubscription(entry) {
   }
 
   // Without a trustworthy period end, do not stop or archive customer data.
-  if (latestEndDate <= 0) {
+  if (latestEndDate <= 0 && !hasPausedSubscription) {
     console.log("Skipping server " + entry.serverId + ": subscription end is unknown.");
     return;
   }
@@ -323,6 +325,18 @@ async function enforceSubscription(entry) {
   );
   if (require("./freeSlots.js").freeSlotCoveredServers(groupFiles).has(String(entry.serverId))) {
     console.log("Server " + entry.serverId + " is covered by a free slot.");
+    return;
+  }
+
+  // A customer-paused subscription suspends service but is not a lapse: stop
+  // the server and keep everything. Paused subscriptions have no end date, so
+  // this must come before the grace-period logic that would otherwise bin the
+  // server a week after the pause.
+  if (hasPausedSubscription) {
+    console.log("Server " + entry.serverId + " has a paused subscription; stopping and keeping its data.");
+    require("./mc.js").stopAsync(entry.serverId, () => {
+      console.log("Server " + entry.serverId + " stopped.");
+    });
     return;
   }
 
@@ -368,6 +382,28 @@ async function enforceSubscription(entry) {
     "No active subscriptions found. Moving server " + entry.serverId + " to trashbin."
   );
   moveServerToTrashbin(entry);
+}
+
+// Refresh one customer's rows in logs/subscriptions.json right after they pause
+// or resume, instead of waiting for the daily sweep: a pause should stop the
+// server now, and a resume should give it back now. Only Stripe's answer for
+// this email is applied, and a failed lookup changes nothing.
+async function syncSubscriptionsForEmail(email) {
+  if (!email) return false;
+  const subscriptions = await fetchSubscriptionsForEmail(email);
+  if (subscriptions == null) return false;
+  let log;
+  try {
+    log = JSON.parse(fs.readFileSync("logs/subscriptions.json", "utf8"));
+  } catch (e) {
+    return false;
+  }
+  if (!Array.isArray(log)) return false;
+  const touched = log.filter((entry) => entry && entry.email === email);
+  for (const entry of touched) entry.subscriptions = subscriptions;
+  fs.writeFileSync("logs/subscriptions.json", JSON.stringify(log, null, 2));
+  for (const entry of touched) await enforceSubscription(entry);
+  return touched.length > 0;
 }
 
 async function checkSubscriptions() {
@@ -477,6 +513,7 @@ module.exports = {
   hasAccess, 
   sanitizePath, 
   checkSubscriptions,
+  syncSubscriptionsForEmail,
   runPeriodicTasks,
   panelApexDomain,
   panelNodeHost

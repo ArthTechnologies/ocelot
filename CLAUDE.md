@@ -293,6 +293,13 @@ Completion verifies the named probe container and its server mount, attempts a g
 - Subscription management
 - Billing portal
 
+#### Flexible Billing and Pausing Subscriptions
+New checkouts (`routes/checkout.js`) send `subscription_data.billing_mode = { type: "flexible" }` (via `stripe-modern` pinned to `2025-06-30.basil`, with or without the 14-day trial). Existing **classic** subscriptions are never migrated. Stripe's *true* pause (`subscriptions.pause`/`resume`, status `paused`) only works on flexible subscriptions that are active, `charge_automatically`, have no trial, schedule or scheduled cancel; the rules live in `scripts/subscriptionPause.js` (`pauseBlockReason`, `resumeBlockReason`), and the calls use the `pauseStripe` client pinned to `2026-09-30.endive` in `routes/info.js`.
+- `GET /info/billing` adds `billing_mode`, `paused`, `paused_at`, `can_pause`, `pause_blocked_reason` per subscription.
+- `POST /info/billing/pause|resume` `{ subscriptionId }`: non-empty token required, ownership via `findOwnedSubscription`, 400 with the block reason when ineligible, 402 when the resume payment fails (stays paused). Both sync `logs/subscriptions.json` immediately (`utils.syncSubscriptionsForEmail`).
+- A paused subscription has no auto-resume (no `resumes_at`). Resume starts a new cycle and bills immediately.
+- `enforceSubscription` treats `paused` as lapsed-but-kept: the server is **stopped, never moved to trashbin** (free-slot-covered servers are left alone). `/info/servers` reports error 106 with `subscriptionCause: "paused"`, which Observer links to `/billing` rather than `/expired/{id}`. `restore.js` is not paused-aware.
+
 #### Mods & Plugins
 - CurseForge and Modrinth integration
 - Automatic mod/plugin downloading and installation

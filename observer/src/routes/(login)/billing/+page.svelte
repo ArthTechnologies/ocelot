@@ -17,6 +17,8 @@
     ArrowUpCircle,
     ArrowDownCircle,
     Ban,
+    PauseCircle,
+    PlayCircle,
     Loader2,
     ShieldAlert,
     Wrench,
@@ -230,6 +232,99 @@
     );
   }
 
+  // ---- Pause / resume (flexible-billing subscriptions only) ----
+  let showPauseModal = false;
+  let pauseTarget: any = null;
+  let pauseSubmitting = false;
+  let pauseError = "";
+  let resumingId = "";
+
+  function canPause(subscription: any) {
+    return subscription.can_pause === true && !hasScheduledCancellation(subscription);
+  }
+
+  // Why an active subscription can't be paused, shown instead of the button.
+  function pauseHint(subscription: any) {
+    if (subscription.status !== "active" || subscription.paused) return "";
+    if (subscription.can_pause === true) return "";
+    return subscription.pause_blocked_reason || "";
+  }
+
+  function openPauseModal(subscription: any) {
+    pauseTarget = subscription;
+    pauseError = "";
+    showPauseModal = true;
+  }
+
+  function closePauseModal() {
+    if (pauseSubmitting) return;
+    showPauseModal = false;
+    pauseTarget = null;
+    pauseError = "";
+  }
+
+  async function postPauseAction(action: "pause" | "resume", subscriptionId: string) {
+    const response = await fetch(apiurl + "info/billing/" + action, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        username: localStorage.getItem("accountEmail"),
+        token: localStorage.getItem("token"),
+      },
+      body: JSON.stringify({ subscriptionId }),
+    });
+    let data: any = {};
+    try {
+      data = await response.json();
+    } catch (e) {}
+    return { ok: response.ok, data };
+  }
+
+  function reloadAfterBillingChange() {
+    invoiceHistory = {};
+    upcomingInvoices = {};
+    loadBilling();
+  }
+
+  async function confirmPause() {
+    if (!pauseTarget || pauseSubmitting) return;
+    pauseSubmitting = true;
+    pauseError = "";
+    try {
+      const { ok, data } = await postPauseAction("pause", pauseTarget.id);
+      if (ok && data.status === "paused") {
+        alert("Your subscription is paused. Your server has been stopped and its data is kept.", "success");
+        showPauseModal = false;
+        pauseTarget = null;
+        reloadAfterBillingChange();
+      } else {
+        pauseError = data.msg || "We couldn't pause this subscription. Please contact support.";
+      }
+    } catch (e) {
+      pauseError = "We couldn't pause this subscription. Please contact support.";
+      console.error(e);
+    }
+    pauseSubmitting = false;
+  }
+
+  async function resumeSubscription(subscription: any) {
+    if (resumingId) return;
+    resumingId = subscription.id;
+    try {
+      const { ok, data } = await postPauseAction("resume", subscription.id);
+      if (ok && data.status === "active") {
+        alert("Your subscription is active again. You can start your server.", "success");
+        reloadAfterBillingChange();
+      } else {
+        alert(data.msg || "We couldn't resume this subscription. Please contact support.", "error");
+      }
+    } catch (e) {
+      alert("We couldn't resume this subscription. Please contact support.", "error");
+      console.error(e);
+    }
+    resumingId = "";
+  }
+
   function openCancelModal(subscription: any) {
     cancelTarget = subscription;
     selectedCancelReasons = [];
@@ -381,6 +476,8 @@
     switch (status) {
       case 'active':
         return 'pill-ember';
+      case 'paused':
+        return 'pill-amber';
       case 'trialing':
         return 'pill-blue';
       case 'canceled':
@@ -399,6 +496,8 @@
     switch (status) {
       case 'active':
         return CheckCircle2;
+      case 'paused':
+        return PauseCircle;
       case 'trialing':
         return Clock;
       case 'canceled':
@@ -455,7 +554,7 @@
   $: sortedSubscriptions = [...subs.subscriptions]
     .filter(sub => {
       if (subscriptionFilter === "active") {
-        return sub.status === "active" || sub.status === "trialing";
+        return sub.status === "active" || sub.status === "trialing" || sub.status === "paused";
       }
       return true;
     })
@@ -748,8 +847,39 @@
                     {/if}
                   </div>
 
+                  {#if subscription.paused}
+                    <div class="warn-box mt-4">
+                      <PauseCircle size="16" class="shrink-0 mt-0.5" />
+                      <span>
+                        Paused{subscription.paused_at ? ` on ${formatDate(subscription.paused_at)}` : ''}. You aren't being billed and your
+                        server is stopped, but its data is kept. Resume to be charged now and start a new billing period.
+                      </span>
+                    </div>
+                    <div class="mt-4 flex flex-wrap justify-end gap-2">
+                      <button class="upgrade-btn" on:click={() => resumeSubscription(subscription)} disabled={resumingId !== ""}>
+                        {#if resumingId === subscription.id}
+                          <Loader2 size="14" class="animate-spin" />
+                          Resuming…
+                        {:else}
+                          <PlayCircle size="14" />
+                          Resume subscription
+                        {/if}
+                      </button>
+                    </div>
+                  {/if}
+
+                  {#if canCancel(subscription) && pauseHint(subscription)}
+                    <p class="muted text-xs mt-4">Pausing unavailable: {pauseHint(subscription)}</p>
+                  {/if}
+
                   {#if canCancel(subscription)}
                     <div class="mt-4 flex flex-wrap justify-end gap-2">
+                      {#if canPause(subscription)}
+                        <button class="downgrade-btn" on:click={() => openPauseModal(subscription)}>
+                          <PauseCircle size="14" />
+                          Pause subscription
+                        </button>
+                      {/if}
                       <button
                         class="upgrade-btn"
                         on:click={() => openPlanModal(subscription, "upgrade")}
@@ -912,6 +1042,61 @@
       <div class="flex gap-2 mt-4">
         <button id="portal-cancel" class="ghost-btn" on:click={closePortalModal}>Cancel</button>
         <button id="portal-confirm" class="glow-cta" on:click={confirmPortal}>Continue to Stripe</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Pause Subscription Modal -->
+{#if showPauseModal && pauseTarget}
+  <div class="m-overlay">
+    <div class="m-backdrop" on:click={closePauseModal} aria-hidden="true"></div>
+    <div class="m-box m-box-sm" role="dialog" aria-modal="true">
+      <button class="m-close" on:click={closePauseModal} disabled={pauseSubmitting}>
+        <X size="16" />
+      </button>
+
+      <div class="cancel-badge">
+        <PauseCircle size="22" />
+      </div>
+      <h3 class="m-title mt-4">Pause your subscription?</h3>
+      <p class="muted text-sm mt-2">
+        Your
+        <b class="text-ink">
+          {pauseTarget.name.charAt(0).toUpperCase() + pauseTarget.name.slice(1)} Plan
+        </b>
+        ({formatCurrency(pauseTarget.price, pauseTarget.currency)} / {pauseTarget.interval}) will stop billing until you resume it.
+      </p>
+
+      <div class="warn-box mt-4">
+        <AlertCircle size="16" class="shrink-0 mt-0.5" />
+        <span>
+          Pausing takes effect immediately. Your server will be stopped and unavailable while paused,
+          but its world and files are kept. Resuming charges your saved payment method right away and
+          starts a new billing period. If the payment fails, the subscription stays paused.
+        </span>
+      </div>
+
+      {#if pauseError}
+        <div class="error-box mt-4">
+          <XCircle size="15" class="shrink-0" />
+          <span>{pauseError}</span>
+        </div>
+      {/if}
+
+      <div class="flex justify-end gap-3 mt-6">
+        <button class="ghost-btn" on:click={closePauseModal} disabled={pauseSubmitting}>
+          Keep running
+        </button>
+        <button class="danger-btn" on:click={confirmPause} disabled={pauseSubmitting}>
+          {#if pauseSubmitting}
+            <Loader2 size="15" class="animate-spin" />
+            Pausing…
+          {:else}
+            <PauseCircle size="15" />
+            Pause subscription
+          {/if}
+        </button>
       </div>
     </div>
   </div>
