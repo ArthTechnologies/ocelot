@@ -1,4 +1,5 @@
 const { subscriptionPeriodEnd } = require("../scripts/subscriptionPeriod.js");
+const subscriptionPause = require("../scripts/subscriptionPause.js");
 const express = require("express");
 const router = express.Router();
 const fs = require("fs");
@@ -15,6 +16,8 @@ const stripe = require("stripe")(stripeKey);
 // Use the modern API for subscription mutations without changing the API
 // responses consumed by the older provisioning and checkout flows.
 const subscriptionStripe = require("stripe-modern")(stripeKey, { apiVersion: "2025-06-30.basil" });
+// Pause and resume need a newer API version than the basil client above.
+const pauseStripe = require("stripe-modern")(stripeKey, { apiVersion: subscriptionPause.PAUSE_API_VERSION });
 const security = require("../scripts/security/rce.js");
 const commands = require("../scripts/commands.js");
 const { freeSlotCoveredServers } = require("../scripts/freeSlots.js");
@@ -144,7 +147,12 @@ router.get(`/servers`, function (req, res) {
                 }
                 if (item.status == "active" || item.status == "trialing") {
                   hasValidSubscription = true;
-                } else {
+                } else if (item.status === "paused") {
+                  // Customer-paused: data is kept and nothing will be
+                  // deleted, so there is no reset date to count down to.
+                  resetDate = -1;
+                  subscriptionCause = "paused";
+                } else if (subscriptionCause !== "paused") {
                   resetDate = parseInt(item.current_period_end) + 604800;
                   if (item.status === "past_due" || item.status === "unpaid") {
                     subscriptionCause = "payment_failed";
@@ -361,13 +369,10 @@ router.get(`/billing`, function (req, res) {
 
           // Iterate through all customers (up to 5) and fetch their subscriptions
           customers.data.forEach((customer) => {
-            stripe.subscriptions.list(
-              {
-                customer: customer.id,
-                limit: 100,
-                status: 'all',
-              },
-              function (err, subscriptions2) {
+            // Modern client: Stripe only returns billing_mode (and the
+            // paused status) on newer API versions. It no longer takes
+            // callbacks, so adapt the promise to the handler below.
+            const onSubscriptions = function (err, subscriptions2) {
                 completedCustomers++;
                 if (err || !subscriptions2 || !Array.isArray(subscriptions2.data) || subscriptions2.has_more) billingIncomplete = true;
 
@@ -397,6 +402,13 @@ router.get(`/billing`, function (req, res) {
                         cancel_at: subscriptions2.data[i].cancel_at,
                         ended_at: subscriptions2.data[i].ended_at,
                         trial_end: subscriptions2.data[i].trial_end,
+                        // Customer-facing pause state. can_pause is only true for
+                        // flexible subscriptions that Stripe will accept a pause on.
+                        billing_mode: subscriptions2.data[i].billing_mode?.type || "classic",
+                        paused: subscriptions2.data[i].status === "paused",
+                        paused_at: subscriptions2.data[i].status_details?.paused?.transitioned_at || null,
+                        can_pause: subscriptionPause.pauseBlockReason(subscriptions2.data[i]) === null,
+                        pause_blocked_reason: subscriptionPause.pauseBlockReason(subscriptions2.data[i]),
                       });
 
                     } catch {
@@ -436,8 +448,10 @@ router.get(`/billing`, function (req, res) {
                     servers: serversArray,
                   });
                 }
-              }
-            );
+            };
+            subscriptionStripe.subscriptions
+              .list({ customer: customer.id, limit: 100, status: 'all' })
+              .then((list) => onSubscriptions(null, list), (error) => onSubscriptions(error));
           });
         }
       }
@@ -636,6 +650,108 @@ router.post(`/billing/cancel`, async function (req, res) {
   } catch (err) {
     console.log("Error canceling subscription:", err);
     res.status(500).json({ msg: "Failed to cancel subscription" });
+  }
+});
+
+
+// Authenticates a billing request. Unlike the older handlers above this
+// refuses a missing token outright (readJSON returns {} for unknown accounts,
+// so undefined === undefined would otherwise pass).
+function billingAccount(req, res) {
+  let email = req.headers.username;
+  let token = req.headers.token;
+  if (mode === "solo") email = "noemail";
+  const account = readJSON(`accounts/${email}.json`);
+  if (mode !== "solo" && !(typeof token === "string" && token.length > 0 && token === account.token)) {
+    res.status(401).json({ msg: `Invalid credentials.` });
+    return null;
+  }
+  return account;
+}
+
+// Best effort: the pause/resume itself already succeeded in Stripe, and the
+// daily sweep will catch up if this refresh fails.
+async function syncBilling(account) {
+  try {
+    await require("../scripts/utils.js").syncSubscriptionsForEmail(account.email);
+  } catch (e) {
+    console.log("Could not refresh subscription log after pause/resume: " + e.message);
+  }
+}
+
+// True pause: stops invoicing and billing periods until resumed. Only flexible
+// billing-mode subscriptions qualify (see scripts/subscriptionPause.js). The
+// server is stopped by the next subscription sweep and kept, never binned,
+// while the subscription is paused.
+router.post(`/billing/pause`, async function (req, res) {
+  const account = billingAccount(req, res);
+  if (!account) return;
+
+  const { subscriptionId } = req.body || {};
+  if (typeof subscriptionId !== "string" || !subscriptionId) {
+    return res.status(400).json({ msg: "subscriptionId required" });
+  }
+
+  try {
+    const subscription = await findOwnedSubscription(account, subscriptionId);
+    if (!subscription) {
+      return res.status(403).json({ msg: "Subscription does not belong to this account." });
+    }
+    const blocked = subscriptionPause.pauseBlockReason(subscription);
+    if (blocked) return res.status(400).json({ msg: blocked });
+
+    const paused = await pauseStripe.subscriptions.pause(subscriptionId, {});
+    if (paused.status !== "paused") {
+      return res.status(502).json({ msg: "Stripe did not pause this subscription. Please try again or contact support." });
+    }
+    await syncBilling(account);
+    res.status(200).json({
+      status: paused.status,
+      paused_at: paused.status_details?.paused?.transitioned_at || null,
+    });
+  } catch (err) {
+    console.log("Error pausing subscription:", err.message);
+    res.status(500).json({ msg: "Failed to pause subscription" });
+  }
+});
+
+// Resume starts a new billing cycle now and charges the saved payment method.
+// resume_on_payment_success keeps the subscription paused (and the server
+// off) until that charge works, so a declined card never grants free service.
+router.post(`/billing/resume`, async function (req, res) {
+  const account = billingAccount(req, res);
+  if (!account) return;
+
+  const { subscriptionId } = req.body || {};
+  if (typeof subscriptionId !== "string" || !subscriptionId) {
+    return res.status(400).json({ msg: "subscriptionId required" });
+  }
+
+  try {
+    const subscription = await findOwnedSubscription(account, subscriptionId);
+    if (!subscription) {
+      return res.status(403).json({ msg: "Subscription does not belong to this account." });
+    }
+    const blocked = subscriptionPause.resumeBlockReason(subscription);
+    if (blocked) return res.status(400).json({ msg: blocked });
+
+    const resumed = await pauseStripe.subscriptions.resume(subscriptionId, {
+      billing_cycle_anchor: { type: "now" },
+      proration_behavior: "create_prorations",
+      payment_behavior: "resume_on_payment_success",
+    });
+    if (resumed.status !== "active") {
+      // Stripe answers 200 while the resumption invoice is still unpaid.
+      return res.status(402).json({
+        msg: "Your payment method could not be charged, so the subscription is still paused. Update your payment method and try again.",
+        status: resumed.status,
+      });
+    }
+    await syncBilling(account);
+    res.status(200).json({ status: resumed.status });
+  } catch (err) {
+    console.log("Error resuming subscription:", err.message);
+    res.status(500).json({ msg: "Failed to resume subscription" });
   }
 });
 

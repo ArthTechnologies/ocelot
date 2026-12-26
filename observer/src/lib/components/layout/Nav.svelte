@@ -335,7 +335,7 @@
     {/if}
   {:else if server.error.code === 100 || server.error.code === 103 || server.error.code === 104 || server.error.code === 105 || server.error.code === 106}
     <a
-      href="/expired/{parseInt(server.id)}"
+      href={server.error.subscriptionCause === "paused" ? "/billing" : "/expired/" + parseInt(server.id)}
       id="serverCard{parseInt(server.id)}"
       class="neutralGradientStrokeB flex md:max-lg:px-4 gap-2.5 items-center p-3 w-12 sm:w-32 overflow-hidden md:w-full md:min-h-[5.5rem] rounded-lg bg-base-200 cursor-pointer"
     >
