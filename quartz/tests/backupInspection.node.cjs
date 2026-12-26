@@ -232,7 +232,7 @@ test('creation survey is directly available through authenticated read-only MCP'
       });
       const nodeResult = await nodeResponse.json(); assert.equal(nodeResult.result.isError,false);
       const nodeReport=JSON.parse(nodeResult.result.content[0].text);assert.equal(nodeReport.nodeName.status,'unavailable');
-      assert.equal(nodeReport.instances.status!==undefined,true);assert.equal(nodeReport.capacity.status,'ok');assert.equal(nodeReport.capacity.maxServers,8);assert.equal(nodeReport.capacity.numServers,1);assert.equal(nodeReport.capacity.overCapacity,false);
+      assert.equal(nodeReport.instances.status!==undefined,true);assert.equal(nodeReport.capacity.status,'ok');assert.equal(nodeReport.capacity.maxServers,8);assert.equal(nodeReport.capacity.numServers,1);assert.equal(nodeReport.capacity.agentNumServers,1);assert.equal(nodeReport.capacity.overCapacity,false);
       assert.doesNotMatch(JSON.stringify(nodeReport),/secret-fixture/);
       assert.ok(catalog.TOOLS_BY_NAME.get('survey_server_restart'));
       assert.equal((await call(agent, '/server/7/restartSurvey')).status,401);
