@@ -1,3 +1,4 @@
+const { subscriptionPeriodEnd } = require("../../scripts/subscriptionPeriod.js");
 const express = require("express");
 const router = express.Router();
 const fs = require("fs");
@@ -653,7 +654,7 @@ function toSubscriptionLogEntries(subs) {
     return {
       status: sub.status,
       ended_at: sub.ended_at,
-      current_period_end: sub.current_period_end,
+      current_period_end: subscriptionPeriodEnd(sub),
       start_date: sub.start_date,
       productID: price ? price.product : undefined,
       unitAmount: price ? price.unit_amount : undefined,

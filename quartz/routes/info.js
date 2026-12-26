@@ -1,3 +1,4 @@
+const { subscriptionPeriodEnd } = require("../scripts/subscriptionPeriod.js");
 const express = require("express");
 const router = express.Router();
 const fs = require("fs");
@@ -11,6 +12,9 @@ const writeJSON = require("../scripts/utils.js").writeJSON;
 const mode = config.mode;
 const stripeKey = config.stripeKey;
 const stripe = require("stripe")(stripeKey);
+// Use the modern API for subscription mutations without changing the API
+// responses consumed by the older provisioning and checkout flows.
+const subscriptionStripe = require("stripe-modern")(stripeKey, { apiVersion: "2025-06-30.basil" });
 const security = require("../scripts/security/rce.js");
 const commands = require("../scripts/commands.js");
 const { freeSlotCoveredServers } = require("../scripts/freeSlots.js");
@@ -370,7 +374,12 @@ router.get(`/billing`, function (req, res) {
                 if (!err && subscriptions2 && subscriptions2.data) {
                   for (let i in subscriptions2.data) {
                     try {
-                      let plan = subscriptions2.data[i].items.data[0].plan;
+                      const item = subscriptions2.data[i].items.data[0];
+                      const plan = item.price || item.plan;
+                      if (!plan) throw new Error("Subscription item has no price");
+                      const amount = plan.unit_amount ?? plan.amount;
+                      const interval = plan.recurring?.interval ?? plan.interval;
+                      if (!Number.isFinite(amount) || !interval) throw new Error("Subscription price is incomplete");
                       let name = "basic";
                       if (config.plus == plan.product) name = "plus";
                       if (config.premium == plan.product) name = "premium";
@@ -378,13 +387,14 @@ router.get(`/billing`, function (req, res) {
                         id: subscriptions2.data[i].id,
                         name: name,
                         status: subscriptions2.data[i].status,
-                        price: plan.amount / 100,
-                        interval: plan.interval,
+                        price: amount / 100,
+                        interval: interval,
                         currency: plan.currency,
                         created: subscriptions2.data[i].created,
                         canceled_at: subscriptions2.data[i].canceled_at,
                         cancel_at_period_end: subscriptions2.data[i].cancel_at_period_end,
-                        current_period_end: subscriptions2.data[i].current_period_end,
+                        current_period_end: subscriptionPeriodEnd(subscriptions2.data[i]),
+                        cancel_at: subscriptions2.data[i].cancel_at,
                         ended_at: subscriptions2.data[i].ended_at,
                         trial_end: subscriptions2.data[i].trial_end,
                       });
@@ -492,7 +502,7 @@ const planPrices = {
 // Retrieves the subscription and confirms it belongs to this account's
 // Stripe customer, so users can't act on other people's subscriptions.
 async function findOwnedSubscription(account, subscriptionId) {
-  const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  const subscription = await subscriptionStripe.subscriptions.retrieve(subscriptionId);
   const customer = await stripe.customers.retrieve(subscription.customer);
   if (customer.deleted || customer.email !== account.email) return null;
   return subscription;
@@ -561,16 +571,24 @@ router.post(`/billing/changePlan`, async function (req, res) {
       return res.status(400).json({ msg: "Only active subscriptions can change plans." });
     }
 
-    const item = subscription.items.data[0];
-    // Quarterly prices bill every 3 months; keep the same interval on the new plan
-    const interval = item.plan.interval_count === 3 ? "quarterly" : "monthly";
+    const items = subscription.items;
+    if (!items || items.has_more || !Array.isArray(items.data) || items.data.length !== 1) {
+      return res.status(400).json({ msg: "Plan changes require a subscription with one billing item." });
+    }
+    const item = items.data[0];
+    const recurring = item.price?.recurring || item.plan;
+    if (!item.id || !item.price?.id || recurring?.interval !== "month" || ![1, 3].includes(recurring.interval_count)) {
+      return res.status(400).json({ msg: "This subscription's billing interval cannot be changed here." });
+    }
+    // Keep the existing monthly or quarterly interval when changing plans.
+    const interval = recurring.interval_count === 3 ? "quarterly" : "monthly";
     const newPriceId = planPrices[newPlan][interval];
 
     if (item.price.id === newPriceId) {
       return res.status(400).json({ msg: "Subscription is already on that plan." });
     }
 
-    const updated = await stripe.subscriptions.update(subscriptionId, {
+    const updated = await subscriptionStripe.subscriptions.update(subscriptionId, {
       items: [{ id: item.id, price: newPriceId }],
       proration_behavior: "create_prorations",
     });
@@ -605,14 +623,15 @@ router.post(`/billing/cancel`, async function (req, res) {
       return res.status(400).json({ msg: "Subscription is already canceled." });
     }
 
-    const updated = await stripe.subscriptions.update(subscriptionId, {
+    const updated = await subscriptionStripe.subscriptions.update(subscriptionId, {
       cancel_at_period_end: true,
       ...(typeof reason === "string" ? { cancellation_details: { comment: reason } } : {}),
     });
     res.status(200).json({
       status: updated.status,
       cancel_at_period_end: updated.cancel_at_period_end,
-      current_period_end: updated.current_period_end,
+      current_period_end: subscriptionPeriodEnd(updated),
+      cancel_at: updated.cancel_at,
     });
   } catch (err) {
     console.log("Error canceling subscription:", err);

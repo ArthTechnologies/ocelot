@@ -217,12 +217,16 @@
       : [...selectedCancelReasons, reason];
   }
 
+  function hasScheduledCancellation(subscription: any) {
+    return subscription.cancel_at_period_end === true || Number(subscription.cancel_at) > 0;
+  }
+
   function canCancel(subscription: any) {
     return (
       (subscription.status === "active" ||
         subscription.status === "trialing" ||
         subscription.status === "past_due") &&
-      !subscription.cancel_at_period_end
+      !hasScheduledCancellation(subscription)
     );
   }
 
@@ -262,7 +266,7 @@
 
       const data = await response.json();
 
-      if (response.ok && data.cancel_at_period_end) {
+      if (response.ok && hasScheduledCancellation(data)) {
         alert("Your subscription will cancel at the end of the current billing period.", "success");
         showCancelModal = false;
         cancelTarget = null;
@@ -657,9 +661,9 @@
                     {#if subscription.status === 'canceled'}
                       <span class="dot">·</span>
                       Ended {formatDate(subscription.ended_at || subscription.canceled_at)}
-                    {:else if subscription.cancel_at_period_end}
+                    {:else if hasScheduledCancellation(subscription)}
                       <span class="dot">·</span>
-                      Cancels {formatDate(subscription.current_period_end)}
+                      Cancels {formatDate(subscription.cancel_at || subscription.current_period_end)}
                     {:else if subscription.status === 'trialing' && subscription.trial_end}
                       <span class="dot">·</span>
                       <span class="text-sky-300/90">Free trial ends {formatDate(subscription.trial_end)}</span>

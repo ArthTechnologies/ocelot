@@ -1,3 +1,4 @@
+const { subscriptionPeriodEnd } = require("./subscriptionPeriod.js");
 const fs = require("fs");
 const commands = require("./commands.js");
 const config = getConfig();
@@ -109,7 +110,7 @@ async function fetchSubscriptionsForEmail(email) {
       subscriptions.push({
         status: sub.status,
         ended_at: sub.ended_at,
-        current_period_end: sub.current_period_end,
+        current_period_end: subscriptionPeriodEnd(sub),
         start_date: sub.start_date,
         productID: price?.product,
         unitAmount: price?.unit_amount,
@@ -304,6 +305,12 @@ async function enforceSubscription(entry) {
 
   if (isActiveSubscription) {
     console.log("Server " + entry.serverId + " has an active subscription.");
+    return;
+  }
+
+  // Without a trustworthy period end, do not stop or archive customer data.
+  if (latestEndDate <= 0) {
+    console.log("Skipping server " + entry.serverId + ": subscription end is unknown.");
     return;
   }
 
