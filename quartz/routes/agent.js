@@ -524,19 +524,35 @@ router.get("/account/logs", (req, res) => {
   if (includeLinked) {
     files = accountLinking.getLinkedAccountFiles(stem, found.data);
   }
+  // accountId is derived from only the first seven characters of the login
+  // name, so two customers can share one. Count how many existing account
+  // files claim each id: entries are always filtered to the requested account
+  // file stem, and entries with no stem are shown only when the id is unique.
+  const idCounts = {};
+  for (const f of fs.existsSync("accounts") ? fs.readdirSync("accounts") : []) {
+    if (!f.endsWith(".json")) continue;
+    const id = readJSON(`accounts/${f}`).accountId;
+    if (id) idCounts[id] = (idCounts[id] || 0) + 1;
+  }
   const accounts = [];
   const seen = new Set();
   for (const file of files) {
     const data = file === found.file ? found.data : readJSON(`accounts/${file}`);
     const id = data && data.accountId;
-    const entry = { account: file.replace(/\.json$/, ""), accountId: id || null };
+    const fileStem = file.replace(/\.json$/, "");
+    const entry = { account: fileStem, accountId: id || null };
     if (!id) {
       accounts.push({ ...entry, total: 0, returned: 0, entries: [], note: "account has no accountId, so no log is kept" });
       continue;
     }
-    if (seen.has(id)) continue;
-    seen.add(id);
-    accounts.push({ ...entry, ...customerLog.read(id, opts) });
+    if (seen.has(id + "\u0000" + fileStem)) continue;
+    seen.add(id + "\u0000" + fileStem);
+    const shared = idCounts[id] > 1;
+    accounts.push({
+      ...entry,
+      ...(shared ? { sharedAccountId: true, note: "another account on this node has the same accountId; only entries recorded for this account are shown" } : {}),
+      ...customerLog.read(id, { ...opts, account: fileStem, includeUnattributed: !shared }),
+    });
   }
   res.json({ email: found.data.email || null, linked: includeLinked, accounts });
 });

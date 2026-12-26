@@ -574,7 +574,7 @@ router.post(`/billing/changePlan`, async function (req, res) {
 
   const { subscriptionId, newPlan } = req.body || {};
   // Customer event log (after authentication). Settled from the response.
-  const log = customerLog.begin(account.accountId, "subscription.changePlan", {
+  const log = customerLog.begin({ accountId: account.accountId, account: email }, "subscription.changePlan", {
     subscriptionId: typeof subscriptionId === "string" ? subscriptionId : null,
     newPlan: typeof newPlan === "string" ? newPlan : null,
   }).trackResponse(res);
@@ -633,7 +633,7 @@ router.post(`/billing/cancel`, async function (req, res) {
   }
 
   const { subscriptionId, reason } = req.body || {};
-  const log = customerLog.begin(account.accountId, "subscription.cancel", {
+  const log = customerLog.begin({ accountId: account.accountId, account: email }, "subscription.cancel", {
     subscriptionId: typeof subscriptionId === "string" ? subscriptionId : null,
     reasonProvided: typeof reason === "string" && reason.length > 0,
   }).trackResponse(res);
@@ -702,8 +702,9 @@ router.post(`/billing/pause`, async function (req, res) {
   const account = billingAccount(req, res);
   if (!account) return;
 
+  const email = mode === "solo" ? "noemail" : req.headers.username;
   const { subscriptionId } = req.body || {};
-  const log = customerLog.begin(account.accountId, "subscription.pause", {
+  const log = customerLog.begin({ accountId: account.accountId, account: email }, "subscription.pause", {
     subscriptionId: typeof subscriptionId === "string" ? subscriptionId : null,
   }).trackResponse(res);
   if (typeof subscriptionId !== "string" || !subscriptionId) {
@@ -743,8 +744,9 @@ router.post(`/billing/resume`, async function (req, res) {
   const account = billingAccount(req, res);
   if (!account) return;
 
+  const email = mode === "solo" ? "noemail" : req.headers.username;
   const { subscriptionId } = req.body || {};
-  const log = customerLog.begin(account.accountId, "subscription.resume", {
+  const log = customerLog.begin({ accountId: account.accountId, account: email }, "subscription.resume", {
     subscriptionId: typeof subscriptionId === "string" ? subscriptionId : null,
   }).trackResponse(res);
   if (typeof subscriptionId !== "string" || !subscriptionId) {

@@ -170,3 +170,72 @@ test('GET /agent/account/logs is admin-gated, linked-aware, and exposed as an MC
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// accountId is "acc_" + base64url(node*email:<first 7 login chars>), so two
+// customers can legitimately share one. Their logs live in one file (the id
+// stays in the filename) but every entry carries the account file stem and
+// readers filter on it.
+test('colliding accountIds never mix or expose distinct customers\' logs', async () => {
+  const cwd = process.cwd();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ocelot-customerlogcollide-'));
+  try {
+    process.chdir(tmp);
+    fs.mkdirSync('accounts');
+    const w = (n, o) => fs.writeFileSync(`accounts/${n}.json`, JSON.stringify(o));
+    const SHARED = 'acc_c2hhcmVk';
+    w('email:admin', { token: 'test-token', adminAccess: true, accountId: 'acc_admin' });
+    w('email:johnsmith@gmail.com', { email: 'john@gmail.com', accountId: SHARED, servers: ['3'] });
+    w('email:johnsmith@yahoo.com', { email: 'john@yahoo.com', accountId: SHARED, servers: ['4'] });
+    w('email:unique@x.com', { email: 'u@x.com', accountId: 'acc_unique', servers: [] });
+
+    const begin = (stem, event) => { const h = customerLog.begin({ accountId: SHARED, account: stem }, event, { serverId: '1' }); h.finish('success'); };
+    begin('email:johnsmith@gmail.com', 'server.create');
+    begin('email:johnsmith@yahoo.com', 'server.delete');
+    customerLog.record(SHARED, { event: 'server.trash', phase: 'outcome', outcome: 'success' }); // no stem: legacy/unattributed
+    customerLog.record('acc_unique', { event: 'server.create', phase: 'outcome', outcome: 'success' }); // unattributed but id is unique
+
+    assert.equal(customerLog.read(SHARED).total >= 5, true, 'one file holds all entries (id stays in the filename)');
+    assert.ok(fs.existsSync(`logs/customerlogs/${SHARED}.json`));
+
+    const agent = loadAgent();
+    const admin = { username: 'email:admin', token: 'test-token' };
+    const gmail = await call(agent, '/account/logs?account=email:johnsmith@gmail.com&linked=false', admin);
+    const yahoo = await call(agent, '/account/logs?account=email:johnsmith@yahoo.com&linked=false', admin);
+    const events = r => r.body.accounts[0].entries.map(e => e.event).sort();
+    assert.equal(events(gmail).join(), 'server.create,server.create');
+    assert.equal(events(yahoo).join(), 'server.delete,server.delete');
+    for (const r of [gmail, yahoo]) {
+      assert.equal(r.body.accounts[0].sharedAccountId, true);
+      assert.ok(r.body.accounts[0].note);
+      assert.ok(r.body.accounts[0].entries.every(e => e.event !== 'server.trash'), 'unattributed entries are withheld on a shared id');
+    }
+    assert.ok(!JSON.stringify(gmail.body).includes('yahoo'), 'no trace of the other customer');
+    assert.ok(!JSON.stringify(yahoo.body).includes('gmail'));
+
+    // A unique id still shows its unattributed entries and is not flagged.
+    const uniq = await call(agent, '/account/logs?account=email:unique@x.com&linked=false', admin);
+    assert.equal(uniq.body.accounts[0].entries.length, 1);
+    assert.ok(!uniq.body.accounts[0].sharedAccountId);
+
+    // read() filter and findOwnerStem unit behaviour
+    assert.equal(customerLog.read(SHARED, { account: 'email:johnsmith@yahoo.com' }).entries.length, 2);
+    assert.equal(customerLog.read(SHARED, { account: 'email:johnsmith@yahoo.com', includeUnattributed: true }).entries.length, 3);
+    assert.equal(customerLog.findOwnerStem('acc_unique', '9'), null);
+    w('email:unique@x.com', { email: 'u@x.com', accountId: 'acc_unique', servers: ['9'] });
+    assert.equal(customerLog.findOwnerStem('acc_unique', '9'), 'email:unique@x.com');
+    assert.equal(customerLog.findOwnerStem(SHARED, '3'), 'email:johnsmith@gmail.com');
+    w('email:johnsmith@yahoo.com', { email: 'john@yahoo.com', accountId: SHARED, servers: ['3'] });
+    assert.equal(customerLog.findOwnerStem(SHARED, '3'), null, 'ambiguous owner is not guessed');
+
+    // Linked-account access still works: a customer's other login with another id.
+    w('discord:john', { email: 'john@gmail.com', accountId: 'acc_disc', servers: [] });
+    customerLog.record('acc_disc', { event: 'server.delete', phase: 'outcome', outcome: 'success', account: 'discord:john' });
+    const linked = await call(agent, '/account/logs?email=john@gmail.com', admin);
+    const stems = linked.body.accounts.map(a => a.account).sort();
+    assert.equal(JSON.stringify(stems), JSON.stringify(['discord:john', 'email:johnsmith@gmail.com']));
+    assert.ok(!JSON.stringify(linked.body).includes('yahoo'));
+  } finally {
+    process.chdir(cwd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

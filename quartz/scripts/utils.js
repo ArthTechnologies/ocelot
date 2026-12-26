@@ -242,6 +242,7 @@ function moveServerToTrashbin(entry) {
       markServerFreed(entry);
       customerLog.record(entry.accountId, {
         event: "server.trash",
+        account: String(entry.owner).split(".json")[0],
         phase: "outcome",
         outcome: "success",
         serverId: String(entry.serverId),
@@ -268,6 +269,7 @@ function moveServerToTrashbin(entry) {
     console.log(e);
     customerLog.record(entry.accountId, {
       event: "server.trash",
+      account: String(entry.owner).split(".json")[0],
       phase: "outcome",
       outcome: "failure",
       serverId: String(entry.serverId),

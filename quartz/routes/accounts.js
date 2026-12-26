@@ -95,10 +95,11 @@ function writeAccount(id, username, billingEmail, servers, stripeServers, freeSe
 // Customer event log: deleting a login deletes every server it lists, which
 // is a server deletion the customer (or support) may later ask about. The log
 // file is keyed by accountId, so it outlives the account file that is removed.
-function recordAccountDeletion(account, loginType) {
+function recordAccountDeletion(account, loginType, stem) {
   const serverIds = Array.isArray(account.servers) ? account.servers.map(String) : [];
   customerLog.record(account.accountId, {
     event: "server.delete",
+    account: stem,
     phase: "outcome",
     outcome: "success",
     via: "account-delete",
@@ -250,7 +251,7 @@ Router.delete("/email", (req, res) => {
 
   if (validToken(token, account)) {
     if (account.password == files.hash(password, account.salt).split(":")[1]) {
-      recordAccountDeletion(account, "email");
+      recordAccountDeletion(account, "email", require("path").basename(emailPath, ".json"));
       for (let i in account.servers) {
         files.removeDirectoryRecursiveAsync("servers/" + account.servers[i]);
       }
@@ -495,7 +496,7 @@ Router.delete("/discord", (req, res) => {
   let account = readJSON(discordPath);
 
   if (validToken(token, account)) {
-    recordAccountDeletion(account, "discord");
+    recordAccountDeletion(account, "discord", require("path").basename(discordPath, ".json"));
     for (let i in account.servers) {
       files.removeDirectoryRecursiveAsync("servers/" + account.servers[i]);
     }
@@ -727,7 +728,7 @@ Router.delete("/google", (req, res) => {
 
     if (validToken(token, account)) {
       // Delete all user's servers
-      recordAccountDeletion(account, "google");
+      recordAccountDeletion(account, "google", require("path").basename(googlePath, ".json"));
       for (let i in account.servers) {
         files.removeDirectoryRecursiveAsync("servers/" + account.servers[i]);
       }

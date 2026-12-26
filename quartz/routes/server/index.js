@@ -906,7 +906,7 @@ router.post(`/new/:id`, function (req, res) {
       // Customer event log (support diagnostics). Only after authentication, so
       // an unauthenticated caller cannot write entries into someone's log.
       // Every later res.status(...).json(...) settles the outcome entry.
-      createLog = customerLog.begin(account.accountId, "server.create", {
+      createLog = customerLog.begin({ accountId: account.accountId, account: email }, "server.create", {
         serverId: String(id),
         name: req.body && req.body.name,
         software: req.body && req.body.software,
@@ -1153,7 +1153,16 @@ router.delete(`/:id`, function (req, res) {
     if (utils.hasAccess(token, account, req.params.id)) {
       // Customer event log: the acting account and, when different, the owner.
       deleteLog = customerLog.begin(
-        [account.accountId, server.accountId],
+        [
+          { accountId: account.accountId, account: email },
+          {
+            accountId: server.accountId,
+            account:
+              server.accountId === account.accountId
+                ? email
+                : customerLog.findOwnerStem(server.accountId, req.params.id),
+          },
+        ],
         "server.delete",
         {
           serverId: String(req.params.id),
