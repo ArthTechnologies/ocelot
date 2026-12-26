@@ -781,51 +781,9 @@ router.get(`/jarsIndex`, function (req, res) {
 });
 
 router.get(`/capacity`, function (req, res) {
-  let maxServers = parseInt(config.maxServers);
-  let numServers = 0;
-  let folders = [];
-  fs.readdirSync("servers").forEach((file) => {
-    if (fs.existsSync(`servers/${file}/server.json`)) {
-      try {
-        if (!readJSON(`servers/${file}/server.json`).adminServer) {
-          numServers++;
-          folders.push(file + ":normal");
-        } else {
-          folders.push(file + ":admin");
-        }
-      } catch (e) {
-        console.log(e);
-        folders.push(file + ":error");
-      }
-    } else {
-      let foundOwner = false;
-      try {
-        for (let i in fs.readdirSync(`accounts`)) {
-          if (
-            !fs.readdirSync(`accounts`)[i].includes("swp") &&
-            readJSON(
-              `accounts/${fs.readdirSync(`accounts`)[i]}`
-            ).servers.includes(file)
-          ) {
-            folders.push(file + ":normal");
-            foundOwner = true;
-            break;
-          }
-        }
-      } catch (e) {}
-      if (!foundOwner) {
-        folders.push(file + ":error");
-      }
-      numServers++;
-    }
-  });
-  console.log("numServers:" + numServers);
-  res.status(200).json({
-    atCapacity: numServers >= maxServers,
-    numServers: numServers,
-    maxServers: maxServers,
-    folders: folders,
-  });
+  const result = require("../scripts/dashboardCapacity.js").compute({ fs, readJSON, maxServers: config.maxServers });
+  console.log("numServers:" + result.numServers);
+  res.status(200).json(result);
 });
 
 router.get(`/accounts`, function (req, res) {

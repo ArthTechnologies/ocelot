@@ -15,7 +15,7 @@ if (typeof globalThis.crypto === 'undefined') globalThis.crypto = require('node:
 
 function loadAgent(logs) {
   const file = path.join(__dirname, '../routes/agent.js');
-  const utils = { getConfig: () => ({ mode: 'provider', stripeKey: 'unused' }),
+  const utils = { getConfig: () => ({ mode: 'provider', stripeKey: 'unused', maxServers: '8' }),
     readJSON: filename => { try { return JSON.parse(fs.readFileSync(filename)); } catch { return {}; } } };
   const sandbox = { module: { exports: {} }, console: { log: line => logs.push(line), error: () => {} },
     require: name => {
@@ -26,6 +26,8 @@ function loadAgent(logs) {
       if (name.endsWith('/backupInspection.js')) return inspection;
       if (name.endsWith('/serverCreationSurvey.js')) return require('../scripts/serverCreationSurvey.js');
       if (name.endsWith('/nodeInstanceStatus.js')) return require('../scripts/nodeInstanceStatus.js');
+      if (name.endsWith('/nodeCapacityStatus.js')) return require('../scripts/nodeCapacityStatus.js');
+      if (name.endsWith('/staffCloneSlots.js')) return require('../scripts/staffCloneSlots.js');
       if (name.endsWith('/joinabilityProbe.js')) return require('../scripts/joinabilityProbe.js');
       if (name.endsWith('/serverRestartSurvey.js')) return { survey: async ({id}) => ({ id, status:'fixture' }) };
       if (name.endsWith('/sftpSurvey.js')) return { survey: async ({id,accountName}) => ({ id, account:accountName, status:'fixture' }) };
@@ -230,6 +232,7 @@ test('creation survey is directly available through authenticated read-only MCP'
       });
       const nodeResult = await nodeResponse.json(); assert.equal(nodeResult.result.isError,false);
       const nodeReport=JSON.parse(nodeResult.result.content[0].text);assert.equal(nodeReport.nodeName.status,'unavailable');
+      assert.equal(nodeReport.instances.status!==undefined,true);assert.equal(nodeReport.capacity.status,'ok');assert.equal(nodeReport.capacity.maxServers,8);assert.equal(nodeReport.capacity.numServers,1);assert.equal(nodeReport.capacity.agentNumServers,1);assert.equal(nodeReport.capacity.overCapacity,false);
       assert.doesNotMatch(JSON.stringify(nodeReport),/secret-fixture/);
       assert.ok(catalog.TOOLS_BY_NAME.get('survey_server_restart'));
       assert.equal((await call(agent, '/server/7/restartSurvey')).status,401);

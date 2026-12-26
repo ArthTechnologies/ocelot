@@ -1574,7 +1574,12 @@ router.get("/modpack/checkOne/progress", (req, res) => {
 
 // UI: "Node > Quartz Instance Status"
 router.get("/node/instance-status", (req, res) => {
-  try { res.json(require("../scripts/nodeInstanceStatus.js").survey()); }
+  try {
+    const report = require("../scripts/nodeInstanceStatus.js").survey();
+    // Same calculation as the dashboard's GET /info/capacity; agentNumServers is the (different) get_node_capacity count.
+    report.capacity = require("../scripts/nodeCapacityStatus.js").survey({ config, fsModule: fs, readJSON: utils.readJSON, agentCount: countCapacityServers });
+    res.json(report);
+  }
   catch (_) { res.status(503).json({error:"instance_status_unavailable"}); }
 });
 

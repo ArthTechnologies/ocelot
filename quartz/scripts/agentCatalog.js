@@ -523,7 +523,7 @@ const TOOLS = [
   // -------------------------------------------------------------------------
   {
     id:"node-instance-status", name:"get_node_instance_status", title:"Node > Quartz Instance Status",
-    description:"Read-only node-name presence and bounded local Quartz process inspection. Reports observed independent supervisors and autorestart launchers, including positive findings with incomplete visibility. Unknown is not healthy. A configured name is not identity validation; process arguments and configuration are not exposed.",
+    description:"Read-only node-name presence and bounded local Quartz process inspection. Reports observed independent supervisors and autorestart launchers, including positive findings with incomplete visibility. Also returns capacity (the dashboard's own /info/capacity calculation; agentNumServers is the separate get_node_capacity count): status ok/at_capacity/over_capacity/unknown, atCapacity (numServers >= maxServers, as the dashboard) and overCapacity (numServers > maxServers); unavailable or invalid data is unknown. Unknown is not healthy. A configured name is not identity validation; process arguments and configuration are not exposed.",
     route:"/node/instance-status", inputSchema:{type:"object",properties:{}},
   },
   {
