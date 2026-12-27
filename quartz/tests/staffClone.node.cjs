@@ -775,7 +775,7 @@ test('a source file that grows after the scan stops the copy at its reservation;
 
 test('refresh keeps a manually running clone attached; the persisted auto-start list never records it', inTemp(async () => {
   const mcSource = fs.readFileSync(path.join(__dirname, '../scripts/mc.js'), 'utf8');
-  const snapStart = mcSource.indexOf('function snapshotForRefresh()');
+  const snapStart = mcSource.indexOf('function snapshotForRefresh(');
   const snapBody = mcSource.slice(snapStart, mcSource.indexOf('function restoreAfterRefresh', snapStart));
   fs.mkdirSync('servers/5'); fs.mkdirSync('servers/51000');
   const sandbox = {

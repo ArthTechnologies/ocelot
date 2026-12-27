@@ -31,40 +31,113 @@ function runGit(args) {
   });
 }
 
-function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh = refreshCode,
+function describeBlocker(b) {
+  const where = b.serverId ? ` (server/slot ${b.serverId})` : '';
+  return `[${b.status}] ${b.kind}${where}: ${b.detail}`;
+}
+
+// Every reason a refresh cannot proceed, each with what it is, which server or
+// job it concerns, and whether to wait (active), expect self-recovery
+// (recovering) or investigate (needs_investigation).
+function collectBlockers(current) {
+  const found = [];
+  const add = (kind, status, detail, serverId = null) => found.push({ kind, status, detail, serverId });
+  const backups = current.backups.getProgressSummary();
+  if (current.modpackChecker.isRunning()) add('modpack_check', 'active', 'A modpack check is running.');
+  if (current.scraper.isRunning()) add('jar_scrape', 'active', 'A jar download/scrape is running.');
+  if (backups.cycle.running) add('backup_cycle', 'active', 'A backup cycle is running.');
+  for (const server of backups.servers.filter(item => item.status === 'in_progress')) {
+    add('backup', 'active', 'A backup is in progress.', server.id !== undefined ? String(server.id) : null);
+  }
+  if (current.staffClone && current.staffClone.hasActiveJobs()) add('staff_clone', 'active', 'Wait for staff clone jobs to finish.');
+  const probe = current.geyserProbe;
+  if (probe) {
+    if (typeof probe.blockers === 'function') found.push(...probe.blockers());
+    else if (probe.hasActiveJobs()) add('geyser_probe', 'active', 'A Geyser probe is active or its cleanup is unresolved.');
+  }
+  return found;
+}
+
+// Synchronous check used by every refresh path: clears proven-stale states,
+// then refuses with the structured blocker list if anything remains.
+function gateRuntime(current, refresh, staleStates) {
+  const cleared = staleStates.reconcile(current.mc);
+  const blockers = collectBlockers(current);
+  for (const item of cleared.blockers) {
+    blockers.push({ kind: 'server_state', status: item.status, serverId: item.serverId,
+      detail: `Server is ${item.state} and cannot be proven idle: ${item.reason}` });
+  }
+  if (blockers.length) throw new Error(refusalFor(blockers).reason);
+  refresh.preflight(current.mc, current.ftp, current.config);
+  return cleared.reconciled;
+}
+function refusalFor(blockers) {
+  return { ok: false, blockers,
+    reason: `Wait for ${blockers.length} blocker(s) to finish or be resolved before refreshing: ${blockers.map(describeBlocker).join('; ')}` };
+}
+
+// The operator console's `refreshCode` command: same evaluation and the same
+// immediate recheck, with the snapshot and exit in one synchronous step.
+function runLocalRefresh({ runtime: current, refresh = refreshCode, staleStates = require('./staleRuntimeStates'),
   exit = code => process.exit(code), log = console } = {}) {
+  if (refresh.load()) throw new Error('An existing refresh handoff needs recovery first.');
+  gateRuntime(current, refresh, staleStates);
+  refresh.prepare(current.mc, current.ftp, current.config);
+  log.log('Refreshing Quartz code; Minecraft and FTP containers remain running.');
+  exit(75);
+}
+
+function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh = refreshCode,
+  exit = code => process.exit(code), log = console, staleStates = require('./staleRuntimeStates') } = {}) {
   let pending = false;
 
-  function checkRuntime() {
+  function currentRuntime() {
     const current = getRuntime();
     if (!current) throw new Error('Quartz refresh runtime is not ready. Start with node run.js.');
     if (refresh.load()) throw new Error('An existing refresh handoff needs recovery first.');
-    const backups = current.backups.getProgressSummary();
-    if (current.modpackChecker.isRunning() || current.scraper.isRunning() || backups.cycle.running ||
-        backups.servers.some(server => server.status === 'in_progress') ||
-        (current.staffClone && current.staffClone.hasActiveJobs()) ||
-        (current.geyserProbe && current.geyserProbe.hasActiveJobs())) {
-      throw new Error('Wait for modpack checks, downloads, backups, staff clone jobs and Geyser probes to finish before refreshing.');
-    }
     return current;
+  }
+  const refusal = refusalFor;
+
+  // Read-only view. Stale starting/stopping/installing states proven idle are
+  // reported but do not block: execution clears them and rechecks.
+  function review(current) {
+    const blockers = collectBlockers(current);
+    const stale = staleStates.inspect(current.mc);
+    for (const item of stale.filter(entry => !entry.proven)) {
+      blockers.push({ kind: 'server_state', status: item.status, serverId: item.serverId,
+        detail: `Server is ${item.state} and cannot be proven idle: ${item.reason}` });
+    }
+    return { blockers, reconcilable: stale.filter(entry => entry.proven) };
   }
 
   async function inspect() {
     try {
-      const current = checkRuntime();
+      const current = currentRuntime();
+      const { blockers, reconcilable } = review(current);
+      if (blockers.length) return refusal(blockers);
       // Read-only container validation. A proposal must not write the recovery checkpoint.
-      refresh.preflight(current.mc, current.ftp, current.config);
+      refresh.preflight(current.mc, current.ftp, current.config, { skipServers: reconcilable.map(item => item.serverId) });
       const branch = await git(['symbolic-ref', '--short', 'HEAD']);
       const upstream = await git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']);
       const dirty = await git(['status', '--porcelain', '--untracked-files=no']);
       if (dirty) return { ok: false, reason: 'The node has local tracked changes. Commit or resolve them before refreshing.' };
       const ahead = await git(['rev-list', '--count', '@{upstream}..HEAD']);
       if (Number(ahead) > 0) return { ok: false, reason: 'The node has local commits ahead of its upstream. Resolve them before refreshing.' };
+      const staleNote = reconcilable.length
+        ? ` Clears stale panel states first (proven idle: ${reconcilable.map(item => `server ${item.serverId} ${item.state}`).join(', ')}); no process is killed.` : '';
       return { ok: true, branch, upstream, currentCommit: await git(['rev-parse', 'HEAD']), reversible: false,
-        effect: `Runs git pull --ff-only on ${branch} from ${upstream}, then reloads Quartz while keeping Minecraft and FTP containers running. The panel/API is briefly unavailable. Does not install dependencies or build Observer.` };
+        staleStates: reconcilable.map(({ serverId, state }) => ({ serverId, state })),
+        effect: `Runs git pull --ff-only on ${branch} from ${upstream}, then reloads Quartz while keeping Minecraft and FTP containers running. The panel/API is briefly unavailable. Does not install dependencies or build Observer.${staleNote}` };
     } catch (error) {
       return { ok: false, reason: error.message };
     }
+  }
+
+  // Synchronous gate used right before the pull, after it, and in the reload tick.
+  function gate() {
+    const current = currentRuntime();
+    return { current, cleared: gateRuntime(current, refresh, staleStates) };
   }
 
   return {
@@ -81,14 +154,15 @@ function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh
       try {
         const checked = await inspect();
         if (!checked.ok) throw new Error(checked.reason);
+        // Clear proven-stale states and recheck everything immediately before pulling.
+        const { cleared } = gate();
         await git(['pull', '--ff-only']);
         const commit = await git(['rev-parse', 'HEAD']);
         // Recheck runtime state after the network operation, before acknowledging.
-        const current = checkRuntime();
-        refresh.preflight(current.mc, current.ftp, current.config);
+        gate();
         context.afterResponse(() => {
           try {
-            const latest = checkRuntime();
+            const { current: latest } = gate();
             refresh.prepare(latest.mc, latest.ftp, latest.config);
             log.log(`Refreshing Quartz after git pull (${commit}); Minecraft and FTP containers remain running.`);
             // No event-loop gap between the final snapshot and exit.
@@ -98,7 +172,7 @@ function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh
             log.error('node.refreshCode reload cancelled after git pull:', error.message);
           }
         });
-        return { done: false, accepted: true, pulled: true, previousCommit: checked.currentCommit, commit,
+        return { done: false, accepted: true, pulled: true, previousCommit: checked.currentCommit, commit, clearedStaleStates: cleared,
           detail: 'Git pull completed. Quartz reload is queued after this response. Verify the node becomes available again; inspect node logs if reload is cancelled or startup fails.' };
       } catch (error) {
         pending = false;
@@ -108,4 +182,4 @@ function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh
   };
 }
 
-module.exports = { configure, responseContext, createRefreshAction };
+module.exports = { configure, responseContext, createRefreshAction, collectBlockers, runLocalRefresh };

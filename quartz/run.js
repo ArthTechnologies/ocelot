@@ -476,18 +476,11 @@ process.stdin.on("data", (data) => {
       process.exit(0);
     case "refreshCode":
       try {
-        const backupStatus = backups.getProgressSummary();
-        if (modpackChecker.isRunning() || scraper.isRunning() || backupStatus.cycle.running ||
-            backupStatus.servers.some(server => server.status === 'in_progress') ||
-            require("./scripts/staffClone.js").getDefault().hasActiveJobs() ||
-            require("./scripts/geyserProbe.js").getDefault().hasActiveJobs()) {
-          throw new Error("Wait for modpack checks, downloads, backups, staff clone jobs and Geyser probes to finish before refreshing.");
-        }
-        refreshCode.prepare(f, ftp, config);
-        console.log("Refreshing Quartz code; Minecraft and FTP containers remain running.");
-        // Exit synchronously: no requests or timer callbacks can mutate the
-        // runtime between the snapshot and the supervisor's replacement.
-        process.exit(75);
+        require("./scripts/nodeRefreshAction.js").runLocalRefresh({
+          runtime: { mc: f, ftp, config, backups, modpackChecker, scraper,
+            staffClone: require("./scripts/staffClone.js").getDefault(),
+            geyserProbe: require("./scripts/geyserProbe.js").getDefault() },
+        });
       } catch (error) {
         console.error("refreshCode cancelled:", error.message);
       }
