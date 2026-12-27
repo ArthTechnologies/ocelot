@@ -81,7 +81,6 @@ const autoupdate = require("./scripts/autoupdate.js");
 const modpackChecker = require("./scripts/modpackChecker.js");
 const { isIsolatedSlot } = require("./scripts/staffCloneSlots.js");
 const startFailure = require("./scripts/startFailure.js");
-const readJSONChecked = utils.readJSONChecked;
 const { createStartQueue } = require("./scripts/startQueue.js");
 
 
@@ -189,6 +188,7 @@ if (!fs.existsSync("./backup/disabledServers")) {
 
 const utils = require("./scripts/utils.js");
 const readJSON = utils.readJSON;
+const readJSONChecked = utils.readJSONChecked;
 
 const writeJSON = utils.writeJSON;
 const checkSubscriptions = utils.checkSubscriptions;
@@ -940,6 +940,12 @@ for (let i in data.serverStates) {
       };
     }
     
+    // Records from before stop intent existed: a stopped server with no failure
+    // evidence was stopped on purpose, so do not start it from a stale flag.
+    if (startFailure.migrateLegacyStop(data.serverStateDetails[id], state, f.getLastStartFailure(id))) {
+      console.log(`Server ${id} has a stale shouldBeRunning flag and no failures; treating it as deliberately stopped.`);
+    }
+
     // Check if server should be running (either was running or is marked as
     // shouldBeRunning). A recorded deliberate stop always wins: a server the
     // customer stopped must not come back after a Quartz restart.

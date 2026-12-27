@@ -274,7 +274,23 @@ function watchdogStep(previous, input) {
   return { details: d, action };
 }
 
+// Boot-time migration for records written before stop intent existed. Back
+// then Stop never cleared shouldBeRunning, so a server stopped just before the
+// upgrade would be started again on the first boot. A stopped server with no
+// failure evidence at all (no recorded start failure, no failure count) was
+// stopped on purpose, so clear its flag. Returns true when it did.
+function migrateLegacyStop(details, savedState, lastStartFailure) {
+  if (!details || details.deliberateStopAt) return false;
+  if (savedState === "true" || !details.shouldBeRunning) return false;
+  if (details.gaveUp || details.lastStartFailure || lastStartFailure) return false;
+  if (details.nextRetryAt) return false; // a retry is already scheduled
+  details.shouldBeRunning = false;
+  details.legacyStopAssumed = true;
+  return true;
+}
+
 module.exports = {
+  migrateLegacyStop,
   validateStartupFlags,
   takeContainerId,
   createContainerOutputReader,

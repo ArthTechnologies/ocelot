@@ -217,3 +217,26 @@ test('failure banner keeps the watchdog give-up status with an in-memory failure
   vm.runInNewContext(src.slice(from,to)+'\nthis.displayed=displayedStartFailure;',context);
   assert.equal(context.displayed('7').gaveUp,300);assert.equal(context.displayed('7').message,'Invalid flag');
 });
+
+test('legacy stopped server with a stale flag and no failures is not auto-started', () => {
+  const d = { shouldBeRunning: true, failureCount: 0, lastFailure: null };
+  assert.equal(sf.migrateLegacyStop(d, 'false', null), true);
+  assert.equal(d.shouldBeRunning, false);
+  // evidence of a crash, a scheduled retry, a recorded stop or a running server: untouched
+  for (const [det, st, fail] of [
+    [{ shouldBeRunning: true, lastStartFailure: { at: 1 } }, 'false', null],
+    [{ shouldBeRunning: true }, 'false', { at: 1 }],
+    [{ shouldBeRunning: true, nextRetryAt: 5 }, 'false', null],
+    [{ shouldBeRunning: true, deliberateStopAt: 5 }, 'false', null],
+    [{ shouldBeRunning: true }, 'true', null],
+  ]) assert.equal(sf.migrateLegacyStop(det, st, fail), false);
+});
+
+test('run.js can be parsed and uses utils only after it is declared', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '../run.js'), 'utf8');
+  new Function('require', 'module', '__dirname', src.replace(/^#!.*/, ''));
+  const decl = src.indexOf('const utils = require(');
+  const re = /(?<![\w.])utils\./g; let m;
+  while ((m = re.exec(src))) assert.ok(m.index > decl, 'utils used before declaration at ' + m.index);
+});
