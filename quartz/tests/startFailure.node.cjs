@@ -91,7 +91,7 @@ test('capture without a container id falls back to console text and touches noth
 
 // Simulates run.js: one watchdog tick every 3 minutes, a relaunch whenever it
 // says "restart", and each relaunch failing instantly (never reaching "true").
-test('watchdog stops after 3 instant start failures and never resets itself', () => {
+test('watchdog stops after 6 instant server-caused start failures (with backoff) and never resets itself', () => {
   const MIN = 60 * 1000;
   let now = 1_700_000_000_000;
   let details = { shouldBeRunning: true, lastState: 'false', failureCount: 0, lastFailure: null, lastSuccess: now - 60 * MIN };
@@ -109,9 +109,9 @@ test('watchdog stops after 3 instant start failures and never resets itself', ()
     if (step.action === 'giveUp') giveUps++;
     now += 3 * MIN;
   }
-  assert.equal(restarts, 2); // the first failure plus 2 retries = 3 failed starts
+  assert.equal(restarts, 5); // the first failure plus 5 retries = 6 failed starts
   assert.equal(giveUps, 1);
-  assert.equal(details.failureCount, 3);
+  assert.equal(details.failureCount, 6);
   assert.equal(details.shouldBeRunning, false);
   assert.equal(details.lastStartFailure.message, 'Unrecognized option: -XmX4G');
 });

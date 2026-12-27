@@ -352,9 +352,11 @@ router.post(`/:id/state/:state`, function (req, res) {
           f.run(id, undefined, undefined, undefined, undefined, email, false);
           break;
         case "stop":
+          if (f.markDeliberateStop) f.markDeliberateStop(id, "customer");
           f.stop(id);
           break;
         case "kill":
+          if (f.markDeliberateStop) f.markDeliberateStop(id, "customer");
           f.kill(id);
           break;
         case "restart":

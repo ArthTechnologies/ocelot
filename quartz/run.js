@@ -81,6 +81,8 @@ const autoupdate = require("./scripts/autoupdate.js");
 const modpackChecker = require("./scripts/modpackChecker.js");
 const { isIsolatedSlot } = require("./scripts/staffCloneSlots.js");
 const startFailure = require("./scripts/startFailure.js");
+const readJSONChecked = utils.readJSONChecked;
+const { createStartQueue } = require("./scripts/startQueue.js");
 
 
 if (!fs.existsSync("config.txt")) {
@@ -187,6 +189,7 @@ if (!fs.existsSync("./backup/disabledServers")) {
 
 const utils = require("./scripts/utils.js");
 const readJSON = utils.readJSON;
+
 const writeJSON = utils.writeJSON;
 const checkSubscriptions = utils.checkSubscriptions;
 
@@ -297,7 +300,16 @@ function removeUnusedAccounts() {
   const accounts = fs.readdirSync("accounts");
   for (let i = 0; i < accounts.length; i++) {
     try {
-    const account = readJSON(`accounts/${accounts[i]}`);
+    // Temp files from an interrupted atomic write are not accounts.
+    if (accounts[i].startsWith(".")) continue;
+    // A truncated or unreadable file reads as {}, which looks like an account
+    // with no servers and no sign-in. Never delete on that: leave it for a human.
+    const checked = readJSONChecked(`accounts/${accounts[i]}`);
+    if (checked.status !== "ok") {
+      console.log(`Skipping ${accounts[i]} in the unused-account sweep: file is ${checked.status}.`);
+      continue;
+    }
+    const account = checked.json;
 
     //there is no system to tell file creation date accurately yet
     let openedRecently =
@@ -778,9 +790,40 @@ setInterval(() => {
 }, 1000 * 60 * 5);
 
 
+// Boot auto-starts and watchdog retries share one paced queue (2 at a time,
+// 10 s apart) instead of independent timers. It re-reads the saved intent
+// right before each start, so a Stop that lands while a server waits wins.
+const serverStartQueue = createStartQueue({
+  maxConcurrent: 2,
+  spacingMs: 10000,
+  shouldStart: (id) => {
+    const details = (readJSON("assets/data.json").serverStateDetails || {})[id] || {};
+    if (details.deliberateStopAt) return false;
+    return f.getState(id) === "false";
+  },
+  isSettled: (id) => {
+    const state = f.getState(id);
+    return state === "true" || state === "false";
+  },
+  start: (id) => {
+    console.log(`Starting server ${id} from the start queue`);
+    f.run(parseInt(id), undefined, undefined, undefined, undefined, undefined, false);
+  },
+  onError: (id, error) => console.error(`Start queue: server ${id} failed to start:`, error),
+});
+
 //this gets the server states every 5 minutes so that if quartz restarts, servers that were up will startup again
 function getServerStates() {
-  const data = readJSON("./assets/data.json");
+  // A corrupt data.json reads as {}; saving that back would erase every
+  // server's saved state and watchdog record. Skip the tick instead.
+  const checked = typeof readJSONChecked === "function"
+    ? readJSONChecked("./assets/data.json")
+    : { status: "ok", json: readJSON("./assets/data.json") };
+  if (checked.status === "corrupt") {
+    console.log("assets/data.json is unreadable; skipping this watchdog tick.");
+    return;
+  }
+  const data = checked.json;
 
   console.log("Previous server states");
   console.log(data.serverStates);
@@ -827,14 +870,13 @@ function getServerStates() {
       currentState,
       previousState: previousStates[file],
       startFailure: f.getLastStartFailure(file),
+      startPending: serverStartQueue.isPending(file),
       now: Date.now(),
     });
     data.serverStateDetails[file] = step.details;
     if (step.action === "restart") {
       console.log(`Attempting to restart failed server ${file} (failures so far: ${step.details.failureCount} of ${startFailure.MAX_RETRIES})`);
-      setTimeout(() => {
-        f.run(parseInt(file), undefined, undefined, undefined, undefined, undefined, false);
-      }, 5000); // Small delay before retry
+      serverStartQueue.enqueue(file);
     } else if (step.action === "giveUp") {
       console.log(`Server ${file} failed ${step.details.failureCount} times in a row. Manual intervention required; it will not be restarted automatically.`);
     }
@@ -898,25 +940,15 @@ for (let i in data.serverStates) {
       };
     }
     
-    // Check if server should be running (either was running or is marked as shouldBeRunning)
-    if ((state === "true" || data.serverStateDetails[id].shouldBeRunning) && 
+    // Check if server should be running (either was running or is marked as
+    // shouldBeRunning). A recorded deliberate stop always wins: a server the
+    // customer stopped must not come back after a Quartz restart.
+    if (!data.serverStateDetails[id].deliberateStopAt &&
+        (state === "true" || data.serverStateDetails[id].shouldBeRunning) &&
         fs.existsSync("servers/" + id + "/server.json") &&
         f.getState(id) === "false") {
-      
-      // Calculate delay based on number of servers and position
-      let multiplier = data.serverStates.length / 16;
-      let random = Math.floor(Math.random() * 24) + 1;
-      let startupDelay = 2400 * random * multiplier;
-      
-      console.log(`Scheduling startup for server ${id} in ${startupDelay/1000} seconds`);
-      
-      setTimeout(() => {
-        // Double check state before starting
-        if (f.getState(id) === "false") {
-          console.log(`Starting server ${id} as part of startup sequence`);
-          f.run(id, undefined, undefined, undefined, undefined, undefined, false);
-        }
-      }, startupDelay);
+      console.log(`Queueing startup for server ${id}`);
+      serverStartQueue.enqueue(id);
     }
   }
 }

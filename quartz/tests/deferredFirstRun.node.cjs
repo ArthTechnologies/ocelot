@@ -126,6 +126,7 @@ test('a never-started server gets no auto-restart record and is not restarted', 
       setTimeout: (cb, ms) => timers.push({ at: now + ms, cb }),
       f: { getState: () => 'false', getLastStartFailure: () => null, run: (id) => runs.push(String(id)) },
       startFailure: require('../scripts/startFailure.js'),
+      serverStartQueue: { isPending: () => false, enqueue: (id) => timers.push({ at: now + 5000, cb: () => runs.push(String(id)) }) },
     };
     vm.runInNewContext(`${fn}\nthis.tick = getServerStates;`, sandbox);
     for (let i = 0; i < 6; i++) { sandbox.tick(); now += 180000; for (const t of timers.splice(0)) t.cb(); }

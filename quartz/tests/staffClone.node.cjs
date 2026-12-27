@@ -436,6 +436,7 @@ test('watchdog, boot auto-start, backups and run() port handling all treat a clo
     setTimeout: (cb, ms) => timers.push({ at: now + ms, cb }),
     f: { getState: () => 'false', getLastStartFailure: () => null, run: (id) => runs.push(String(id)) },
     startFailure: require('../scripts/startFailure.js'),
+    serverStartQueue: { isPending: () => false, enqueue: (id) => timers.push({ at: now + 5000, cb: () => runs.push(String(id)) }) },
   };
   vm.runInNewContext(`${fn}\nthis.tick = getServerStates;`, sandbox);
   for (let i = 0; i < 6; i++) {

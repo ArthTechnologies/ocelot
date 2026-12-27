@@ -325,6 +325,12 @@ async function executeRestart(task) {
           reject(err);
         } else {
           console.log(`[Scheduler] Server ${task.serverId} stopped for restart`);
+          // Start it again here. This used to rely on the watchdog noticing a
+          // "crash", which a deliberate stop must no longer trigger.
+          if (mc.run && mc.resetWatchdogFailures) {
+            mc.resetWatchdogFailures(task.serverId);
+            mc.run(parseInt(task.serverId), undefined, undefined, undefined, undefined, undefined, false);
+          }
           resolve();
         }
       });
