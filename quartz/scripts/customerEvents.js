@@ -122,6 +122,26 @@ function track(req, res, account, event, details) {
   }
 }
 
+// For results that are only known after the HTTP response (installs, expiry
+// sweeps): finds the customer from the server's own record and logs there.
+// The caller does not need an account object, or can pass the owner's
+// accountId when the server folder has already moved (e.g. to the trashbin).
+function recordForServer(serverId, event, details, ownerAccountId) {
+  try {
+    let accountId = ownerAccountId;
+    if (!accountId) {
+      const id = String(serverId);
+      if (!/^[0-9]{1,9}$/.test(id)) return false;
+      const file = path.join("servers", id, "server.json");
+      if (!fs.existsSync(file)) return false;
+      accountId = JSON.parse(fs.readFileSync(file, "utf8")).accountId;
+    }
+    return record(accountId, event, { serverId: String(serverId), ...details });
+  } catch (err) {
+    return false;
+  }
+}
+
 // Newest first, with optional filters.
 function list(accountId, { event, since, limit = 100, offset = 0 } = {}) {
   let events = readEvents(accountId).reverse();
@@ -133,4 +153,4 @@ function list(accountId, { event, since, limit = 100, offset = 0 } = {}) {
   return { total, events: events.slice(off, off + lim) };
 }
 
-module.exports = { MAX_EVENTS, MAX_NONESSENTIAL, WINDOW_MS, DIR, fileFor, record, track, list, readEvents };
+module.exports = { MAX_EVENTS, MAX_NONESSENTIAL, WINDOW_MS, DIR, fileFor, record, recordForServer, track, list, readEvents };

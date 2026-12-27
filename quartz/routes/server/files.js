@@ -17,6 +17,7 @@ const writeJSON = require("../../scripts/utils.js").writeJSON;
 const enableVirusScan = JSON.parse(config.enableVirusScan);
 const backups = require("../../scripts/backups.js");
 const security = require("../../scripts/security/rce.js");
+const customerEvents = require("../../scripts/customerEvents.js");
 const { sanitizePath, resolveInServer } = require("../../scripts/security/pathtraversal.js");
 
 // A missing server directory is a different failure from a bad token, but every
@@ -105,11 +106,24 @@ function summarizeError(text) {
   return `${lines[0]} (+${lines.length - 1} more)`;
 }
 
+// Logs a file action once the caller is authenticated; the result is the HTTP
+// status when the response finishes. Only the path is kept, never file contents.
+function auditFile(req, res, event, extra) {
+  const account = readJSON("accounts/" + req.headers.username + ".json");
+  const shown = (v) => String(v === undefined ? "" : v).split("*").join("/");
+  customerEvents.track(req, res, account, event, {
+    serverId: String(req.params.id),
+    path: shown(req.params.path),
+    ...extra,
+  });
+}
+
 router.post("/delete/:path", function (req, res) {
   const email = req.headers.username;
   const folder = req.query.folder === "true"; // check if this is a folder deletion
 
   if (!guard(req, res)) return;
+  auditFile(req, res, "file.delete", {});
 
   const resolved = resolveInServer(req.params.id, req.params.path);
   if (resolved === null) {
@@ -164,6 +178,7 @@ router.post("/delete/:path", function (req, res) {
 
 router.post("/extract/:path", function (req, res) {
   if (!guard(req, res)) return;
+  auditFile(req, res, "file.extract", {});
   {
     const resolved = resolveInServer(req.params.id, req.params.path);
     if (resolved === null) {
@@ -298,6 +313,7 @@ router.post("/compress/:path", (req, res) => {
     utils.hasAccess(token, account, req.params.id) &&
     fs.existsSync(`servers/${req.params.id}/`)
   ) {
+    auditFile(req, res, "file.compress");
     // Sanitize and normalize the requested path
     let folderPath = sanitizePath(rawPath);
     if (folderPath.includes("*")) {
@@ -334,6 +350,7 @@ router.post("/compress/:path", (req, res) => {
 router.post("/rename", function (req, res) {
   // 1) check access & server directory exists
   if (!guard(req, res)) return;
+  auditFile(req, res, "file.rename", { path: String(req.body && req.body.from || ""), to: String(req.body && req.body.to || "") });
 
   if (typeof req.body.from !== "string" || typeof req.body.to !== "string") {
     return res.status(400).json({ msg: "Invalid new name." });
@@ -396,6 +413,7 @@ router.post("/rename", function (req, res) {
 // server root, "*" or "/" separated, with "*" alone meaning the root itself.
 router.post("/move", function (req, res) {
   if (!guard(req, res)) return;
+  auditFile(req, res, "file.move", {});
 
   if (typeof req.body.from !== "string" || typeof req.body.to !== "string") {
     return res.status(400).json({ msg: "Invalid move request." });
@@ -585,6 +603,7 @@ router.post(
       discardTemp();
       return;
     }
+    auditFile(req, res, "file.upload", { filename: String(req.query.filename || "") });
     if (!req.file) {
       return res.status(400).json({ msg: "No file was uploaded." });
     }
@@ -711,6 +730,7 @@ router.get("/read/:path", function (req, res) {
 
 router.post("/write/:path", function (req, res) {
   if (!guard(req, res)) return;
+  auditFile(req, res, "file.write", {});
 
   // Every one of these used to be a bare "Invalid request." that the editor
   // silently swallowed, so a failed save looked identical to a successful one.

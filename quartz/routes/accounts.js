@@ -11,6 +11,7 @@ const accountLinking = require("../scripts/accountLinking.js");
 const writeJSON = require("../scripts/utils.js").writeJSON;
 const config = require("../scripts/utils.js").getConfig();
 const readJSON = require("../scripts/utils.js").readJSON;
+const customerEvents = require("../scripts/customerEvents.js");
 const pathTraversal = require("../scripts/security/pathtraversal.js");
 const security = require("../scripts/security/rce.js");
 const enableCloudflareVerify = JSON.parse(config.enableCloudflareVerify);
@@ -170,6 +171,16 @@ Router.post("/email/signup/", (req, res) => {
   }
 });
 
+// Failed sign-ins are logged against the real account only (an unknown email
+// has no accountId, so nothing is written). The IP is hashed by getIPID.
+function logSigninFailure(req, account, reason) {
+  customerEvents.record(account && account.accountId, "account.signinFailed", {
+    method: "email",
+    reason,
+    ip: files.getIPID(req.ip),
+  });
+}
+
 Router.post("/email/signin/", (req, res) => {
   res.header("Access-Control-Allow-Origin", "*");
 
@@ -188,12 +199,14 @@ Router.post("/email/signin/", (req, res) => {
   if (enableCloudflareVerify) {
     console.log(account.password, files.hash(password, salt).split(":")[1]);
     if (account.password != files.hash(password, salt).split(":")[1]) {
+      logSigninFailure(req, account, "wrong password");
       res.status(400).send({ token: -1, reason: "Incorrect email or password" });
     } else {
       verifyTurnstile(cloudflareVerifyToken, (success) => {
         if (success) {
           signin();
         } else {
+          logSigninFailure(req, account, "human verification failed");
           res.status(400).send({ token: -1, reason: "Human Verification Failed" });
         }
       });
@@ -214,6 +227,7 @@ Router.post("/email/signin/", (req, res) => {
 
       writeJSON(emailPath, account);
     } else {
+      logSigninFailure(req, account, "wrong password");
       response = { token: -1, reason: "Incorrect email or password" };
     }
 

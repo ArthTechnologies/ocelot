@@ -123,3 +123,40 @@ test("list returns newest first with filter and paging", () => {
   assert.strictEqual(ev.list("acc_l", { event: "b" }).total, 1);
   assert.strictEqual(ev.list("acc_l", { limit: 1, offset: 1 }).events[0].event, "b");
 });
+
+test("recordForServer finds the owner from server.json and refuses unsafe ids", () => {
+  fs.mkdirSync(path.join(tmp, "servers/77"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "servers/77/server.json"), JSON.stringify({ accountId: "acc_owner77" }));
+  assert.strictEqual(ev.recordForServer(77, "server.install", { ok: false, software: "forge" }), true);
+  const [e] = ev.readEvents("acc_owner77");
+  assert.strictEqual(e.event, "server.install");
+  assert.strictEqual(e.serverId, "77");
+  assert.strictEqual(e.ok, false);
+  assert.strictEqual(ev.recordForServer("../x", "server.install", {}), false);
+  assert.strictEqual(ev.recordForServer(404, "server.install", {}), false);
+  // An explicit owner works after the folder has moved to the trashbin.
+  assert.strictEqual(ev.recordForServer(404, "expiry.trashed", {}, "acc_owner77"), true);
+  assert.strictEqual(ev.readEvents("acc_owner77").at(-1).serverId, "404");
+});
+
+test("unknown accounts never get an event file (failed sign-in for a made-up email)", () => {
+  assert.strictEqual(ev.record(undefined, "account.signinFailed", {}), false);
+  assert.strictEqual(fs.existsSync(path.join(tmp, "logs/customers/undefined.json")), false);
+});
+
+// Coverage guard: every flow in the agreed plan must still be wired to an event.
+test("every planned flow is wired to a customer event", () => {
+  const read = (f) => fs.readFileSync(path.resolve(__dirname, "..", f), "utf8");
+  const wired = {
+    "routes/server/index.js": ["server.create", "server.delete", "server.changeVersion", "server.changeSoftware", "server.addAddon", "server.removeAddon", "modpack.start", "backup.create", "backup.restore", "world.upload", "sftp.credentials", "address.claim", "address.release", "permissions.allowAccount"],
+    "routes/server/files.js": ["file.delete", "file.extract", "file.compress", "file.rename", "file.move", "file.upload", "file.write"],
+    "routes/server/access.js": ["access.mode", "access.whitelistAdd", "access.whitelistRemove", "access.kick", "access.ban", "access.unban"],
+    "routes/accounts.js": ["account.signinFailed"],
+    "scripts/utils.js": ["expiry.stopped", "expiry.trashed"],
+    "scripts/mc.js": ["server.install", "modpack.install"],
+  };
+  for (const [file, events] of Object.entries(wired)) {
+    const src = read(file);
+    for (const name of events) assert.ok(src.includes('"' + name + '"'), file + " is missing " + name);
+  }
+});

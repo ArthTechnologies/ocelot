@@ -10,10 +10,11 @@ const start = src.indexOf('async function enforceSubscription');
 const end = src.indexOf('// Refresh one customer');
 assert.ok(start > 0 && end > start);
 
-function run(subscriptions, { freeCovered = false } = {}) {
-  const stopped = [], binned = [];
+function run(subscriptions, { freeCovered = false, state = 'true' } = {}) {
+  const stopped = [], binned = [], events = [];
   const mods = {
-    './mc.js': { stopAsync: (id, cb) => { stopped.push(id); cb && cb(); } },
+    './mc.js': { getState: () => state, stopAsync: (id, cb) => { stopped.push(id); cb && cb(); } },
+    './customerEvents.js': { record: (acct, event, d) => { events.push({ acct, event, ...d }); return true; } },
     './accountLinking.js': { getLinkedAccountFiles: () => [] },
     './freeSlots.js': { freeSlotCoveredServers: () => new Set(freeCovered ? ['7'] : []) },
   };
@@ -28,7 +29,7 @@ function run(subscriptions, { freeCovered = false } = {}) {
   vm.createContext(context);
   vm.runInContext(src.slice(start, end) + '\nthis.enforceSubscription = enforceSubscription;', context);
   return context.enforceSubscription({ serverId: '7', owner: 'email:a@b.c.json', accountId: 'acc1', email: 'a@b.c', subscriptions })
-    .then(() => ({ stopped, binned }));
+    .then(() => ({ stopped, binned, events }));
 }
 const longAgo = Math.floor(Date.now() / 1000) - 60 * 86400;
 
@@ -36,6 +37,13 @@ test('a paused subscription stops the server but never bins it, even long after 
   const r = await run([{ status: 'paused', start_date: longAgo, current_period_end: longAgo + 86400 }]);
   assert.deepEqual(r.stopped, ['7']);
   assert.deepEqual(r.binned, []);
+  assert.deepEqual(r.events.map((e) => e.event), ['expiry.stopped']);
+  assert.equal(r.events[0].acct, 'acc1');
+});
+
+test('the daily sweep does not re-log an already stopped lapsed server', async () => {
+  const r = await run([{ status: 'paused', start_date: longAgo }], { state: 'false' });
+  assert.deepEqual(r.events, []);
 });
 
 test('an active subscription is left alone', async () => {
@@ -59,4 +67,5 @@ test('a long-lapsed canceled subscription still goes through the old stop-and-bi
   const r = await run([{ status: 'canceled', start_date: longAgo, ended_at: ended, current_period_end: ended }]);
   assert.deepEqual(r.stopped, ['7']);
   assert.deepEqual(r.binned, ['7']);
+  assert.deepEqual(r.events.map((e) => e.event), ['expiry.stopped', 'expiry.trashed']);
 });

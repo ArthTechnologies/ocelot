@@ -86,6 +86,7 @@ let amountOfThreads = commands.getCpuThreadCount() || 16;
 // eventually timed out blaming the download. See scripts/diagnostics.js.
 const { exec, execSync } = require("child_process");
 const diagnostics = require("./diagnostics.js");
+const customerEvents = require("./customerEvents.js");
 
 
 let threads = [];
@@ -1306,9 +1307,11 @@ function run(
               libraryCheckCount++;
               if (fs.existsSync(folder + libraryline)) {
                 clearInterval(libraryCheckInterval);
+                customerEvents.recordForServer(id, "server.install", { software, version: String(version), ok: true, exitCode: Number(code) });
                 doneInstallingServer = true;
               } else if (libraryCheckCount > maxLibraryChecks) {
                 clearInterval(libraryCheckInterval);
+                customerEvents.recordForServer(id, "server.install", { software, version: String(version), ok: false, exitCode: Number(code), reason: "libraries missing" });
                 states[id] = "false";
                 terminalOutput[id] += "\n[Error]: Forge libraries failed to download.";
               }
@@ -1323,6 +1326,7 @@ function run(
               // Only the fact of a failure reaches the panel; the installer's
               // own output stays in the server console.
               if (error) console.log("Quilt installer failed for " + id + ": " + error.message);
+              customerEvents.recordForServer(id, "server.install", { software, version: String(version), ok: !error });
               doneInstallingServer = true;
             }
           );
@@ -2504,6 +2508,12 @@ function finishModpackDownload(id, manualMods, download) {
   if (!modpackDownloads[id]) beginModpackDownload(id);
   modpackDownloads[id].manualMods = manualMods || [];
   modpackDownloads[id].done = true;
+  const dp = downloadProgress[id] || {};
+  customerEvents.recordForServer(id, "modpack.install", {
+    ok: !(dp.failed > 0),
+    modsFailed: Number(dp.failed) || 0,
+    manualModsNeeded: modpackDownloads[id].manualMods.length,
+  });
   diagnostics.traceInstall(id, "download.settled", { manualMods: modpackDownloads[id].manualMods.length });
 }
 

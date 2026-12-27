@@ -334,6 +334,10 @@ async function enforceSubscription(entry) {
   // server a week after the pause.
   if (hasPausedSubscription) {
     console.log("Server " + entry.serverId + " has a paused subscription; stopping and keeping its data.");
+    // The sweep repeats daily; only log when it actually has something to stop.
+    if (require("./mc.js").getState(entry.serverId) !== "false") {
+      require("./customerEvents.js").record(entry.accountId, "expiry.stopped", { serverId: String(entry.serverId), reason: "subscription paused" });
+    }
     require("./mc.js").stopAsync(entry.serverId, () => {
       console.log("Server " + entry.serverId + " stopped.");
     });
@@ -344,6 +348,9 @@ async function enforceSubscription(entry) {
     "Stopping server " + entry.serverId + " due to no active subscriptions."
   );
   const f = require("./mc.js");
+  if (f.getState(entry.serverId) !== "false") {
+    require("./customerEvents.js").record(entry.accountId, "expiry.stopped", { serverId: String(entry.serverId), reason: "no active subscription" });
+  }
   f.stopAsync(entry.serverId, () => {
     console.log("Server " + entry.serverId + " stopped.");
   });
@@ -381,6 +388,7 @@ async function enforceSubscription(entry) {
   console.log(
     "No active subscriptions found. Moving server " + entry.serverId + " to trashbin."
   );
+  require("./customerEvents.js").record(entry.accountId, "expiry.trashed", { serverId: String(entry.serverId), reason: "subscription ended over 7 days ago" });
   moveServerToTrashbin(entry);
 }
 
