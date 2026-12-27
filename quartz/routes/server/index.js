@@ -32,6 +32,7 @@ const checkSubscriptions = require("../../scripts/utils.js").checkSubscriptions;
 
 const { detectJavaVersion } = require("../../scripts/serverJavaVersion.js");
 const creationDecision = require("../../scripts/serverCreationDecision.js");
+const customerEvents = require("../../scripts/customerEvents.js");
 
 // Creating a server only prepares it; it is not booted. The choices made on the
 // create page are kept in server.json and mc.run() applies them as a brand-new
@@ -344,6 +345,7 @@ router.post(`/:id/state/:state`, function (req, res) {
       (state == "restart") |
       (state == "kill")
     ) {
+      customerEvents.track(req, res, account, "server." + state, { serverId: String(id) });
       switch (state) {
         case "start":
           f.resetWatchdogFailures(id);
@@ -901,6 +903,11 @@ router.post(`/new/:id`, function (req, res) {
     console.log("account", account);
     const authDecision = creationDecision.decide('auth', { token, account, mode });
     if (authDecision.outcome === 'continue') {
+      customerEvents.track(req, res, account, "server.create", {
+        serverId: String(id),
+        software: String((req.body && req.body.software) || ""),
+        version: String((req.body && req.body.version) || ""),
+      });
       const slotDecision = creationDecision.decide('slot', { id, exists: fs.existsSync("servers/" + id + "/server.json") });
       if (slotDecision.outcome === 'continue') {
         console.log(id);
@@ -1131,6 +1138,7 @@ router.delete(`/:id`, function (req, res) {
     let server = readJSON("servers/" + req.params.id + "/server.json");
 
     if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "server.delete", { serverId: String(req.params.id) });
       if (!fs.existsSync("assets/deletions-log.txt")) {
         fs.writeFileSync(
           "assets/deletions-log.txt",

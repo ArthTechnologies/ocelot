@@ -74,6 +74,7 @@ function fixture(subscription, { customerEmail = 'owner@example.com', resumeStat
       syncSubscriptionsForEmail: async (e) => { syncs.push(e); return true; },
     },
     '../scripts/subscriptionPause.js': pause,
+    '../scripts/customerEvents.js': { track() {} },
     '../scripts/subscriptionPeriod.js': require('../scripts/subscriptionPeriod.js'),
     '../scripts/billingFailure.js': require('../scripts/billingFailure.js'),
     '../scripts/mc.js': { getServersOnThreads: () => [] },

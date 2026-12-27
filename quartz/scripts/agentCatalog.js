@@ -143,6 +143,25 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { ...ACCOUNT_SELECTOR } },
   },
   {
+    id: "account-events",
+    name: "get_customer_events",
+    title: "Account > Get Customer Events",
+    description:
+      "The customer's event history, newest first (max 1000 kept): server create/delete/start/stop/restart/kill and billing plan change/cancel/pause/resume, each with the HTTP status and ok flag so failures show. Optional event, since (ms timestamp), limit, offset. " +
+      ACCOUNT_LOOKUP_NOTE,
+    route: "/account/events",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...ACCOUNT_SELECTOR,
+        event: { type: "string", description: "Only this event name, e.g. server.create" },
+        since: { type: "number", description: "Only events at or after this ms timestamp" },
+        limit: { type: "number", description: "Max events to return (default 100)" },
+        offset: { type: "number", description: "Events to skip" },
+      },
+    },
+  },
+  {
     id: "account-resetstate",
     name: "get_account_reset_state",
     title: "Account > Get Reset State",
