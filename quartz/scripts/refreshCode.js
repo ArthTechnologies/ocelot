@@ -25,11 +25,11 @@ function validateServer(container, id) {
     throw new Error(`Server ${id} needs one normal restart with the updated code before refreshCode can safely detach it.`);
   }
 }
-function preflight(mc, ftp, config) {
+function preflight(mc, ftp, config, options = {}) {
   if (String(config.dockerMode) !== 'true') throw new Error('refreshCode requires Docker mode.');
   if (!process.send) throw new Error('Start Quartz with node run.js to enable supervised refreshCode.');
   const savedAt = new Date().toISOString();
-  const runtime = mc.snapshotForRefresh();
+  const runtime = mc.snapshotForRefresh(options);
   const ftpState = ftp.snapshotForRefresh();
   const ids = docker(['ps', '-q']).trim().split(/\s+/).filter(Boolean);
   const containers = ids.length ? JSON.parse(docker(['inspect', ...ids])) : [];

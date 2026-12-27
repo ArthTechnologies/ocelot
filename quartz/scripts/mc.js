@@ -31,6 +31,17 @@ function restoreStaleStopping(id) {
   if (states[id] !== 'false' || hasTrackedServerRun(id)) return false;
   states[id] = 'stopping'; return true;
 }
+// Generalizes the stopping reconciliation to starting/installing: only valid
+// when no launch, download, stop callback or manual-mod hold tracks the server.
+function reconcileStaleRuntime(id) {
+  const state = states[id];
+  if (!['starting', 'stopping', 'installing'].includes(state) || hasTrackedServerRun(id)) return null;
+  gracefulOnlyStops.delete(String(id)); states[id] = 'false'; return state;
+}
+function restoreStaleRuntime(id, state) {
+  if (states[id] !== 'false' || hasTrackedServerRun(id)) return false;
+  states[id] = state; return true;
+}
 const files = require("./files.js");
 const config = require("./utils.js").getConfig();
 const utils = require("./utils.js");
@@ -756,8 +767,8 @@ function run(
 
     //the .1 is to let java have some extra room to prevent crashes
     // Probe containers have an owned name so cleanup never kills by port.
-    const probeName = server.geyserProbe === true && /^\d+$/.test(String(id))
-      ? ` --name quartz-geyser-probe-${id}` : "";
+    // The label records the probe job so a later recovery can prove ownership.
+    const probeName = require("./geyserProbe.js").dockerRunArgs(server, id);
     let prefix = `docker run${probeName} -m ${allocatedRAM}.1g -di -v ${absolutePath}/servers/${id}:/server -w /server -p ${port}:${port}/tcp -p ${port}:${port}/udp -p ${port + 66}:${port + 66}/tcp -p ${port + 66}:${port + 66}/udp -p ${port + voiceChat.VOICE_PORT_OFFSET}:${port + voiceChat.VOICE_PORT_OFFSET}/udp -p ${port + voiceChat.VOICE_PORT_OFFSET}:${port + voiceChat.VOICE_PORT_OFFSET}/tcp --user 1000:1000 --cpuset-cpus="${threadsString}" eclipse-temurin:${javaVer} java`;
     console.log("prefix: " + prefix);
 
@@ -3581,10 +3592,13 @@ function resolveModConflicts(id) {
 
 
 
-function snapshotForRefresh() {
+function snapshotForRefresh(options = {}) {
   const result = [];
+  // skipServers: ids whose stale transitional state the caller proved idle and
+  // will reconcile; they are treated as stopped for this read-only check only.
+  const skip = new Set((options.skipServers || []).map(String));
   for (const id of fs.readdirSync('servers')) {
-    const state = getState(id);
+    const state = skip.has(String(id)) ? 'false' : getState(id);
     if (archiveDownloadProgress[id]?.active || downloadProgress[id]?.inFlight?.length) {
       throw new Error(`Server ${id} is downloading; wait for it to finish.`);
     }
@@ -3650,6 +3664,8 @@ module.exports = {
   snapshotForRefresh,
   hasTrackedServerRun,
   reconcileStaleStopping,
+  reconcileStaleRuntime,
+  restoreStaleRuntime,
   restoreStaleStopping,
   restoreAfterRefresh,
   run,
