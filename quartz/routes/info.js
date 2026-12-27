@@ -1,5 +1,6 @@
 const { subscriptionPeriodEnd } = require("../scripts/subscriptionPeriod.js");
 const subscriptionPause = require("../scripts/subscriptionPause.js");
+const customerEvents = require("../scripts/customerEvents.js");
 const express = require("express");
 const router = express.Router();
 const fs = require("fs");
@@ -572,6 +573,7 @@ router.post(`/billing/changePlan`, async function (req, res) {
   }
 
   const { subscriptionId, newPlan } = req.body || {};
+  customerEvents.track(req, res, account, "billing.changePlan", { subscriptionId: String(subscriptionId || ""), newPlan: String(newPlan || "") });
   if (!subscriptionId || !planPrices[newPlan]) {
     return res.status(400).json({ msg: "subscriptionId and a valid newPlan (basic/plus/premium) required" });
   }
@@ -624,6 +626,7 @@ router.post(`/billing/cancel`, async function (req, res) {
   }
 
   const { subscriptionId, reason } = req.body || {};
+  customerEvents.track(req, res, account, "billing.cancel", { subscriptionId: String(subscriptionId || ""), reasonProvided: !!reason });
   if (!subscriptionId) {
     return res.status(400).json({ msg: "subscriptionId required" });
   }
@@ -688,6 +691,7 @@ router.post(`/billing/pause`, async function (req, res) {
   if (!account) return;
 
   const { subscriptionId } = req.body || {};
+  customerEvents.track(req, res, account, "billing.pause", { subscriptionId: String(subscriptionId || "") });
   if (typeof subscriptionId !== "string" || !subscriptionId) {
     return res.status(400).json({ msg: "subscriptionId required" });
   }
@@ -723,6 +727,7 @@ router.post(`/billing/resume`, async function (req, res) {
   if (!account) return;
 
   const { subscriptionId } = req.body || {};
+  customerEvents.track(req, res, account, "billing.resume", { subscriptionId: String(subscriptionId || "") });
   if (typeof subscriptionId !== "string" || !subscriptionId) {
     return res.status(400).json({ msg: "subscriptionId required" });
   }

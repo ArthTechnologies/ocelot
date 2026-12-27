@@ -31,7 +31,7 @@ function run(source, scenario) {
       subscriptions:{list(options,cb){ events.push(['subscriptions',options.customer]); setImmediate(()=>{ if(scenario.changeDuringStripe) records.set('servers/7/server.json',JSON.stringify({id:'7',accountId:'other'})); cb(scenario.subscriptionError ? new Error('subscription') : null,scenario.subscriptions || {data:[]}); }); }}};
     let handler;
     const context={router:{post:(_p,fn)=>handler=fn},fs:fakeFs,mode:scenario.mode || 'provider',config:{maxServers:scenario.max ?? 100},stripe,
-      creationSurvey:legacy,creationDecision:{decide}, console:{log(){},error(){}},
+      creationSurvey:legacy,creationDecision:{decide},customerEvents:{track(){}}, console:{log(){},error(){}},
       readJSON(file){events.push(['read',file]);try{return JSON.parse(records.get(file) || '{}');}catch{return {};}},
       writeJSON(file,data){events.push(['write',file,JSON.parse(JSON.stringify(data))]);records.set(file,JSON.stringify(data));},
       schedules:{createTask(...args){events.push(['schedule',...args]);}}, security:{refreshKeys(){events.push(['keys']);}},

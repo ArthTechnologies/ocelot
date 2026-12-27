@@ -4,6 +4,7 @@ const f = require("../../scripts/mc.js");
 const fs = require("fs");
 const utils = require("../../scripts/utils.js");
 const readJSON = require("../../scripts/utils.js").readJSON;
+const customerEvents = require("../../scripts/customerEvents.js");
 
 // Player access control — the whitelist/blacklist half of the Players panel.
 //
@@ -40,6 +41,13 @@ function auth(req) {
     validId(req.params.id) &&
     utils.hasAccess(req.headers.token, account, req.params.id)
   );
+}
+
+// Logs a player-permission change once the caller is authenticated. The result
+// is the HTTP status when the response finishes.
+function audit(req, res, event, extra) {
+  const account = readJSON("accounts/" + req.headers.username + ".json");
+  customerEvents.track(req, res, account, event, { serverId: String(req.params.id), ...extra });
 }
 
 function isRunning(id) {
@@ -491,6 +499,7 @@ router.get("/", function (req, res) {
 
 router.post("/mode", function (req, res) {
   if (!auth(req)) return res.status(401).json({ msg: "Invalid credentials." });
+  audit(req, res, "access.mode", { mode: String(req.body && req.body.mode || "") });
   const id = req.params.id;
   const mode = req.body.mode;
   if (mode !== "whitelist" && mode !== "blacklist") {
@@ -541,6 +550,7 @@ router.post("/mode", function (req, res) {
 
 router.post("/whitelist", async function (req, res) {
   if (!auth(req)) return res.status(401).json({ msg: "Invalid credentials." });
+  audit(req, res, "access.whitelistAdd", { player: String(req.body && req.body.name || "") });
   const id = req.params.id;
   const bedrock = bedrockSupport(id);
   const name = sanitizeArg(req.body.name);
@@ -610,6 +620,7 @@ router.post("/whitelist", async function (req, res) {
 
 router.delete("/whitelist", function (req, res) {
   if (!auth(req)) return res.status(401).json({ msg: "Invalid credentials." });
+  audit(req, res, "access.whitelistRemove", { player: String(req.body && req.body.name || req.query && req.query.name || "") });
   const id = req.params.id;
   const uuid = sanitizeArg(req.body.uuid);
   const name = sanitizeArg(req.body.name);
@@ -644,6 +655,7 @@ router.delete("/whitelist", function (req, res) {
 
 router.post("/kick", function (req, res) {
   if (!auth(req)) return res.status(401).json({ msg: "Invalid credentials." });
+  audit(req, res, "access.kick", { player: String(req.body && req.body.name || "") });
   const id = req.params.id;
   const bedrock = bedrockSupport(id);
   const name = sanitizeArg(req.body.name);
@@ -669,6 +681,7 @@ router.post("/kick", function (req, res) {
 
 router.post("/ban", function (req, res) {
   if (!auth(req)) return res.status(401).json({ msg: "Invalid credentials." });
+  audit(req, res, "access.ban", { player: String(req.body && req.body.name || "") });
   const id = req.params.id;
   const bedrock = bedrockSupport(id);
   const name = sanitizeArg(req.body.name);
@@ -717,6 +730,7 @@ router.post("/ban", function (req, res) {
 
 router.post("/unban", function (req, res) {
   if (!auth(req)) return res.status(401).json({ msg: "Invalid credentials." });
+  audit(req, res, "access.unban", { player: String(req.body && req.body.name || "") });
   const id = req.params.id;
   const bedrock = bedrockSupport(id);
   const name = sanitizeArg(req.body.name);

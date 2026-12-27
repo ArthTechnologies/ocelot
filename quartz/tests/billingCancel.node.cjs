@@ -45,6 +45,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
     },
     '../scripts/subscriptionPeriod.js': require('../scripts/subscriptionPeriod.js'),
     '../scripts/subscriptionPause.js': require('../scripts/subscriptionPause.js'),
+    '../scripts/customerEvents.js': { track() {} },
     '../scripts/billingFailure.js': require('../scripts/billingFailure.js'),
     '../scripts/mc.js': { getServersOnThreads: () => [] },
     '../scripts/files.js': {}, '../scripts/security/rce.js': {},

@@ -1,4 +1,5 @@
 const express = require("express");
+const customerEvents = require("../scripts/customerEvents.js");
 const router = express.Router();
 const fs = require("fs");
 const path = require("path");
@@ -479,6 +480,27 @@ router.get("/account/linked", (req, res) => {
     email: targetEmail,
     accounts: linked.map((a) => toSafeAccount(a.file, a.data)),
   });
+});
+
+// GET /agent/account/events?email=...|accountId=...&event=&since=&limit=&offset=
+// UI: "Account > Get Customer Events" - what the customer did (server
+// create/delete/start/stop, billing changes) and whether it worked, newest
+// first. Source: logs/customers/<accountId>.json (max 1000 events).
+router.get("/account/events", (req, res) => {
+  const { email, accountId, account, event, since, limit, offset } = req.query;
+  if (!email && !accountId && !account) {
+    return res.status(400).json({ error: "Provide one of: email, accountId, account" });
+  }
+  const found = findAccount({ email, accountId, account });
+  let id = found ? found.data.accountId : accountId;
+  if (!found && !accountId) {
+    return res.status(404).json({ error: "No matching account found", reason: "account_not_found" });
+  }
+  if (!customerEvents.fileFor(id)) {
+    return res.status(400).json({ error: "Invalid or missing accountId" });
+  }
+  const result = customerEvents.list(id, { event, since: Number(since) || 0, limit, offset });
+  res.json({ accountId: id, max: customerEvents.MAX_EVENTS, ...result });
 });
 
 // GET /agent/account/resetState?email=...|accountId=...

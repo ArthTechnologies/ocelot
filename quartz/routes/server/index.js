@@ -32,6 +32,7 @@ const checkSubscriptions = require("../../scripts/utils.js").checkSubscriptions;
 
 const { detectJavaVersion } = require("../../scripts/serverJavaVersion.js");
 const creationDecision = require("../../scripts/serverCreationDecision.js");
+const customerEvents = require("../../scripts/customerEvents.js");
 
 // Creating a server only prepares it; it is not booted. The choices made on the
 // create page are kept in server.json and mc.run() applies them as a brand-new
@@ -344,6 +345,7 @@ router.post(`/:id/state/:state`, function (req, res) {
       (state == "restart") |
       (state == "kill")
     ) {
+      customerEvents.track(req, res, account, "server." + state, { serverId: String(id) });
       switch (state) {
         case "start":
           f.resetWatchdogFailures(id);
@@ -381,6 +383,7 @@ router.delete(`/:id/:modtype(plugin|datapack|mod)`, function (req, res) {
   let account = readJSON("accounts/" + email + ".json");
   let server = readJSON("servers/" + req.params.id + "/server.json");
   if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "server.removeAddon", { serverId: String(req.params.id), type: String(req.params.modtype), name: String(req.query.pluginName || "") });
     let id = req.params.id;
     let pluginId = req.query.pluginId;
     let pluginPlatform = req.query.pluginPlatform;
@@ -536,6 +539,7 @@ router.post(`/:id/version/`, function (req, res) {
   let account = readJSON("accounts/" + email + ".json");
   let server = readJSON("servers/" + req.params.id + "/server.json");
   if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "server.changeVersion", { serverId: String(req.params.id), version: String(req.query.version || "") });
     let id = req.params.id;
     let version = req.query.version;
 
@@ -563,6 +567,7 @@ router.post(`/:id/software/`, function (req, res) {
   let account = readJSON("accounts/" + email + ".json");
   let server = readJSON("servers/" + req.params.id + "/server.json");
   if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "server.changeSoftware", { serverId: String(req.params.id), software: String(req.query.software || ""), version: String(req.query.version || "") });
     let id = req.params.id;
     let newSoftware = req.query.software;
     let newVersion = req.query.version;
@@ -603,6 +608,7 @@ router.post(`/:id/add/:modtype(plugin|datapack|mod)`, function (req, res) {
   let server = readJSON("servers/" + req.params.id + "/server.json");
 
   if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "server.addAddon", { serverId: String(req.params.id), type: String(req.params.modtype), name: String(req.query.name || "") });
     //add cors header
     res.header("Access-Control-Allow-Origin", "*");
     let id = req.params.id;
@@ -648,6 +654,7 @@ router.post(`/:id/modpack`, function (req, res) {
   let account = readJSON("accounts/" + email + ".json");
   let server = readJSON("servers/" + req.params.id + "/server.json");
   if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "modpack.start", { serverId: String(req.params.id) });
     if (typeof req.query.modpackURL !== "string" || !req.query.modpackURL) {
       return res.status(400).json({ msg: `Invalid modpack URL.` });
     }
@@ -901,6 +908,11 @@ router.post(`/new/:id`, function (req, res) {
     console.log("account", account);
     const authDecision = creationDecision.decide('auth', { token, account, mode });
     if (authDecision.outcome === 'continue') {
+      customerEvents.track(req, res, account, "server.create", {
+        serverId: String(id),
+        software: String((req.body && req.body.software) || ""),
+        version: String((req.body && req.body.version) || ""),
+      });
       const slotDecision = creationDecision.decide('slot', { id, exists: fs.existsSync("servers/" + id + "/server.json") });
       if (slotDecision.outcome === 'continue') {
         console.log(id);
@@ -1131,6 +1143,7 @@ router.delete(`/:id`, function (req, res) {
     let server = readJSON("servers/" + req.params.id + "/server.json");
 
     if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "server.delete", { serverId: String(req.params.id) });
       if (!fs.existsSync("assets/deletions-log.txt")) {
         fs.writeFileSync(
           "assets/deletions-log.txt",
@@ -1287,6 +1300,7 @@ router.post("/:id/world", upload.single("file"), function (req, res) {
   let account = readJSON("accounts/" + email + ".json");
   let server = readJSON("servers/" + req.params.id + "/server.json");
   if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "world.upload", { serverId: String(req.params.id) });
     let lock = false;
     let lock2 = false;
     console.log("before stopping");
@@ -1586,6 +1600,7 @@ router.get("/:id/getFtpToken", function (req, res) {
     utils.hasAccess(token, account, req.params.id) &&
     fs.existsSync(`servers/${req.params.id}/`)
   ) {
+      customerEvents.track(req, res, account, "sftp.credentials", { serverId: String(req.params.id) });
     if (account.accountId.includes("acc_"))
       account.accountId = account.accountId.replace("acc_", "");
     let ftpToken = ftp.getTempToken(
@@ -1613,6 +1628,7 @@ router.post("/:id/claimSubdomain", async function (req, res) {
     utils.hasAccess(token, account, req.params.id) &&
     fs.existsSync(`servers/${req.params.id}`)
   ) {
+      customerEvents.track(req, res, account, "address.claim", { serverId: String(req.params.id), subdomain: String(req.query.subdomain || "") });
     if (server.subdomain !== undefined) {
       return res.status(400).json({ msg: "Server already has a subdomain." });
     }
@@ -1681,6 +1697,7 @@ router.post("/:id/deleteSubdomain", async function (req, res) {
     fs.existsSync(`servers/${req.params.id}`) &&
     subdomain == server.subdomain
   ) {
+      customerEvents.track(req, res, account, "address.release", { serverId: String(req.params.id), subdomain: String(req.query.subdomain || "") });
     if (server.subdomain === undefined) {
       return res.status(400).json({ msg: "Server doesn't have a subdomain." });
     }
@@ -1718,6 +1735,7 @@ router.post("/:id/allowAccount", function (req, res) {
   let account = readJSON("accounts/" + email + ".json");
   let server = readJSON(`servers/${req.params.id}/server.json`);
   if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "permissions.allowAccount", { serverId: String(req.params.id), grantedTo: String(req.query.accountId || "") });
     let array = [];
     if (server.allowedAccounts != undefined) {
       array = server.allowedAccounts.split(",");
@@ -1771,6 +1789,7 @@ router.post("/:id/backup", async function (req, res) {
   let token = req.headers.token;
   let account = readJSON("accounts/" + email + ".json");
   if (utils.hasAccess(token, account, req.params.id)) {
+      customerEvents.track(req, res, account, "backup.create", { serverId: String(req.params.id) });
     try {
       const serverId = req.params.id;
       await backups.backupSingleServer(serverId);
@@ -1849,6 +1868,8 @@ router.post("/:id/backup/:timestamp/restore", async function (req, res) {
   if (!utils.hasAccess(token, account, req.params.id)) {
     return res.status(401).json({ success: false, message: "Unauthorized" });
   }
+
+  customerEvents.track(req, res, account, "backup.restore", { serverId: String(req.params.id), backup: String(req.params.timestamp) });
 
   const backupPath = `backups/${req.params.id}/${req.params.timestamp}.zip`;
   const serverPath = `servers/${req.params.id}`;
