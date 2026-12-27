@@ -14,6 +14,10 @@ const path = require("path");
 
 const MAX_EVENTS = 1000;
 const DIR = "logs/customers";
+const RATE_DIR = "logs/customer-event-limits";
+const MAX_NONESSENTIAL = 50;
+const WINDOW_MS = 24 * 60 * 60 * 1000;
+const ESSENTIAL = new Set(["server.create", "server.delete"]);
 // accountId looks like "acc_" + base64url, so this also blocks "../".
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SECRET_KEY = /pass|token|salt|secret|authorization|cookie|card|cvc|iban/i;
@@ -27,7 +31,7 @@ function cleanDetails(details) {
   const out = {};
   if (!details || typeof details !== "object") return out;
   for (const key of Object.keys(details).slice(0, 20)) {
-    if (SECRET_KEY.test(key)) continue;
+    if (SECRET_KEY.test(key) || key === "event" || key === "ts") continue;
     const v = details[key];
     if (typeof v === "string") out[key] = v.slice(0, 300);
     else if (typeof v === "number" || typeof v === "boolean" || v === null) out[key] = v;
@@ -48,12 +52,39 @@ function readEvents(accountId) {
 
 // Adds one event. Returns true if it was written.
 function record(accountId, event, details) {
+  let quotaLock;
   try {
     const file = fileFor(accountId);
     if (!file || typeof event !== "string") return false;
     fs.mkdirSync(DIR, { recursive: true });
+    const now = Date.now();
+    if (!ESSENTIAL.has(event)) {
+      // Keep the quota independently of the 1000-event history, since a
+      // burst of essential events can otherwise evict entries within a day.
+      fs.mkdirSync(RATE_DIR, { recursive: true });
+      const quotaFile = path.join(RATE_DIR, accountId + ".json");
+      // Fail closed if another process is currently reserving this quota.
+      // A leftover lock after a process crash also requires operator removal.
+      quotaLock = quotaFile + ".lock";
+      try { fs.mkdirSync(quotaLock); } catch (err) { quotaLock = undefined; return false; }
+      let timestamps = [];
+      if (fs.existsSync(quotaFile)) {
+        timestamps = JSON.parse(fs.readFileSync(quotaFile, "utf8"));
+        if (!Array.isArray(timestamps) || timestamps.some(t => !Number.isFinite(t))) return false;
+      } else {
+        // Honor recent history when the guard is first installed.
+        timestamps = readEvents(accountId)
+          .filter(e => e && !ESSENTIAL.has(e.event) && Number.isFinite(e.ts))
+          .map(e => e.ts);
+      }
+      timestamps = timestamps.filter(t => t > now - WINDOW_MS);
+      if (timestamps.length >= MAX_NONESSENTIAL) return false;
+      timestamps.push(now);
+      fs.writeFileSync(quotaFile + ".tmp", JSON.stringify(timestamps));
+      fs.renameSync(quotaFile + ".tmp", quotaFile);
+    }
     const events = readEvents(accountId);
-    events.push({ ts: Date.now(), event, ...cleanDetails(details) });
+    events.push({ ts: now, event, ...cleanDetails(details) });
     const trimmed = events.slice(-MAX_EVENTS);
     const tmp = file + ".tmp";
     fs.writeFileSync(tmp, JSON.stringify(trimmed));
@@ -62,6 +93,12 @@ function record(accountId, event, details) {
   } catch (err) {
     console.log("customerEvents: could not write event", err && err.message);
     return false;
+  } finally {
+    if (quotaLock) {
+      try { fs.rmdirSync(quotaLock); } catch (err) {
+        console.log("customerEvents: could not release quota lock", err && err.message);
+      }
+    }
   }
 }
 
@@ -96,4 +133,4 @@ function list(accountId, { event, since, limit = 100, offset = 0 } = {}) {
   return { total, events: events.slice(off, off + lim) };
 }
 
-module.exports = { MAX_EVENTS, DIR, fileFor, record, track, list, readEvents };
+module.exports = { MAX_EVENTS, MAX_NONESSENTIAL, WINDOW_MS, DIR, fileFor, record, track, list, readEvents };

@@ -22,11 +22,56 @@ test("record writes a JSON array to logs/customers/<accountId>.json", () => {
 });
 
 test("array never grows past 1000; oldest entries drop", () => {
-  for (let i = 0; i < 1005; i++) ev.record(ID, "server.start", { n: i });
+  for (let i = 0; i < 1005; i++) ev.record(ID, "server.create", { n: i });
   const data = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.strictEqual(data.length, 1000);
   assert.strictEqual(data[data.length - 1].n, 1004);
   assert.strictEqual(data[0].n, 5);
+});
+
+test("non-essential events share a rolling per-customer 50 event limit", () => {
+  const originalNow = Date.now;
+  let now = 2_000_000_000_000;
+  Date.now = () => now;
+  try {
+    for (let i = 0; i < 50; i++) assert.strictEqual(ev.record("acc_rate", i % 2 ? "server.start" : "billing.cancel"), true);
+    assert.strictEqual(ev.record("acc_rate", "server.stop"), false);
+    assert.strictEqual(ev.record("acc_other", "server.stop"), true);
+    assert.strictEqual(ev.record("acc_rate", "server.create"), true);
+    assert.strictEqual(ev.record("acc_rate", "server.delete"), true);
+    now += ev.WINDOW_MS - 1;
+    assert.strictEqual(ev.record("acc_rate", "server.stop"), false);
+    now++;
+    assert.strictEqual(ev.record("acc_rate", "server.stop"), true);
+  } finally { Date.now = originalNow; }
+});
+
+test("essential events cannot bypass the quota by evicting history", () => {
+  for (let i = 0; i < 50; i++) assert.strictEqual(ev.record("acc_eviction", "server.start"), true);
+  for (let i = 0; i < 1001; i++) assert.strictEqual(ev.record("acc_eviction", "server.create"), true);
+  assert.strictEqual(ev.record("acc_eviction", "server.start"), false);
+  assert.strictEqual(ev.readEvents("acc_eviction").length, 1000);
+});
+
+test("existing recent history seeds the limit and details cannot override event identity", () => {
+  fs.writeFileSync(path.join(tmp, "logs/customers/acc_old.json"), JSON.stringify(Array.from({length: 50}, () => ({ts: Date.now(), event: "server.start"}))));
+  assert.strictEqual(ev.record("acc_old", "server.stop"), false);
+  assert.strictEqual(ev.record("acc_old", "server.create", {event: "server.stop", ts: 1}), true);
+  const last = ev.readEvents("acc_old").at(-1);
+  assert.strictEqual(last.event, "server.create");
+  assert.notStrictEqual(last.ts, 1);
+});
+
+test("a locked or corrupt quota fails closed without blocking essential events", () => {
+  const quotaDir = path.join(tmp, "logs/customer-event-limits");
+  fs.mkdirSync(quotaDir, { recursive: true });
+  fs.mkdirSync(path.join(quotaDir, "acc_locked.json.lock"));
+  assert.strictEqual(ev.record("acc_locked", "server.stop"), false);
+  assert.strictEqual(ev.record("acc_locked", "server.delete"), true);
+  fs.writeFileSync(path.join(quotaDir, "acc_corrupt.json"), "bad json");
+  assert.strictEqual(ev.record("acc_corrupt", "server.stop"), false);
+  assert.strictEqual(ev.record("acc_corrupt", "server.create"), true);
+  assert.strictEqual(fs.existsSync(path.join(quotaDir, "acc_corrupt.json.lock")), false);
 });
 
 test("unsafe account ids are rejected and secret keys are dropped", () => {
