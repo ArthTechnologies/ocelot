@@ -65,7 +65,7 @@ test('empty, whitespace, keyless, mode-less and bad-mode configs are rejected an
 test('provider mode needs a stripeKey (checked on the real mode key, not on comments); other modes do not', fx(() => {
   fs.writeFileSync('config.txt', 'mode=provider\nstripeKey=\nnodeName=n\n'); rejects(() => run(), 'EINVALID');
   fs.writeFileSync('config.txt', '# mode=provider\nmode=user\nstripeKey=\nnodeName=n\n'); run();
-  fs.writeFileSync('config.txt', 'mode=solo\nstripeKey=\nnodeName=n\n'); run();
+  fs.writeFileSync('config.txt', 'mode=solo\nstripeKey=\nnodeName=n\npepper=' + configFile.parseConfig(raw()).pepper + '\n'); run();
   assert.equal(configFile.parseConfig(raw()).mode, 'solo');
 }));
 test('a default-only config is refused when a known-good copy has real settings', fx(() => {
@@ -93,10 +93,10 @@ test('atomicWrite refuses empty content, preserves mode, and replaces a symlink 
   assert.ok(fs.lstatSync('config.txt').isSymbolicLink()); assert.equal(fs.readFileSync('real.txt', 'utf8'), 'new=2\n');
   assert.equal(fs.statSync('real.txt').mode & 0o777, 0o640);
 }));
-test('stale locks (dead pid, or too old) never block startup; a live fresh lock is waited out then skipped', fx(() => {
+test('stale locks (dead pid, or an ownerless old file) never block startup; a live fresh lock is waited out then skipped', fx(() => {
   fs.writeFileSync('config.txt', GOOD);
   fs.writeFileSync('config.txt.lock', '999999999:1:dead'); run();
-  fs.writeFileSync('config.txt.lock', `${process.pid}:1:old`); fs.utimesSync('config.txt.lock', 1, 1); run();
+  fs.writeFileSync('config.txt.lock', ''); fs.utimesSync('config.txt.lock', 1, 1); run();
   assert.ok(!fs.existsSync('config.txt.lock'));
   fs.writeFileSync('config.txt', GOOD + 'added=1\n'); fs.writeFileSync('config.txt.lock', `${process.ppid}:1:live`);
   const text = raw(), result = run({ lock: { waitMs: 150 } });
@@ -123,7 +123,7 @@ test('known-good survives rotation floods, zero-byte and default-only snapshots'
   fs.writeFileSync('config.txt', ''); assert.equal(configFile.sampleKnownGood(), false);
   fs.writeFileSync('config.txt', TEMPLATE.replace('mode=provider', 'mode=user')); assert.equal(configFile.sampleKnownGood(), false);
   assert.ok(backup.readKnownGood().toString().includes('nodeName=n1'));
-  fs.writeFileSync('config.txt', 'mode=solo\nnodeName=n2\n'); assert.equal(configFile.sampleKnownGood(), true);
+  fs.writeFileSync('config.txt', backup.readKnownGood().toString().replace('nodeName=n1', 'nodeName=n2')); assert.equal(configFile.sampleKnownGood(), true);
   assert.ok(backup.readKnownGood().toString().includes('nodeName=n2'));
 }));
 test('errors and logs name settings, never values', fx(() => {
@@ -140,3 +140,38 @@ test('Stripe client: provider mode with no key fails clearly; other modes get a 
   stripeClient.createStripe('sk_test_fake', { module: 'stripe-modern', clientOptions: { apiVersion: 'v' } }, { mode: 'provider', load });
   assert.deepEqual(made[1], ['sk_test_fake', { apiVersion: 'v' }]);
 });
+
+const FULL = TEMPLATE.replace('stripeKey=', 'stripeKey=sk_test_FAKEKEY1234567890').replace('nodeName=quartz', 'nodeName=n1').replace('maxServers=8', 'maxServers=4');
+test('a truncated provider config (mode + long stripeKey + one known key) is rejected and cannot replace known-good', fx(() => {
+  fs.writeFileSync('config.txt', FULL); run();
+  const good = backup.readKnownGood().toString();
+  const truncated = 'mode=provider\nnodeName=n1\nstripeKey=sk_test_FAKEKEY1234567890\n';
+  fs.writeFileSync('config.txt', truncated);
+  rejects(() => run(), 'ETRUNCATED'); assert.equal(raw(), truncated);
+  assert.equal(backup.readKnownGood().toString(), good);
+  assert.ok(configFile.lostSettings(truncated, good, TEMPLATE).includes('maxServers'));
+}));
+test('an older config that only lacks newly added template keys still migrates and updates known-good', fx(() => {
+  fs.writeFileSync('config.txt', FULL); run();
+  const older = raw().split('\n').filter((l) => !/^(enableFreeTrial|staffCloneSlots|observerUrl|cloudflareVerifySiteKey)=/.test(l)).join('\n');
+  fs.writeFileSync('config.txt', older.replace('maxServers=4', 'maxServers=6')); assert.equal(run().changed, true);
+  const c = configFile.parseConfig(raw()); assert.equal(c.maxServers, '6'); assert.ok('enableFreeTrial' in c);
+  assert.ok(backup.readKnownGood().toString().includes('enableFreeTrial='));
+}));
+test('periodic sampling ignores a partial or blanked config and keeps the good copy', fx(() => {
+  fs.writeFileSync('config.txt', FULL); run();
+  const good = backup.readKnownGood().toString(), merged = raw();
+  fs.writeFileSync('config.txt', 'mode=provider\nnodeName=n1\nstripeKey=sk_test_FAKEKEY1234567890\n');
+  assert.equal(configFile.sampleKnownGood(), false);
+  fs.writeFileSync('config.txt', merged.replace('maxServers=4', 'maxServers='));
+  assert.equal(configFile.sampleKnownGood(), false);
+  assert.equal(backup.readKnownGood().toString(), good);
+  fs.writeFileSync('config.txt', merged.replace('maxServers=4', 'maxServers=6')); assert.equal(configFile.sampleKnownGood(), true);
+  assert.ok(backup.readKnownGood().toString().includes('maxServers=6'));
+}));
+test('a lock held by a live process is never removed for its age', fx(() => {
+  fs.writeFileSync('config.txt', FULL); run();
+  fs.writeFileSync('config.txt', FULL + 'added=1\n'); fs.writeFileSync('config.txt.lock', `${process.ppid}:1:live`); fs.utimesSync('config.txt.lock', 1, 1);
+  const text = raw(); assert.equal(run({ lock: { waitMs: 150, staleMs: 1 } }).skipped, true);
+  assert.equal(raw(), text); assert.equal(fs.readFileSync('config.txt.lock', 'utf8'), `${process.ppid}:1:live`);
+}));

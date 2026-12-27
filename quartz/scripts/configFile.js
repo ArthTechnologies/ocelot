@@ -90,6 +90,17 @@ function validateConfig(text, templateText) {
   return problems;
 }
 
+// Non-empty settings in the reference (known-good) copy that the candidate no
+// longer has at all, or has blanked. A truncated or reset file loses settings;
+// an older file that merely lacks newly added template keys loses none.
+// Returns key names only. Deliberate removals need the known-good copy deleted.
+function lostSettings(candidateText, referenceText, templateText = '') {
+  const candidate = parseConfig(candidateText), reference = parseConfig(referenceText), defaults = parseConfig(templateText);
+  // A lost setting that still equals the template default is restored by the
+  // merge and loses nothing; only customised values count.
+  return Object.keys(reference).filter((key) => reference[key] !== '' && key !== 'setup' && reference[key] !== defaults[key] && (candidate[key] === undefined || candidate[key] === ''));
+}
+
 // True when every value is empty or equals the template default. mode and the
 // generated pepper are ignored: a reset file still passes for another mode.
 function isDefaultOnly(text, templateText) {
@@ -104,7 +115,7 @@ function pidAlive(pid) {
 }
 
 // Exclusive lock file beside config.txt. A lock is stale when its owner pid is
-// gone or it is older than LOCK_STALE_MS; stale locks are removed, so a crash
+// gone (or, with no readable owner, older than LOCK_STALE_MS); stale locks are removed, so a crash
 // can never block startup. Timing out throws ConfigError('ELOCK'); callers
 // skip the rewrite instead of failing to boot.
 function withLock(target, fn, options = {}) {
@@ -121,7 +132,10 @@ function withLock(target, fn, options = {}) {
       let content = null, age = Infinity;
       try { content = fs.readFileSync(lock, 'utf8'); age = Date.now() - fs.statSync(lock).mtimeMs; } catch (_) { continue; }
       const owner = parseInt(content.split(':')[0], 10);
-      if (!pidAlive(owner) || age > staleMs) {
+      // A live owner's lock is never removed for its age (it may just be slow
+      // or paused); age only clears locks with no readable owner, e.g. a crash
+      // between creating the file and writing the pid.
+      if (Number.isInteger(owner) && owner > 0 ? !pidAlive(owner) : age > staleMs) {
         // Only remove the exact lock we inspected.
         try { if (fs.readFileSync(lock, 'utf8') === content) fs.unlinkSync(lock); } catch (_) {}
         continue;
@@ -175,6 +189,10 @@ function updateOnStartup(options = {}) {
     if (knownGood && isDefaultOnly(text, templateText) && !isDefaultOnly(knownGood.toString('utf8'), templateText)) {
       throw new ConfigError('config.txt only contains default values but a known-good copy has real settings; config.txt was left unchanged', 'EDEFAULTS');
     }
+    if (knownGood) {
+      const lost = lostSettings(text, knownGood.toString('utf8'), templateText);
+      if (lost.length) throw new ConfigError('config.txt is missing settings that the known-good copy has (' + lost.join(', ') + '), so it may be truncated; config.txt was left unchanged. Restore it from assets/config-backups/known-good.conf, or delete that file if the removal was intended', 'ETRUNCATED');
+    }
     const merged = mergeConfig(templateText, text, options.deps);
     const mergedProblems = validateConfig(merged, templateText);
     if (mergedProblems.length) throw new ConfigError('merged config is invalid, config.txt was left unchanged: ' + mergedProblems.join('; '), 'EINVALID');
@@ -203,6 +221,9 @@ function sampleKnownGood(templateFile = 'assets/template/config.txt') {
   const text = buffer.toString('utf8');
   const templateText = fs.readFileSync(templateFile, 'utf8');
   if (validateConfig(text, templateText).length || isDefaultOnly(text, templateText)) return false;
+  const knownGood = configBackup.readKnownGood();
+  // A partial file must not replace (or be recorded next to) the good copy.
+  if (knownGood && lostSettings(text, knownGood.toString('utf8'), templateText).length) return false;
   configBackup.snapshot(buffer);
   return configBackup.saveKnownGood(buffer);
 }
@@ -212,4 +233,4 @@ function watch(intervalMs = 30000) {
   return timer;
 }
 
-module.exports = { ConfigError, MODES, parseConfig, parseEntries, mergeConfig, validateConfig, isDefaultOnly, withLock, atomicWriteConfig, updateOnStartup, sampleKnownGood, watch };
+module.exports = { lostSettings, ConfigError, MODES, parseConfig, parseEntries, mergeConfig, validateConfig, isDefaultOnly, withLock, atomicWriteConfig, updateOnStartup, sampleKnownGood, watch };
