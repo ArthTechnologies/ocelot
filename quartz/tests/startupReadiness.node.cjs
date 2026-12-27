@@ -13,7 +13,7 @@ function launch(index, state = 'starting') {
   let killed = 0;
   const observed = [];
   const context = { count: 0, readinessTail: '', id: '2', server: {}, states: { 2: state }, terminalOutput: { 2: '' }, lastStartFailure: {},
-    geyserCompat: { observe(_id, _server, text) { observed.push(text); } }, console: { log() {} }, ls: { kill() { killed++; } }, killObstructingProcess() { killed++; } };
+    bedrockDns: { observe() {} }, geyserCompat: { observe(_id, _server, text) { observed.push(text); } }, console: { log() {} }, ls: { kill() { killed++; } }, killObstructingProcess() { killed++; } };
   const callback = vm.runInNewContext(`(data) => {${handlers[index][1]}\n}`, context);
   return { push: text => callback(Buffer.from(text)), context, observed, killed: () => killed };
 }

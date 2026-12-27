@@ -1,0 +1,18 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {create} = require('../scripts/bedrockDns.js');
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+function fixture(){
+ let writes=[],timers=[],active=true, fail=false, subdomain='example';
+ const rec={id:'abcd1234',type:'SRV',name:'_minecraft._udp.example.arthmc.xyz',data:{port:10121,priority:10,weight:5,target:'node.arthmc.xyz'}};
+ const security={isSafeDnsLabel:s=>/^[a-z0-9-]+$/i.test(s),curlGetJSON:async()=>({success:true,result:[rec]}),curlPatchJSON:async(url,h,body)=>{writes.push({url,body});if(fail)return {success:false};rec.data.port=body.data.port;return {success:true}}};
+ const dns=create({config:{address:'arthmc.xyz',cloudflareZone:'zone'},security,readServer:()=>({subdomain}),isCurrent:()=>active,schedule:fn=>{timers.push(fn)},log:()=>{}});
+ dns.start('121');return {dns,writes,timers,stop:()=>active=false,fail:v=>fail=v,unclaim:()=>subdomain=null};
+}
+test('only a confirmed Geyser UDP start changes the DNS record',async()=>{const a=fixture();a.dns.observe('121','Done (1s)\nStarted Geyser on UDP ');await tick();assert.equal(a.writes.length,0);a.dns.observe('121','port 10187\n');await tick();assert.equal(a.writes.length,1);assert.equal(a.writes[0].body.data.port,10187);assert.equal(a.writes[0].body.data.target,'node.arthmc.xyz')});
+test('failed update retries while same server is running',async()=>{const a=fixture();a.fail(true);a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.equal(a.timers.length,1);a.fail(false);await a.timers.shift()();assert.equal(a.writes.length,2)});
+test('old boot retry cannot update after a restart',async()=>{const a=fixture();a.fail(true);a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();a.dns.start('121');a.fail(false);await a.timers.shift()();assert.equal(a.writes.length,1)});
+test('no write occurs for stopped server or no subdomain',async()=>{const a=fixture();a.stop();a.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.equal(a.writes.length,0);const b=fixture();b.unclaim();b.dns.observe('121','Started Geyser on UDP port 10187\n');await tick();assert.equal(b.writes.length,0)});
+
+test('accepts the published host and port startup format',async()=>{const a=fixture();a.dns.observe('121','[Geyser-Spigot] Started Geyser on 0.0.0.0:10187\n');await tick();assert.equal(a.writes[0].body.data.port,10187)});
+test('does not trust unrelated or incomplete startup lines',async()=>{const a=fixture();a.dns.observe('121','Started Geyser on UDP port 10187 and failed\n');await tick();assert.equal(a.writes.length,0)});
