@@ -50,6 +50,7 @@ function createStopAction(mc, options) {
       const checked = plan({ serverId });
       if (!checked.ok) throw new Error(checked.reason);
       const startedAt = Date.now();
+      if (mc.markDeliberateStop) mc.markDeliberateStop(serverId, "staff");
       mc.stop(serverId, { gracefulOnly: true });
       return new Promise((resolve) => {
         const timer = setInterval(() => {

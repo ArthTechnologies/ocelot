@@ -215,7 +215,9 @@ function getLastStartFailure(id) {
   return lastStartFailure[id] || null;
 }
 function recordStartFailure(id, exitCode, message) {
-  lastStartFailure[id] = { at: Date.now(), exitCode, message };
+  // `kind` ("environment" or "server") lets the watchdog keep retrying a node
+  // fault (Docker down, disk full) without using up the server's own budget.
+  lastStartFailure[id] = { at: Date.now(), exitCode, message, kind: startFailure.classifyFailure(exitCode, message) };
 }
 const captureLaunchExit = startFailure.createStartFailureCapture({
   execFile: (cmd, args) => security.execFileAsync(cmd, args, { timeout: 15000 }),
@@ -365,10 +367,36 @@ function resetWatchdogFailures(id) {
   const details = data.serverStateDetails[id] || (data.serverStateDetails[id] = {});
   details.failureCount = 0;
   details.shouldBeRunning = true;
+  // Starting again is the customer's (or staff's) new intent.
+  delete details.deliberateStopAt;
+  delete details.stopReason;
+  delete details.environmentFailures;
+  delete details.nextRetryAt;
   // Do not count the previous attempt again on the next watchdog tick.
   const prior = getLastStartFailure(id) || details.lastStartFailure;
   if (prior && prior.at) details.lastCountedStartFailure = prior.at;
   delete details.gaveUp;
+  writeJSON("assets/data.json", data);
+}
+// A deliberate stop (customer Stop/Kill, subscription expiry or pause, the
+// Vega stop action) is the one record that says "do not bring this back".
+// Every stop path only changes the in-memory state, so without this the
+// watchdog saw a true->false drop and restarted the server ~6 minutes later,
+// and a Quartz restart auto-started it from a stale shouldBeRunning flag.
+// Call it explicitly from those paths only: restart, update, restore and
+// Quartz's own shutdown also stop servers but must leave the intent alone.
+function markDeliberateStop(id, reason) {
+  const data = readJSON("assets/data.json");
+  if (!data.serverStateDetails) data.serverStateDetails = {};
+  const details = data.serverStateDetails[id] || (data.serverStateDetails[id] = {});
+  details.shouldBeRunning = false;
+  details.deliberateStopAt = Date.now();
+  details.stopReason = reason || "customer";
+  details.failureCount = 0;
+  details.lastFailure = null;
+  delete details.gaveUp;
+  delete details.nextRetryAt;
+  delete details.environmentFailures;
   writeJSON("assets/data.json", data);
 }
 function readBedrockPort(id, server) {
@@ -3660,6 +3688,7 @@ function restoreAfterRefresh(saved, since) {
 module.exports = {
   getLastStartFailure,
   resetWatchdogFailures,
+  markDeliberateStop,
   allocatedRamGB,
   snapshotForRefresh,
   hasTrackedServerRun,

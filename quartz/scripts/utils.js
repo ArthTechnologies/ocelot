@@ -1,5 +1,6 @@
 const { subscriptionPeriodEnd } = require("./subscriptionPeriod.js");
 const fs = require("fs");
+const atomicJson = require("./atomicJson.js");
 const commands = require("./commands.js");
 const config = getConfig();
 const mode = config.mode;
@@ -38,9 +39,23 @@ function readJSON(file) {
       console.log(file + " does not exist.");
     }
   } catch (error) {
-    console.log("error parsing json for " + file, error);
+    // Never print the file's contents: accounts hold password hashes and tokens.
+    console.log("error parsing json for " + file, error && error.message);
+    atomicJson.quarantineCorrupt(file);
   }
   return json;
+}
+
+// Like readJSON, but a corrupt file is reported instead of becoming {}.
+// Anything that deletes or rewrites records based on what it read must use
+// this and stop on "corrupt".
+function readJSONChecked(file) {
+  const result = atomicJson.readJSONChecked(file);
+  if (result.status === "corrupt") {
+    console.log("error parsing json for " + file, result.error && result.error.message);
+    atomicJson.quarantineCorrupt(file);
+  }
+  return result;
 }
 
 function writeJSON(file, json) {
@@ -50,7 +65,7 @@ function writeJSON(file, json) {
     console.log("Writing " + file);
   }
   try {
-    fs.writeFileSync(file, JSON.stringify(json, null, 2));
+    atomicJson.atomicWriteFile(file, JSON.stringify(json, null, 2));
   } catch (error) {
     console.log("error writing json for " + file, error);
   }
@@ -341,6 +356,7 @@ async function enforceSubscription(entry) {
     if (require("./mc.js").getState(entry.serverId) !== "false") {
       require("./customerEvents.js").record(entry.accountId, "expiry.stopped", { serverId: String(entry.serverId), reason: "subscription paused" });
     }
+    if (require("./mc.js").markDeliberateStop) require("./mc.js").markDeliberateStop(entry.serverId, "paused");
     require("./mc.js").stopAsync(entry.serverId, () => {
       console.log("Server " + entry.serverId + " stopped.");
     });
@@ -354,6 +370,7 @@ async function enforceSubscription(entry) {
   if (f.getState(entry.serverId) !== "false") {
     require("./customerEvents.js").record(entry.accountId, "expiry.stopped", { serverId: String(entry.serverId), reason: "no active subscription" });
   }
+  if (f.markDeliberateStop) f.markDeliberateStop(entry.serverId, "expiry");
   f.stopAsync(entry.serverId, () => {
     console.log("Server " + entry.serverId + " stopped.");
   });

@@ -166,16 +166,52 @@ function createStartFailureCapture(deps) {
   };
 }
 
+// Is this failure the node's fault (Docker down, disk full, port taken by a
+// leftover container) rather than the server's own (bad flag, bad jar)? Node
+// faults pass on their own, so they must never use up a server's retry budget:
+// a 15-minute Docker outage used to park every server on the node for good.
+const ENVIRONMENT_PATTERNS = [
+  /docker daemon/i,
+  /cannot connect to the docker/i,
+  /port is already allocated/i,
+  /no space left/i,
+  /enospc/i,
+  /enoent/i,
+  /command not found/i,
+  /spawn docker/i,
+  /pull access denied|failed to pull|manifest unknown|i\/o timeout|tls handshake/i,
+  /cannot allocate memory|out of memory|oom/i,
+];
+function classifyFailure(exitCode, message) {
+  if (exitCode === 127 || exitCode === 125) return "environment";
+  const text = String(message || "");
+  return ENVIRONMENT_PATTERNS.some((re) => re.test(text)) ? "environment" : "server";
+}
+
 // One watchdog tick for one server. Pure: returns the updated details plus
 // what to do. A start that never reached "true" is counted through
 // `startFailure` (mc.getLastStartFailure), which the old true->false check
-// missed. After MAX_RETRIES consecutive failures it stops for good
-// (shouldBeRunning=false) instead of resetting itself and looping.
-const MAX_RETRIES = 3;
+// missed.
+//
+// - A deliberate stop (details.deliberateStopAt, written by
+//   mc.markDeliberateStop) is never a failure and is never restarted.
+// - `input.startPending` (a boot start is queued or running) counts nothing:
+//   the server has not been tried yet.
+// - Server-caused failures back off 5, 15, 45, 120 minutes and give up after
+//   MAX_RETRIES (shouldBeRunning=false, gaveUp set).
+// - Node-caused failures keep retrying, backed off up to 30 minutes, and
+//   never give up. They are tracked separately in environmentFailures.
+const MAX_RETRIES = 6;
 const RETRY_DELAY_MS = 5 * 60 * 1000;
+const SERVER_BACKOFF_MS = [5, 15, 45, 120].map((m) => m * 60 * 1000);
+const ENVIRONMENT_BACKOFF_MS = [5, 10, 20, 30].map((m) => m * 60 * 1000);
+
+function backoffMs(table, failures) {
+  return table[Math.min(Math.max(failures, 1), table.length) - 1];
+}
 
 function watchdogStep(previous, input) {
-  const { currentState, previousState, startFailure, now } = input;
+  const { currentState, previousState, startFailure, now, startPending } = input;
   const d = Object.assign(
     { shouldBeRunning: currentState === "true", lastState: currentState, failureCount: 0, lastFailure: null, lastSuccess: null },
     previous || {}
@@ -184,28 +220,53 @@ function watchdogStep(previous, input) {
 
   if (currentState === "true") {
     d.failureCount = 0;
+    d.environmentFailures = 0;
     d.lastSuccess = now;
     d.shouldBeRunning = true;
     delete d.gaveUp;
     delete d.lastStartFailure;
-  } else if (currentState === "false" && previousState === "true") {
-    d.failureCount++;
-    d.lastFailure = now;
-    // The same failed boot may have happened entirely between ticks.
-    if (startFailure) d.lastCountedStartFailure = startFailure.at;
-  } else if (startFailure && startFailure.at > (d.lastCountedStartFailure || 0)) {
-    d.failureCount++;
-    d.lastFailure = startFailure.at;
-    d.lastCountedStartFailure = startFailure.at;
+    delete d.deliberateStopAt;
+    delete d.stopReason;
+    delete d.nextRetryAt;
+    d.lastState = currentState;
+    return { details: d, action };
+  }
+
+  // The customer (or expiry sweep, or staff) stopped it on purpose.
+  if (d.deliberateStopAt) {
+    d.shouldBeRunning = false;
+    d.lastState = currentState;
+    return { details: d, action };
+  }
+
+  const countFailure = (at) => {
+    const kind = startFailure && startFailure.kind === "environment" ? "environment" : "server";
+    if (kind === "environment") d.environmentFailures = (d.environmentFailures || 0) + 1;
+    else d.failureCount++;
+    d.lastFailure = at;
+    d.lastFailureKind = kind;
+    const attempts = kind === "environment" ? d.environmentFailures : d.failureCount;
+    d.nextRetryAt = at + backoffMs(kind === "environment" ? ENVIRONMENT_BACKOFF_MS : SERVER_BACKOFF_MS, attempts);
+  };
+
+  if (!startPending) {
+    if (currentState === "false" && previousState === "true") {
+      countFailure(now);
+      // The same failed boot may have happened entirely between ticks.
+      if (startFailure) d.lastCountedStartFailure = startFailure.at;
+    } else if (startFailure && startFailure.at > (d.lastCountedStartFailure || 0)) {
+      countFailure(startFailure.at);
+      d.lastCountedStartFailure = startFailure.at;
+    }
   }
   if (startFailure && currentState !== "true") d.lastStartFailure = startFailure;
 
-  if (d.shouldBeRunning && currentState === "false") {
+  if (d.shouldBeRunning && currentState === "false" && !startPending) {
     if (d.failureCount >= MAX_RETRIES) {
       d.shouldBeRunning = false;
       d.gaveUp = now;
       action = "giveUp";
-    } else if (now - (d.lastFailure || 0) > RETRY_DELAY_MS) {
+    } else if (now >= (d.nextRetryAt || (d.lastFailure || 0) + RETRY_DELAY_MS)) {
       action = "restart";
     }
   }
@@ -213,12 +274,30 @@ function watchdogStep(previous, input) {
   return { details: d, action };
 }
 
+// Boot-time migration for records written before stop intent existed. Back
+// then Stop never cleared shouldBeRunning, so a server stopped just before the
+// upgrade would be started again on the first boot. A stopped server with no
+// failure evidence at all (no recorded start failure, no failure count) was
+// stopped on purpose, so clear its flag. Returns true when it did.
+function migrateLegacyStop(details, savedState, lastStartFailure) {
+  if (!details || details.deliberateStopAt) return false;
+  if (savedState === "true" || !details.shouldBeRunning) return false;
+  if (details.gaveUp || details.lastStartFailure || lastStartFailure) return false;
+  if (details.nextRetryAt) return false; // a retry is already scheduled
+  details.shouldBeRunning = false;
+  details.legacyStopAssumed = true;
+  return true;
+}
+
 module.exports = {
+  migrateLegacyStop,
   validateStartupFlags,
   takeContainerId,
   createContainerOutputReader,
   summarizeOutput,
   createStartFailureCapture,
   watchdogStep,
+  classifyFailure,
   MAX_RETRIES,
+  RETRY_DELAY_MS,
 };
