@@ -98,74 +98,18 @@ if (!fs.existsSync("config.txt")) {
   );
   process.exit(1);
 } else {
-  //this compares the current config.txt to the template, and adds any new settings to the config.txt
-  let template = fs
-    .readFileSync("assets/template/config.txt")
-    .toString()
-    .split("\n");
-  const configBackup = require("./scripts/configBackup.js");
-  const originalConfig = configBackup.readConfig();
-  configBackup.snapshot(originalConfig);
-  let current = originalConfig.toString().split("\n");
-  for (let i in template) {
-    for (let j in current) {
-      if (template[i].includes("=") && current[j].includes("=")) {
-        let templateLine = template[i].split("=")[0];
-        let currentLine = current[j].split("=")[0];
-        if (templateLine == currentLine) {
-          //pepper and forwardingSecret need to have random values generated
-          if (
-            (templateLine == "pepper" || templateLine == "forwardingSecret") &&
-            current[j].split("=")[1] == ""
-          ) {
-            template[i] =
-              template[i].split("=")[0] +
-              "=" +
-              crypto
-                .createHash("sha256")
-                .update(current[j].split("=")[1])
-                .digest("hex");
-          } else if (
-            templateLine == "forwardingSecret" &&
-            !current[j].includes("hash_")
-          ) {
-            template[i] =
-              template[i].split("=")[0] +
-              "=hash_" +
-              files.hashNoSalt(current[j].split("=")[1]);
-          } else if (current[j].split("=")[1] == "undefined") {
-            template[i] = template[i].split("=")[0] + "=";
-          } else {
-            template[i] =
-              template[i].split("=")[0] + "=" + current[j].split("=")[1];
-          }
-        }
-      }
-    }
-  }
-
-  //mechanism to make sure config isn't being messed up
-  let mode;
-  let stripeKey;
-  for (let i in template) {
-    if (template[i].includes("stripeKey")) {
-      stripeKey = template[i].split("=")[1];
-    }
-  }
-  for (let i in current) {
-    if (current[i].includes("mode")) {
-      mode = current[i].split("=")[1];
-    }
-  }
-
-  if (!(mode == "provider" && stripeKey.split("").length < 10)) {
-    fs.writeFileSync("config.txt", template.join("\n"));
-    try { configBackup.snapshotExisting(); } catch (_) { console.error("[configBackup] Unable to back up updated configuration."); }
-    configBackup.watch();
-  } else {
-    console.log("Error with writing config. Exiting...");
+  // Compare config.txt to the template and add any new settings. It is only
+  // rewritten when something actually changed, atomically, and never replaced
+  // with defaults when it looks damaged (see scripts/configFile.js).
+  const configFile = require("./scripts/configFile.js");
+  try {
+    configFile.updateOnStartup();
+  } catch (error) {
+    // Messages name settings, never values.
+    console.log("Error with config.txt: " + error.message + ". Exiting...");
     process.exit(1);
   }
+  configFile.watch();
 }
 
 if (!fs.existsSync("logs")) {
@@ -289,7 +233,7 @@ let modVersions = [{ c: "modded", s: "forge", v: "1.19.4" }];
 
 const config = require("./scripts/utils.js").getConfig();
 require('./scripts/nodeRefreshAction').configure({ mc: f, ftp, config, backups, modpackChecker, scraper, staffClone: require('./scripts/staffClone.js').getDefault(), geyserProbe: require('./scripts/geyserProbe.js').getDefault() });
-const stripe = require("stripe")(config.stripeKey);
+const stripe = require("./scripts/stripeClient.js").createStripe(config.stripeKey);
 
 if (!fs.existsSync("assets/jars")) {
   fs.mkdirSync("assets/java");

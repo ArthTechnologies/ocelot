@@ -2,11 +2,11 @@ const express = require("express");
 const Router = express.Router();
 const config = require("../scripts/utils.js").getConfig();
 let stripeKey = config.stripeKey;
-const stripe = require("stripe")(stripeKey);
+const stripe = require("../scripts/stripeClient.js").createStripe(stripeKey);
 // Flexible billing mode needs a modern API version. New subscriptions are
 // created flexible so customers can pause them; subscriptions that already
 // exist stay classic and are never migrated.
-const checkoutStripe = require("stripe-modern")(stripeKey, { apiVersion: "2025-06-30.basil" });
+const checkoutStripe = require("../scripts/stripeClient.js").createStripe(stripeKey, { module: "stripe-modern", clientOptions: { apiVersion: "2025-06-30.basil" } });
 
 Router.post("/:priceId", async (req, res) => {
   try {

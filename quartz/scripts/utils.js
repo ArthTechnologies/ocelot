@@ -4,26 +4,29 @@ const commands = require("./commands.js");
 const config = getConfig();
 const mode = config.mode;
 const path = require("path");
-const stripe = require("stripe")(config.stripeKey);
+const stripe = require("./stripeClient.js").createStripe(config.stripeKey, undefined, { mode });
 const files = require("./files.js");
 const pathTraversal = require("./security/pathtraversal.js");
 
 
 function getConfig() {
-  let config = {};
-  try {
-    const configTxt = fs.readFileSync("config.txt", "utf8").split("\n");
-    configTxt.forEach((line) => {
-      if (line.includes("=")) {
-        let splitLine = line.split("=");
-        config[splitLine[0]] = splitLine[1];
-      }
-    });
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-    // config.txt not found, return empty config
+  // Empty means a writer is mid-replace or the file was damaged: retry once,
+  // then fail loudly. Returning {} here made modules boot with every setting
+  // blank (no mode, no keys) and crash later in confusing ways.
+  const { parseConfig } = require("./configFile.js");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let text;
+    try {
+      text = fs.readFileSync("config.txt", "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      // config.txt not found, return empty config
+      return {};
+    }
+    if (text.trim()) return parseConfig(text);
+    if (attempt === 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
   }
-  return config;
+  throw new Error("config.txt is empty. Restore it from assets/config-backups/known-good.conf.");
 }
 
 function readJSON(file) {

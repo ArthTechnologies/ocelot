@@ -7,7 +7,7 @@ const config = require("../../scripts/utils.js").getConfig();
 const readJSON = require("../../scripts/utils.js").readJSON;
 const writeJSON = require("../../scripts/utils.js").writeJSON;
 const stripeKey = config.stripeKey;
-const stripe = require("stripe")(stripeKey);
+const stripe = require("../../scripts/stripeClient.js").createStripe(stripeKey);
 const mode = config.mode;
 
 function getDirectorySize(dirPath) {

@@ -22,6 +22,7 @@ function loadAgent(logs) {
       if (name === 'express') return express;
       if (['fs', 'path', 'zlib'].includes(name)) return require(name);
       if (name === 'stripe') return () => ({});
+      if (name.endsWith('/stripeClient.js')) return { createStripe: () => ({}) };
       if (name.endsWith('/utils.js')) return utils;
       if (name.endsWith('/backupInspection.js')) return inspection;
       if (name.endsWith('/serverCreationSurvey.js')) return require('../scripts/serverCreationSurvey.js');

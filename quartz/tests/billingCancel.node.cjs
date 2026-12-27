@@ -39,6 +39,7 @@ function fixture(status = 'active', customerEmail = 'owner@example.com') {
   const mocks = {
     express: { Router: () => router }, fs: {}, stripe: () => stripe,
     'stripe-modern': (_key, options) => { assert.ok(['2025-06-30.basil', '2026-09-30.endive'].includes(options.apiVersion)); return stripe; },
+    '../scripts/stripeClient.js': { createStripe: (k, o) => (o && o.module ? mocks[o.module](k, o.clientOptions) : mocks.stripe(k)) },
     '../scripts/utils.js': {
       getConfig: () => ({ mode: 'provider' }),
       readJSON: () => ({ email: 'owner@example.com', token: 'valid', servers: [] }),

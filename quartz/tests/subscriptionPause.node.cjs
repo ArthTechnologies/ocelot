@@ -68,6 +68,7 @@ function fixture(subscription, { customerEmail = 'owner@example.com', resumeStat
   const mocks = {
     express: { Router: () => router }, fs: {}, stripe: () => base,
     'stripe-modern': (_k, o) => { versions.push(o.apiVersion); return o.apiVersion === pause.PAUSE_API_VERSION ? modern : modern; },
+    '../scripts/stripeClient.js': { createStripe: (k, o) => (o && o.module ? mocks[o.module](k, o.clientOptions) : mocks.stripe(k)) },
     '../scripts/utils.js': {
       getConfig: () => ({ mode: 'provider' }),
       readJSON: () => ({ email: 'owner@example.com', token: 'valid', servers: [] }),
@@ -170,6 +171,7 @@ test('checkout creates flexible subscriptions, with and without a trial', async 
       '../scripts/utils.js': { getConfig: () => ({ stripeKey: 'sk_test_x', enableFreeTrial: trial, stripeReturnUrl: 'https://x/return' }) },
       stripe: () => ({ prices: { retrieve: async () => ({ currency: 'usd' }) }, promotionCodes: { list: async () => ({ data: [] }) } }),
       'stripe-modern': (_k, o) => { version = o.apiVersion; return modern; },
+    '../scripts/stripeClient.js': { createStripe: (k, o) => (o && o.module ? mocks[o.module](k, o.clientOptions) : mocks.stripe(k)) },
     };
     const src = fs.readFileSync(path.join(__dirname, '../routes/checkout.js'), 'utf8');
     vm.runInNewContext(src, { require: (n) => { assert.ok(n in mocks, n); return mocks[n]; }, module: { exports: {} }, console, process });

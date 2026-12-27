@@ -19,6 +19,7 @@ function loadAgent(logs) {
       if (name === 'express') return express;
       if (['fs', 'path', 'zlib'].includes(name)) return require(name);
       if (name === 'stripe') return () => ({});
+      if (name.endsWith('/stripeClient.js')) return { createStripe: () => ({}) };
       if (name.endsWith('/utils.js')) return utils;
       if (name.endsWith('/geyserCompat.js')) return geyserCompat;
       if (name.endsWith('/geyserProbe.js')) return { getDefault: () => ({ list: () => [{ jobId: 'probe-test', status: 'done', cleanedUp: true }] }) };

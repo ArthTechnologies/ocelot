@@ -3,7 +3,7 @@ const Router = express.Router();
 
 
 const stripeKey = require("../scripts/utils.js").getConfig().stripeKey;
-const stripe = require("stripe")(stripeKey);
+const stripe = require("../scripts/stripeClient.js").createStripe(stripeKey);
 
 // Hash function (predictable, static salt)
 function scrambleEmail(email) {
