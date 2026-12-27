@@ -58,6 +58,35 @@ function collectBlockers(current) {
   return found;
 }
 
+// Synchronous check used by every refresh path: clears proven-stale states,
+// then refuses with the structured blocker list if anything remains.
+function gateRuntime(current, refresh, staleStates) {
+  const cleared = staleStates.reconcile(current.mc);
+  const blockers = collectBlockers(current);
+  for (const item of cleared.blockers) {
+    blockers.push({ kind: 'server_state', status: item.status, serverId: item.serverId,
+      detail: `Server is ${item.state} and cannot be proven idle: ${item.reason}` });
+  }
+  if (blockers.length) throw new Error(refusalFor(blockers).reason);
+  refresh.preflight(current.mc, current.ftp, current.config);
+  return cleared.reconciled;
+}
+function refusalFor(blockers) {
+  return { ok: false, blockers,
+    reason: `Wait for ${blockers.length} blocker(s) to finish or be resolved before refreshing: ${blockers.map(describeBlocker).join('; ')}` };
+}
+
+// The operator console's `refreshCode` command: same evaluation and the same
+// immediate recheck, with the snapshot and exit in one synchronous step.
+function runLocalRefresh({ runtime: current, refresh = refreshCode, staleStates = require('./staleRuntimeStates'),
+  exit = code => process.exit(code), log = console } = {}) {
+  if (refresh.load()) throw new Error('An existing refresh handoff needs recovery first.');
+  gateRuntime(current, refresh, staleStates);
+  refresh.prepare(current.mc, current.ftp, current.config);
+  log.log('Refreshing Quartz code; Minecraft and FTP containers remain running.');
+  exit(75);
+}
+
 function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh = refreshCode,
   exit = code => process.exit(code), log = console, staleStates = require('./staleRuntimeStates') } = {}) {
   let pending = false;
@@ -68,8 +97,7 @@ function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh
     if (refresh.load()) throw new Error('An existing refresh handoff needs recovery first.');
     return current;
   }
-  const refusal = blockers => ({ ok: false, blockers,
-    reason: `Wait for ${blockers.length} blocker(s) to finish or be resolved before refreshing: ${blockers.map(describeBlocker).join('; ')}` });
+  const refusal = refusalFor;
 
   // Read-only view. Stale starting/stopping/installing states proven idle are
   // reported but do not block: execution clears them and rechecks.
@@ -109,15 +137,7 @@ function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh
   // Synchronous gate used right before the pull, after it, and in the reload tick.
   function gate() {
     const current = currentRuntime();
-    const cleared = staleStates.reconcile(current.mc);
-    const blockers = collectBlockers(current);
-    for (const item of cleared.blockers) {
-      blockers.push({ kind: 'server_state', status: item.status, serverId: item.serverId,
-        detail: `Server is ${item.state} and cannot be proven idle: ${item.reason}` });
-    }
-    if (blockers.length) throw new Error(refusal(blockers).reason);
-    refresh.preflight(current.mc, current.ftp, current.config);
-    return { current, cleared: cleared.reconciled };
+    return { current, cleared: gateRuntime(current, refresh, staleStates) };
   }
 
   return {
@@ -162,4 +182,4 @@ function createRefreshAction({ git = runGit, getRuntime = () => runtime, refresh
   };
 }
 
-module.exports = { configure, responseContext, createRefreshAction, collectBlockers };
+module.exports = { configure, responseContext, createRefreshAction, collectBlockers, runLocalRefresh };

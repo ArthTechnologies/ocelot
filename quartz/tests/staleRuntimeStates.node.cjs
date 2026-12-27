@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const stale = require('../scripts/staleRuntimeStates');
-const { createRefreshAction } = require('../scripts/nodeRefreshAction');
+const { createRefreshAction, runLocalRefresh } = require('../scripts/nodeRefreshAction');
 
 const HEADER = '  sl  local_address rem_address   st\n';
 function world(states, extra = {}) {
@@ -136,3 +136,51 @@ test('execution clears stale states, pulls, and rechecks right before reload', t
   assert.match(errors.join(), /Wait for/);
   assert.equal(w.states[2], 'starting');
 }));
+
+function local(w, runtime, extra = {}) {
+  const log = [], exits = [], prepared = [];
+  const refresh = { load: () => extra.handoff || null, preflight() { if (extra.preflightThrows) throw new Error(extra.preflightThrows); },
+    prepare() { prepared.push(1); } };
+  const run = () => runLocalRefresh({ runtime, refresh, exit: c => exits.push(c), log: { log: m => log.push(m) },
+    staleStates: { inspect: m => stale.inspect(m, w.deps), reconcile: m => stale.reconcile(m, w.deps) } });
+  return { run, exits, prepared, log };
+}
+test('stdin refreshCode refuses with the structured blocker list and never snapshots or exits', temp(async () => {
+  const w = world({ 1: 'starting' }, { tracked: ['1'] });
+  const probe = { hasActiveJobs: () => true, blockers: () => [{ kind: 'geyser_probe', serverId: '51000', status: 'needs_investigation', detail: 'unlabelled container' }] };
+  const l = local(w, runtimeFor(w, probe));
+  assert.throws(() => l.run(), /\[active\] server_state \(server\/slot 1\)/);
+  assert.throws(() => l.run(), /\[needs_investigation\] geyser_probe \(server\/slot 51000\)/);
+  assert.deepEqual(l.exits, []); assert.deepEqual(l.prepared, []);
+}));
+test('stdin refreshCode refuses for each active job kind', temp(async () => {
+  const w = world({});
+  for (const patch of [{ modpackChecker: { isRunning: () => true } }, { scraper: { isRunning: () => true } },
+    { backups: { getProgressSummary: () => ({ cycle: { running: true }, servers: [] }) } },
+    { backups: { getProgressSummary: () => ({ cycle: { running: false }, servers: [{ id: 5, status: 'in_progress' }] }) } },
+    { staffClone: { hasActiveJobs: () => true } }]) {
+    const l = local(w, { ...runtimeFor(w), ...patch });
+    assert.throws(() => l.run(), /Wait for 1 blocker/);
+    assert.deepEqual(l.exits, []);
+  }
+}));
+test('stdin refreshCode clears proven-stale states, rechecks, snapshots and exits 75 in one step', temp(async () => {
+  const w = world({ 1: 'stopping' });
+  const l = local(w, runtimeFor(w));
+  l.run();
+  assert.equal(w.states[1], 'false');
+  assert.deepEqual(l.prepared, [1]); assert.deepEqual(l.exits, [75]);
+}));
+test('stdin refreshCode honours a failed container preflight and a pending handoff', temp(async () => {
+  const w = world({});
+  let l = local(w, runtimeFor(w), { preflightThrows: 'unexpected container' });
+  assert.throws(() => l.run(), /unexpected container/); assert.deepEqual(l.exits, []);
+  l = local(w, runtimeFor(w), { handoff: { x: 1 } });
+  assert.throws(() => l.run(), /handoff/); assert.deepEqual(l.exits, []);
+}));
+test('run.js routes the stdin command through the shared gate', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../run.js'), 'utf8');
+  const block = source.slice(source.indexOf('case "refreshCode":'), source.indexOf('case "help":'));
+  assert.match(block, /runLocalRefresh/);
+  assert.doesNotMatch(block, /hasActiveJobs|refreshCode\.prepare/);
+});

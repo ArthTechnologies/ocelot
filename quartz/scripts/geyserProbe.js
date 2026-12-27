@@ -39,7 +39,7 @@ class ProbeBlocked extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 function instructions(id) {
-  return `Check it with: docker inspect quartz-geyser-probe-${id}. If it is a leftover Geyser probe (mounts servers/${id} and nothing else), remove it with: docker rm -f quartz-geyser-probe-${id}. Quartz retries every minute and clears the block once the container is gone.`;
+  return `Quartz will not remove this container. A human must first verify the exact container: run docker inspect quartz-geyser-probe-${id} and confirm State.Status is exited or created (never running or restarting), that it is the probe for slot ${id}, and that its only mount is servers/${id}. Only then remove it without force and without volumes: docker rm quartz-geyser-probe-${id}. If it is running or you are unsure, leave it and investigate; Quartz retries every minute and clears the block once the container is gone.`;
 }
 
 // Check the mount as well as the name: never delete a foreign container even

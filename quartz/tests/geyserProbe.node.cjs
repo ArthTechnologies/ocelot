@@ -383,7 +383,12 @@ test('a container without the job label (older probe) is left alone with explici
   await engine.recover();
   assert.ok(!d.calls.some(c => /^(rm|stop)/.test(c)), 'unknown container untouched');
   assert.equal(engine.hasActiveJobs(), true);
-  assert.match(engine.list()[0].error, /docker rm -f quartz-geyser-probe-51000/);
+  const advice = engine.list()[0].error;
+  assert.match(advice, /docker inspect quartz-geyser-probe-51000/);
+  assert.match(advice, /exited or created/);
+  assert.match(advice, /docker rm quartz-geyser-probe-51000(?![\w-])/);
+  assert.doesNotMatch(advice, /rm -f|rm -fv|-v\b|--force|--volumes/ );
+  assert.match(advice, /running or you are unsure, leave it/);
   const [blocker] = engine.blockers();
   assert.equal(blocker.status, 'needs_investigation'); assert.equal(blocker.serverId, '51000');
 }));
