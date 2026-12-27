@@ -8,7 +8,7 @@ test('startup rewrite saves original and new config with owner-only permissions'
   const source=fs.readFileSync(path.join(__dirname,'../run.js'),'utf8');
   const begin=source.indexOf('if (!fs.existsSync("config.txt")) {'),end=source.indexOf('\nif (!fs.existsSync("logs"))',begin);
   assert.ok(begin>=0&&end>begin);
-  vm.runInNewContext(source.slice(begin,end),{fs,crypto:require('crypto'),files:{hashNoSalt:()=>''},process:{exit:()=>{throw Error('unexpected exit');}},console,require:()=>backup});
+  vm.runInNewContext(source.slice(begin,end),{fs,crypto:require('crypto'),files:{hashNoSalt:()=>''},process:{exit:()=>{throw Error('unexpected exit');}},console,require:(name)=>name.includes('configFile')?require('../scripts/configFile'):backup});
   const files=snapshots(),contents=files.map(f=>fs.readFileSync('assets/config-backups/'+f,'utf8'));
   assert.ok(contents.includes(old));assert.ok(contents.includes(fs.readFileSync('config.txt','utf8')));
   assert.equal(fs.statSync('assets/config-backups').mode&0o777,0o700);
@@ -30,7 +30,7 @@ test('setup snapshots before replacement and refuses replacement on backup failu
   const {spawn}=require('node:child_process');const setup=path.join(__dirname,'../setup.js');
   fs.writeFileSync('config.txt','old-setup-secret');fs.writeFileSync('assets/template/config.txt','mode=solo\ndockerMode=false\nmaxServers=1\nnodeName=default\n');
   // Copy the actual entrypoint and helper into this isolated setup fixture.
-  fs.mkdirSync('scripts');fs.copyFileSync(setup,'setup.js');fs.copyFileSync(path.join(__dirname,'../scripts/configBackup.js'),'scripts/configBackup.js');
+  fs.mkdirSync('scripts');fs.copyFileSync(setup,'setup.js');fs.copyFileSync(path.join(__dirname,'../scripts/configBackup.js'),'scripts/configBackup.js');fs.copyFileSync(path.join(__dirname,'../scripts/configFile.js'),'scripts/configFile.js');
   const child=spawn(process.execPath,['setup.js'],{cwd:process.cwd(),stdio:['pipe','pipe','pipe']});let text='';let step=0;
   child.stdout.on('data',buf=>{text+=buf;const markers=['Enter your choice:','(2/4)','(3/4)','(4/4)'];const answers=['user\n','true\n','8\n','fixture-node\n'];while(step<markers.length&&text.includes(markers[step]))child.stdin.write(answers[step++]);});
   const result=await new Promise(resolve=>child.on('exit',code=>resolve(code)));
@@ -45,7 +45,7 @@ test('unchanged config is backed up again if the backup directory was removed',f
 test('setup fails closed and preserves prior config when backup path is unsafe',fixture(async()=>{
   const {spawn}=require('node:child_process');fs.writeFileSync('config.txt','keep-original-setup');fs.writeFileSync('assets/template/config.txt','mode=solo\ndockerMode=false\nmaxServers=1\nnodeName=x\n');
   fs.mkdirSync('outside');fs.symlinkSync('../outside','assets/config-backups');fs.mkdirSync('scripts');
-  fs.copyFileSync(path.join(__dirname,'../setup.js'),'setup.js');fs.copyFileSync(path.join(__dirname,'../scripts/configBackup.js'),'scripts/configBackup.js');
+  fs.copyFileSync(path.join(__dirname,'../setup.js'),'setup.js');fs.copyFileSync(path.join(__dirname,'../scripts/configBackup.js'),'scripts/configBackup.js');fs.copyFileSync(path.join(__dirname,'../scripts/configFile.js'),'scripts/configFile.js');
   const child=spawn(process.execPath,['setup.js'],{cwd:process.cwd(),stdio:['pipe','pipe','pipe']});let output='',step=0;
   child.stdout.on('data',buf=>{output+=buf;const markers=['Enter your choice:','(2/4)','(3/4)','(4/4)'],answers=['user\n','true\n','8\n','node\n'];while(step<4&&output.includes(markers[step]))child.stdin.write(answers[step++]);});
   const code=await new Promise(resolve=>child.on('exit',resolve));assert.equal(code,1);assert.equal(fs.readFileSync('config.txt','utf8'),'keep-original-setup');assert.deepEqual(fs.readdirSync('outside'),[]);

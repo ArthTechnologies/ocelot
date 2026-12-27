@@ -43,15 +43,16 @@ process.stdin.once('data', (input) => {
   const configBackup = require('./scripts/configBackup.js');
   try { configBackup.snapshotExisting(); }
   catch (_) { console.error('Unable to back up existing configuration; setup stopped.'); process.exit(1); }
-  fs.copyFileSync("assets/template/config.txt", "config.txt");
-          //look for the line with "mode=", etc
-            let configContent = fs.readFileSync('config.txt', 'utf8');
-            configContent = configContent.replace(/mode=.*/, `mode=${mode}`);
-            configContent = configContent.replace(/dockerMode=.*/, `dockerMode=${dockerMode}`);
-            configContent = configContent.replace(/maxServers=.*/, `maxServers=${maxServers}`);
-            configContent = configContent.replace(/nodeName=.*/, `nodeName=${instanceName}`);
-            fs.writeFileSync('config.txt', configContent);
-            try { configBackup.snapshotExisting(); } catch (_) { console.error('Unable to back up new configuration.'); process.exit(1); }
+  // Built in memory and swapped in atomically: copying the template over
+  // config.txt first would leave defaults behind if setup were interrupted.
+  const configFile = require('./scripts/configFile.js');
+          let configContent = fs.readFileSync('assets/template/config.txt', 'utf8');
+          configContent = configContent.replace(/^mode=.*/m, `mode=${mode}`);
+          configContent = configContent.replace(/^dockerMode=.*/m, `dockerMode=${dockerMode}`);
+          configContent = configContent.replace(/^maxServers=.*/m, `maxServers=${maxServers}`);
+          configContent = configContent.replace(/^nodeName=.*/m, `nodeName=${instanceName}`);
+          try { configFile.atomicWriteConfig(Buffer.from(configContent)); } catch (_) { console.error('Unable to write config.txt; setup stopped.'); process.exit(1); }
+          try { configBackup.snapshotExisting(); } catch (_) { console.error('Unable to back up new configuration.'); process.exit(1); }
           process.exit();
         });
       });

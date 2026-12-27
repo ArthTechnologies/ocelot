@@ -75,6 +75,7 @@ test('GET /info/geyser answers with the recorded status', inTemp(async () => {
     setInterval: () => 0, clearInterval() {},
     require(name) {
       if (name === 'stripe') return () => ({});
+      if (name.endsWith('/stripeClient.js')) return { createStripe: () => ({}) };
       if (name.endsWith('scripts/utils.js')) return { getConfig: () => ({ mode: 'user' }), readJSON: () => ({}), writeJSON() {} };
       if (name.includes('/scripts/') && !name.endsWith('geyserCompat.js')) return {};
       return localRequire(name);

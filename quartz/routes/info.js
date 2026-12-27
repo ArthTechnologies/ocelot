@@ -13,12 +13,12 @@ const readJSON = require("../scripts/utils.js").readJSON;
 const writeJSON = require("../scripts/utils.js").writeJSON;
 const mode = config.mode;
 const stripeKey = config.stripeKey;
-const stripe = require("stripe")(stripeKey);
+const stripe = require("../scripts/stripeClient.js").createStripe(stripeKey);
 // Use the modern API for subscription mutations without changing the API
 // responses consumed by the older provisioning and checkout flows.
-const subscriptionStripe = require("stripe-modern")(stripeKey, { apiVersion: "2025-06-30.basil" });
+const subscriptionStripe = require("../scripts/stripeClient.js").createStripe(stripeKey, { module: "stripe-modern", clientOptions: { apiVersion: "2025-06-30.basil" } });
 // Pause and resume need a newer API version than the basil client above.
-const pauseStripe = require("stripe-modern")(stripeKey, { apiVersion: subscriptionPause.PAUSE_API_VERSION });
+const pauseStripe = require("../scripts/stripeClient.js").createStripe(stripeKey, { module: "stripe-modern", clientOptions: { apiVersion: subscriptionPause.PAUSE_API_VERSION } });
 const security = require("../scripts/security/rce.js");
 const commands = require("../scripts/commands.js");
 const { freeSlotCoveredServers } = require("../scripts/freeSlots.js");

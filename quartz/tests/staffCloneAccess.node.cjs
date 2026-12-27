@@ -24,6 +24,7 @@ function load(file, overrides = {}) {
       if (name.endsWith('/mc.js') || name === './mc.js') return overrides.mc;
       if (name.endsWith('/files.js') && !name.startsWith('./')) return overrides.files || {};
       if (name === 'stripe') return () => ({});
+      if (name.endsWith('/stripeClient.js')) return { createStripe: () => ({}) };
       if (/\/(ftp|stats|backups|schedules|commands|accountLinking|bootCheck)\.js$/.test(name)) return {};
       if (name.endsWith('/security/rce.js')) return { getFileAccessKey: () => 'fixture-key', isSafeStartupFlags: () => true };
       if (name === './commands.js' || name === './files.js' || name === './subdomainCleanup') return {};

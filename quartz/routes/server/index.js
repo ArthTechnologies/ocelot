@@ -17,7 +17,7 @@ const writeJSON = require("../../scripts/utils.js").writeJSON;
 const utils = require("../../scripts/utils.js");
 
 const stripeKey = config.stripeKey;
-const stripe = require("stripe")(stripeKey);
+const stripe = require("../../scripts/stripeClient.js").createStripe(stripeKey);
 const mode = config.mode;
 const enableVirusScan = JSON.parse(config.enableVirusScan);
 const portOffset = 10000;

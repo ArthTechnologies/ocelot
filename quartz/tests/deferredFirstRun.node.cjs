@@ -21,6 +21,7 @@ function load(file, overrides = {}) {
       if (name.endsWith('/utils.js') || name === './utils.js') return overrides.utils;
       if (name.endsWith('/mc.js') || name === './mc.js') return overrides.mc;
       if (name === 'stripe') return () => ({});
+      if (name.endsWith('/stripeClient.js')) return { createStripe: () => ({}) };
       if (/\/(ftp|stats|backups|schedules|commands|accountLinking|bootCheck|files)\.js$/.test(name)) return overrides[name] || {};
       if (name.endsWith('/security/rce.js')) return { getFileAccessKey: () => 'key', isSafeStartupFlags: () => true, refreshKeys() {} };
       return localRequire(name);
